@@ -55,6 +55,7 @@ def _measured_and_estimated(dtype, shape, n_side, threads):
         lambda: found.update(
             fit_point_sources(
                 img_xds,
+                img_xds.SKY_RESIDUAL.values,
                 planes.POINT_SPREAD_FUNCTION.values,
                 None,
                 np.full((1, 1, 4), 1e-5),

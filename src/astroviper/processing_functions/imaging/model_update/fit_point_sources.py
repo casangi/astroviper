@@ -166,6 +166,7 @@ class _Channel(NamedTuple):
 
 def fit_point_sources(
     img_xds,
+    residual_cube,
     psf_cube,
     mask_cube,
     threshold_per_cycle,
@@ -181,9 +182,10 @@ def fit_point_sources(
     ----------
     img_xds : xarray.Dataset
         Flat noise image in Stokes parameters with Stokes I. Changed in place: the list of
-        the sky model, which is made if there is none, the residual image without what the
-        sources have gained, and the pixels of the sky model where a new source takes the
-        place of components.
+        the sky model, which is made if there is none, and the pixels of the sky model where
+        a new source takes the place of components.
+    residual_cube : numpy.ndarray, [time, frequency, polarization, l, m]
+        The residual image. Changed in place: without what the sources have gained.
     psf_cube : numpy.ndarray, [time, frequency, polarization or 1, l, m]
         PSF with its peak of 1 at the pixel ``n // 2`` of each axis. Not used with
         ``region_psf_xds`` in ``deconvolve_params``.
@@ -202,7 +204,8 @@ def fit_point_sources(
     processing_function_threads : int, optional
         So many threads subtract the sources from the residual image.
     image_data_group_in_name, image_data_group_out_name : str, optional
-        Data groups of the residual image and of the sky model.
+        Data groups of the residual image, with the primary beam and the clean beam, and of
+        the sky model.
 
     Returns
     -------
@@ -249,16 +252,15 @@ def fit_point_sources(
         )
     data_groups = img_xds.attrs["data_groups"]
     group = data_groups[image_data_group_in_name]
-    residual = img_xds[group["sky"]].values
     model = img_xds[data_groups[image_data_group_out_name]["sky"]].values
     beams = img_xds[group["beam_fit_params_point_spread_function"]].values
     labels = stokes_labels(img_xds.polarization.values)
     # Stokes I comes first.
     order = sorted(range(len(labels)), key=lambda plane: labels[plane] != "I")
-    threshold = np.broadcast_to(deconvolve_params["threshold"], residual.shape[:3])
-    n_listed, n_fitted = np.zeros((2, *residual.shape[:3]), dtype=int)
-    levels = np.broadcast_to(threshold_per_cycle, residual.shape[:3]).astype(float)
-    for channel in np.ndindex(residual.shape[:2]):
+    threshold = np.broadcast_to(deconvolve_params["threshold"], residual_cube.shape[:3])
+    n_listed, n_fitted = np.zeros((2, *residual_cube.shape[:3]), dtype=int)
+    levels = np.broadcast_to(threshold_per_cycle, residual_cube.shape[:3]).astype(float)
+    for channel in np.ndindex(residual_cube.shape[:2]):
         listed = point_sources_of_channel(img_xds, channel, image_data_group_out_name)
         n_listed[channel] = len(listed.flux)
         beam = beams[channel][order[0] % beams.shape[2]]
@@ -271,7 +273,7 @@ def fit_point_sources(
         in_image = primary_beam > 0.0
         flux *= primary_beam[:, None]
         found, n_changed, level = _fit_channel(
-            [residual[channel][plane] for plane in order],
+            [residual_cube[channel][plane] for plane in order],
             [model[channel][plane] for plane in order],
             None if mask_cube is None else mask_cube[channel][order[0]],
             _Sources(_to_pixels(img_xds, lm[in_image]), flux[in_image][:, order]),

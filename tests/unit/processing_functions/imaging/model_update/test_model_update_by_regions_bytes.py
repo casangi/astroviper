@@ -12,8 +12,9 @@ from astroviper.processing_functions.image_analysis.image_statistics import (
 from astroviper.processing_functions.imaging.imaging_setup import (
     make_region_point_spread_functions as region_psfs,
 )
-from astroviper.processing_functions.imaging.model_update import (
-    model_update_by_regions as by_regions,
+from astroviper.processing_functions.imaging.model_update.deconvolve import (
+    deconvolve,
+    n_planes_copied,
 )
 from astroviper.processing_functions.imaging.model_update.model_update_by_regions_bytes import (
     model_update_by_regions_bytes,
@@ -52,24 +53,24 @@ def _measured_and_estimated(deconvolver, dtype, shape, n_side):
         image.POINT_SPREAD_FUNCTION.values[0, 0, 0], psf_shape
     )
     region_psf_xds = _region_psfs(len(squares) * [psf], squares)
-    cubes = [image[name].values for name in ("SKY_RESIDUAL", "SKY_MODEL", "MASK")]
-    planes = cubes[0].shape[:3]
-    params |= {"scan_border": 0}
+    image = image.drop_vars("POINT_SPREAD_FUNCTION").assign(
+        POINT_SPREAD_FUNCTION=image.SKY_RESIDUAL
+    )
+    params |= {
+        "max_iter": 60,
+        "threshold": 1e-3,
+        "region_psf_xds": region_psf_xds,
+        "keep_residual": True,
+    }
     # The response to the components comes from FFTs, however few they are.
     subtract_response._N_DIRECT_PER_PIXEL = 0
     measured = largest_memory(
-        lambda: by_regions.model_update_by_regions(
-            deconvolver,
-            region_psf_xds,
-            *cubes,
-            np.full(planes, 60),
-            np.full(planes, 1e-3),
-            params,
-            threads,
-        )
+        lambda: deconvolve(image, deconvolver, params, threads, input_checked=True)
     )
-    return measured, model_update_by_regions_bytes(
-        deconvolver, squares, psf_shape, cubes[0].shape, dtype, params, threads
+    residual = image.SKY_RESIDUAL
+    copied = residual[:, :, : n_planes_copied(residual.shape[2], shape)].nbytes
+    return measured, copied + model_update_by_regions_bytes(
+        deconvolver, squares, psf_shape, residual.shape, dtype, params, threads
     )
 
 
@@ -95,10 +96,12 @@ def test_the_estimate_of_the_memory_is_an_upper_limit(
     assert measured <= estimate <= 1.3 * measured + 64e6
 
 
-def test_the_statistics_of_whole_planes_can_need_more_than_a_small_region():
+def test_the_statistics_of_a_plane_can_need_more_than_a_small_region():
     squares = np.array([(0, 100, 0, 100), (0, 100, 100, 200)])
     shape, threads = (1, 1, 4, 1000, 1000), 4
     estimate = model_update_by_regions_bytes(
         "hogbom", squares, (200, 200), shape, np.float32, {}, threads
     )
-    assert estimate > residual_statistics_bytes(shape, threads)
+    of_statistics = residual_statistics_bytes(shape, threads)
+    # The four planes are small, so they are cleaned together.
+    assert estimate > of_statistics

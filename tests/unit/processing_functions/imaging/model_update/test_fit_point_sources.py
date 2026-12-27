@@ -110,6 +110,7 @@ def _fit(
     n_plane = img_xds.sizes["polarization"]
     found = fit_point_sources(
         img_xds,
+        img_xds.SKY_RESIDUAL.values,
         psf(X - center[0], Y - center[1])[None, None, None],
         None if mask is None else np.broadcast_to(mask, img_xds.SKY_RESIDUAL.shape),
         np.full((1, 1, n_plane), LEVEL),

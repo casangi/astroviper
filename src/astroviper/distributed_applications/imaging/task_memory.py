@@ -96,10 +96,13 @@ def _most_model_pixels(img_xds, config):
 def _kept_models_bytes(img_xds, config):
     """Largest size of the two sky models that the imaging cycles with beam models keep: the
     best one, and the one before the last model update. Of each pixel that is not zero they
-    have the position, 8 bytes, and the value."""
-    of_plane = _most_model_pixels(img_xds.isel(polarization=[0]), config)
-    of_pixel = 8 + (4 if config["single_precision_image"] else 8)
-    return 2 * img_xds.sizes["polarization"] * of_plane * of_pixel
+    have the position, 4 bytes, and the value, or the whole plane if this is less."""
+    n_pixel = _most_model_pixels(img_xds.isel(polarization=[0]), config)
+    of_value = _image_dtype(config)().itemsize
+    of_plane = min(
+        n_pixel * (4 + of_value), img_xds.sizes["l"] * img_xds.sizes["m"] * of_value
+    )
+    return 2 * img_xds.sizes["polarization"] * of_plane
 
 
 def _model_update_bytes(img_xds, config, of_regions):
@@ -204,8 +207,8 @@ def wide_field_bytes(ps_xdt, img_xds, config, mode):
         and for the task: ``"visibilities"``, those of the image channel with the most of
         them; ``"gridder"`` and ``"tables of the beams"`` of a gridder with the beams of the
         antennas; ``"PSFs of the regions"`` of a mosaic; ``"residual before a model
-        update"``, a copy of the residual image; and ``"libraries"``, which do not grow. A
-        task images one channel at a time.
+        update"``, a copy of the residual image, on which the model update works if there are
+        regions; and ``"libraries"``, which do not grow. A task images one channel at a time.
     degridder : int
         What the degridder of the sky model needs more. It is 0 if the sky model cannot get
         enough pixels for it.

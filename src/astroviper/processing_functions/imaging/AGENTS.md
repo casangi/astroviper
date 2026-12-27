@@ -207,6 +207,12 @@ and parallactic angle.
   the change as Stokes I. A change without a useful part ends the cycles of a plane. With
   a list only the second one after the other does, because the first can be a single wrong
   source.
+- Old sky models and the one of now are lists of the pixels with flux
+  (`residual_update/sky_model_pixels.py`), and so is the sky model while a residual image is
+  made. The old residual image is needed as a whole. So the model update of a mosaic with
+  regions leaves it as it is and works on copies of its planes (`keep_residual`), of the
+  large ones one after the other. With listed point sources all planes are copied: their fit
+  needs them at once.
 - With beams that turn fast on the sky the images do not see that a change is wrong.
   So each residual update writes chi squared of the visibilities into the image, for
   each channel, once with their weights (`CHI_SQUARED`, for the record) and once with the

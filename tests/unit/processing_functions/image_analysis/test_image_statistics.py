@@ -307,7 +307,7 @@ class TestResidualStatistics:
         missing = np.where(beam >= 0.2, plane, np.nan)
         for of_mask in (mask, None):
             found = image_statistics.plane_residual_statistics(
-                np.where(beam > 0, plane, 0.0), of_mask, beam, 0.2
+                np.where(beam > 0, plane, 0.0), of_mask, 1, beam, 0.2
             )
             expected = image_statistics.plane_residual_statistics(missing, of_mask)
             np.testing.assert_equal(found, expected)
@@ -315,6 +315,24 @@ class TestResidualStatistics:
         beams = np.broadcast_to(beam, cube.shape)
         found = image_statistics.cube_residual_statistics(cube, None, 2, beams, 0.2)
         assert found["rms_in_mask"][0, 0] == expected["rms_in_mask"]
+
+    def test_threads_change_no_bit(self):
+        """A plane of several blocks of rows, whose sums always have the same order. In all of
+        them only the pixels that a primary beam reaches count."""
+        plane, mask = self._plane()
+        beam = _with_primary_beam(_img_xds(plane), "weight_matrix")
+        plane, mask, beam = (np.tile(array, (3, 3)) for array in (plane, mask, beam))
+        plane = plane.astype(np.float32)
+        assert plane.size > 4 * image_statistics.SCAN_BLOCK_ELEMENTS
+        statistics_of = image_statistics.plane_residual_statistics
+        expected = statistics_of(plane, mask)
+        assert statistics_of(plane, mask, 3) == expected
+        with_beam = statistics_of(plane, mask, 3, beam, 0.2)
+        assert with_beam == statistics_of(np.where(beam >= 0.2, plane, np.nan), mask)
+        assert with_beam != expected
+        assert image_statistics.plane_peak_abs_signed(plane, mask, 3) == (
+            image_statistics.plane_peak_abs_signed(plane, mask)
+        )
 
     def test_cube_and_flux_by_sign(self):
         from astroviper.processing_functions.image_analysis.image_statistics import (

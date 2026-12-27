@@ -74,8 +74,12 @@ class DeconvolverAsp(DeconvolverPixels):
 
         # One call has one value. Its planes must follow each other in memory.
         positive_only, shape = params[name], residual_cube.shape[:3]
-        limits = ("max_iter_per_cycle_updated", "threshold_per_cycle")
-        per_plane = [key for key in limits if np.ndim(params.get(key)) == 3]
+        limits = ("max_iter_per_cycle_updated", "threshold_per_cycle", "threshold")
+        per_plane = {
+            key: np.broadcast_to(params[key], shape)
+            for key in limits
+            if np.ndim(params.get(key)) > 0
+        }
         edges = [0, *np.flatnonzero(np.diff(positive_only)) + 1, shape[2]]
         parts = []
         for time, channel in np.ndindex(shape[:2]):
@@ -90,7 +94,7 @@ class DeconvolverAsp(DeconvolverPixels):
                         model_cube=model_cube[planes],
                         deconvolve_params={
                             **params,
-                            **{key: params[key][planes] for key in per_plane},
+                            **{key: v[planes] for key, v in per_plane.items()},
                             name: positive_only[first],
                         },
                         processing_function_threads=processing_function_threads,

@@ -246,7 +246,7 @@ def test_the_automatic_mask_with_beam_models():
         for threshold in (None, 0.0)
     )
     assert of_deconvolver("hogbom", shape=(1000, 1200)) < of_one_sign < of_both_signs
-    kept = 2 * 4 * 1000 * 12  # two sky models: 8 + 4 bytes for a pixel in four planes
+    kept = 2 * 4 * 1000 * 8  # two sky models: 4 + 4 bytes for a pixel in four planes
     for params, of_mask in (
         ({}, of_both_signs),
         ({"negative_threshold": 0.0}, of_one_sign),
@@ -269,7 +269,7 @@ def test_the_fit_of_the_point_sources():
     of_fits = [fit_point_sources_bytes(shape, n, np.float32, 2) for n in (100, 1000)]
     cleaning, box = of_deconvolver("hogbom"), 4 * 2000 * 2400
     assert of_fits[0] < cleaning < of_fits[1]
-    kept = 2 * 4 * 1000 * 12  # two sky models: 8 + 4 bytes for a pixel in four planes
+    kept = 2 * 4 * 1000 * 8  # two sky models: 4 + 4 bytes for a pixel in four planes
     for n_source, clean_box, expected in (
         (100, None, cleaning),
         (1000, None, of_fits[1]),
@@ -334,8 +334,8 @@ def test_the_regions_of_a_mosaic(deconvolver, of_model):
     assert of_windows != of_planes
     assert of_regions["bytes_beside_images"]["PSFs of the regions"] == (0, psfs)
     assert of_one_psf["bytes_beside_images"]["PSFs of the regions"] == (0, 0)
-    # Two sky models: 8 + 4 bytes for a pixel in each of four planes.
-    kept = 2 * 4 * of_model * 12
+    # Two sky models of four planes: 4 + 4 bytes for a pixel with flux, or whole planes.
+    kept = 2 * 4 * min(8 * of_model, 4 * 100 * 120)
     for needs, cleaning in ((of_regions, of_windows), (of_one_psf, of_planes)):
         assert needs["deconvolver_bytes"] == cleaning + kept
         residual = needs["bytes_beside_images"]["residual before a model update"]
@@ -352,7 +352,7 @@ def test_the_regions_of_a_mosaic(deconvolver, of_model):
     mask = np.arange(100 * 120).reshape(100, 120) < 10
     of_mask = needed(None, clean_mask=mask)["deconvolver_bytes"]
     cleaning = of_deconvolver(deconvolver, (1, 10), shape=(100, 120))
-    assert of_mask == cleaning + 2 * 4 * 10 * 12
+    assert of_mask == cleaning + 2 * 4 * 10 * 8
 
 
 def test_the_degridder_counts_if_the_model_can_have_enough_pixels():
@@ -371,7 +371,7 @@ def test_the_degridder_counts_if_the_model_can_have_enough_pixels():
         return needs["degridder_bytes"]
 
     def kept(n_pixels):
-        return 2 * 4 * n_pixels * 12
+        return 2 * 4 * min(8 * n_pixels, 4 * 100 * 120)
 
     of_degridder = needed("hogbom", {"n_dft_pixels": 3999}) - kept(1000)
     assert of_degridder > 4 * 100 * 120 * 8

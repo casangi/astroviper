@@ -11,6 +11,9 @@ from astroviper.processing_functions.imaging.residual_update import (
     chi_squared,
     take_model_step,
 )
+from astroviper.processing_functions.imaging.residual_update.sky_model_pixels import (
+    find_model_pixels,
+)
 from astroviper.processing_functions.imaging.residual_update.take_model_step import (
     remember_model_step,
     squares_after_part,
@@ -35,7 +38,7 @@ def measurement_set():
     return field.observe(n_time=6)
 
 
-def _whole_changes(img_xds, previous):
+def _whole_changes(img_xds, *_):
     """In place of ``take_model_step``: without the rule."""
     shape = img_xds.SKY_MODEL.shape[:3]
     return np.ones(shape), np.zeros((2, *shape))
@@ -75,6 +78,7 @@ def planes_with_changes(is_first_update):
     sky = np.zeros((6, 20))
     for plane in sky:
         plane[rng.choice(20, 4, replace=False)] = rng.normal(size=4)
+    sky[0] = rng.normal(size=20)
     old = np.zeros_like(sky) if is_first_update else 0.6 * sky
     other = np.zeros(20)
     other[[2, 7, 11]] = rng.normal(size=3)
@@ -146,9 +150,12 @@ def test_an_error_of_the_slopes(length, largest_error):
     assert abs(found - (before - decrease)) < largest_error * decrease
 
 
+@pytest.mark.parametrize("block_pixels", [1 << 18, 7])
 @pytest.mark.parametrize("is_first_update", [False, True])
-def test_the_best_part_of_a_change_stays(is_first_update):
-    """Planes of 4 x 5 pixels, in two channels and three polarizations."""
+def test_the_best_part_of_a_change_stays(is_first_update, block_pixels, monkeypatch):
+    """Planes of 4 x 5 pixels, in two channels and three polarizations. The pixels with flux
+    are read all together, or each plane in blocks of seven pixels."""
+    monkeypatch.setattr(take_model_step, "_BLOCK_PIXELS", block_pixels)
     response, sky, old, new, expected_part = planes_with_changes(is_first_update)
     residual = (sky - old) @ response
     shape = (1, 2, 3, 4, 5)
@@ -157,7 +164,8 @@ def test_the_best_part_of_a_change_stays(is_first_update):
     if not is_first_update:
         img_xds["SKY_MODEL"] = (DIMS, old.reshape(shape).copy())
         img_xds.attrs["data_groups"]["model"] = {"sky": "SKY_MODEL"}
-    previous = remember_model_step(img_xds)
+    pixels = {} if is_first_update else find_model_pixels(img_xds.SKY_MODEL)
+    previous = remember_model_step(img_xds, pixels)
     # A model update changes the images in place.
     if is_first_update:
         img_xds["SKY_MODEL"] = (DIMS, np.empty(shape))
@@ -169,9 +177,12 @@ def test_the_best_part_of_a_change_stays(is_first_update):
 
     has_changed = take_model_step.find_changed_planes(img_xds, previous)
     assert has_changed.ravel().tolist() == [True, True, False, True, True, True]
-    part, slopes = take_model_step.take_model_step(img_xds, previous)
+    pixels = find_model_pixels(img_xds.SKY_MODEL)
+    part, slopes = take_model_step.take_model_step(img_xds, previous, pixels, 2)
 
     np.testing.assert_allclose(part.reshape(6), expected_part, rtol=1e-12)
+    for plane, found in find_model_pixels(img_xds.SKY_MODEL).items():
+        assert pixels[plane].is_same(found)
     model = img_xds.SKY_MODEL.values.reshape(6, 20)
     check_the_parts(is_first_update, model, img_xds.SKY_RESIDUAL.values.reshape(6, 20))
     check_the_squares(is_first_update, model, part.reshape(6), slopes.reshape(2, 6))
@@ -238,11 +249,13 @@ def test_a_change_of_q_alone_that_is_three_times_too_long(measurement_set, robus
     img_xds.attrs["data_groups"]["model"] = {**residual_group, "sky": "SKY_MODEL"}
     residual_image()
 
-    previous = remember_model_step(img_xds)
+    previous = remember_model_step(img_xds, products["model_pixels"])
     history = {(0, 0): {"last": img_xds.CHI_SQUARED_IMAGING.item()}}
     img_xds.SKY_MODEL.values[missing_q] = 3.0 * missing
     of_the_whole_change = residual_image()
-    part, slopes = take_model_step.take_model_step(img_xds, previous)
+    part, slopes = take_model_step.take_model_step(
+        img_xds, previous, products["model_pixels"]
+    )
     of_the_part = img_xds.SKY_RESIDUAL.values[0, 0].copy()
     whole = img_xds.CHI_SQUARED_IMAGING.item(), img_xds.CHI_SQUARED.item()
     excess = chi_squared.chi_squared_excess(
@@ -288,11 +301,13 @@ def test_a_list_of_point_sources_that_is_three_times_too_bright():
 
     set_list(0.0)
     residual_image()
-    previous = remember_model_step(img_xds)
+    previous = remember_model_step(img_xds, products["model_pixels"])
     history = {(0, 0): {"last": img_xds.CHI_SQUARED_IMAGING.item()}}
     set_list(3.0)
     residual_image()
-    part, slopes = take_model_step.take_model_step(img_xds, previous)
+    part, slopes = take_model_step.take_model_step(
+        img_xds, previous, products["model_pixels"]
+    )
     of_the_part = img_xds.SKY_RESIDUAL.values[0, 0].copy()
     of_the_whole_change = img_xds.CHI_SQUARED.item()
     _, excess = chi_squared.chi_squared_excess(
@@ -423,10 +438,11 @@ def test_the_part_of_a_change_of_the_list_that_stays():
         )
         make_point_source_list(img_xds, length)
         set_model(old, 0.0)
-        previous = remember_model_step(img_xds)
+        previous = remember_model_step(img_xds, find_model_pixels(img_xds.SKY_MODEL))
         set_model(new, _beam_of_place(*pixel) * _on_axis(pixel, of_pixel))
         img_xds.SKY_RESIDUAL.values[0] -= change
-        part, _ = take_model_step.take_model_step(img_xds, previous)
+        pixels = find_model_pixels(img_xds.SKY_MODEL)
+        part, _ = take_model_step.take_model_step(img_xds, previous, pixels)
         np.testing.assert_allclose(part[0], best_parts, rtol=0, atol=1e-6)
         return part[0, 0], point_sources_of_channel(img_xds, (0, 0))
 

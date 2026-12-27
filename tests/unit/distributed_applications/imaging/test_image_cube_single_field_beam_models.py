@@ -401,10 +401,10 @@ def test_the_parallelism_counts_the_tables_of_the_beams(
     options = {"has_jones_matrices": True, "to_stokes": True}
     of_image, _ = gridder_bytes("aw_projection", *shapes, **options)
     of_degridder = degridder_bytes(img_xds, center, models, 1e-3, visibilities, 2)
-    # The products of the Jones matrices take 0.1 GiB. Two sky models have at most 12 bytes
-    # for each pixel of the four planes.
+    # The products of the Jones matrices take 0.1 GiB. Two sky models have at most their four
+    # planes in single precision.
     of_table = int(1.2 * table) + int(0.1 * 1024**3)
-    of_models = 2 * 4 * 48 * 64 * 12
+    of_models = 2 * 4 * 48 * 64 * 4
     assert of_degridder > of_image
     assert seen == [(0, of_image), (0, of_table), of_degridder - of_image + of_models]
 

@@ -44,3 +44,13 @@ def for_row_blocks(function, shape, processing_function_threads=1, block_pixels=
     with ThreadPoolExecutor(processing_function_threads) as pool:
         # The list raises the errors of the threads.
         return list(pool.map(function, blocks))
+
+
+def copy_planes(to_planes, from_planes, processing_function_threads=1):
+    """Copy image planes into others, ``[..., n_l, n_m]``, in threads. The system gives new
+    memory page by page, so several threads fill it faster."""
+
+    def copy(rows):
+        to_planes[..., rows, :] = from_planes[..., rows, :]
+
+    for_row_blocks(copy, to_planes.shape[-2:], processing_function_threads)

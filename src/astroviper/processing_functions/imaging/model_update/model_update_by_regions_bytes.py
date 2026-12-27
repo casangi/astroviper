@@ -6,6 +6,9 @@ from astroviper.processing_functions import fft
 from astroviper.processing_functions.image_analysis.image_statistics import (
     residual_statistics_bytes,
 )
+from astroviper.processing_functions.imaging.model_update.deconvolve import (
+    n_planes_copied,
+)
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_bytes import (
     FIXED_BYTES,
     deconvolver_bytes,
@@ -32,8 +35,9 @@ def model_update_by_regions_bytes(
     """Largest memory that a model update region by region takes above the arrays that it
     gets
     (:func:`~astroviper.processing_functions.imaging.model_update.model_update_by_regions.model_update_by_regions`),
-    with the statistics of the residual after it. An application needs it for the number
-    of its tasks.
+    with the statistics of the residual after it. A copy of the residual on which it works
+    (``keep_residual``) is not a part of it. An application needs it for the number of its
+    tasks.
 
     Parameters
     ----------
@@ -92,10 +96,9 @@ def model_update_by_regions_bytes(
         processing_function_threads=processing_function_threads,
         kernels=kernels,
     )
-    # At the end the statistics of whole planes.
-    of_statistics = residual_statistics_bytes(
-        residual_shape, processing_function_threads
-    )
+    # At the end the statistics of the planes that were cleaned together.
+    cleaned = 1, 1, n_planes_copied(residual_shape[2], image_shape), *image_shape
+    of_statistics = residual_statistics_bytes(cleaned, processing_function_threads)
     return max(
         of_window + of_psf + max(of_deconvolver, of_response),
         FIXED_BYTES + of_statistics,

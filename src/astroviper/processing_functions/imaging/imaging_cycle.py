@@ -1373,6 +1373,12 @@ def imaging_cycle(
     before_model_update = None
     is_exact = np.ones(1, dtype=bool)
     best_models = {}
+    # The model updates of a mosaic with regions clean one plane after the other, so they can
+    # work on copies of the planes and leave the residual image to take_model_step.
+    keeps_residual = (
+        beam_models is not None
+        and "region_psf_xds" in setup_products["deconvolve_params"]
+    )
     if beam_models is not None:
         model_step = np.ones(
             [img_xds.sizes[name] for name in ("time", "frequency", "polarization")]
@@ -1405,8 +1411,16 @@ def imaging_cycle(
             start = time.time()
             is_exact = np.ones(model_step.shape[:2], dtype=bool)
             excess_imaging, excess = np.zeros((2, *is_exact.shape))
+            # The sky model of now, as the residual update has found it. The functions below
+            # change it together with the image of the sky model.
+            model_pixels = setup_products.get("model_pixels", {})
             if before_model_update is not None:
-                part, slopes = take_model_step(img_xds, before_model_update)
+                part, slopes = take_model_step(
+                    img_xds,
+                    before_model_update,
+                    model_pixels,
+                    processing_function_threads,
+                )
                 is_exact = np.all(part == 1.0, axis=2)
                 excess_imaging, excess = chi_squared_excess(
                     img_xds,
@@ -1419,12 +1433,17 @@ def imaging_cycle(
                 is_running = cycle_control_state["stop_code_imaging"] == 0
                 model_step = np.where(is_running, part, model_step)
             remember_best_model(
-                img_xds, best_models, n_cycles, excess_imaging, before_model_update
+                img_xds,
+                best_models,
+                n_cycles,
+                excess_imaging,
+                model_pixels,
+                before_model_update,
             )
             before_model_update = None
             has_two_levels = cycle_control_state["refinement_fraction"] is not None
             has_returned = return_to_best_model(
-                img_xds, best_models, has_two_levels=has_two_levels
+                img_xds, best_models, model_pixels, has_two_levels=has_two_levels
             )
             timing["T_model_step"] += time.time() - start
             if has_returned:
@@ -1525,7 +1544,7 @@ def imaging_cycle(
             if trial.imaging != 0 and (
                 not np.all(is_exact)
                 or return_to_best_model(
-                    img_xds, best_models, trial_state["stop_code_imaging"]
+                    img_xds, best_models, model_pixels, trial_state["stop_code_imaging"]
                 )
             ):
                 timing["T_stop_test"] += time.time() - start
@@ -1537,7 +1556,9 @@ def imaging_cycle(
 
         if beam_models is not None and stopcode.imaging == 0:
             start = time.time()
-            before_model_update = remember_model_step(img_xds)
+            before_model_update = remember_model_step(
+                img_xds, model_pixels, not keeps_residual, processing_function_threads
+            )
             timing["T_model_step"] += time.time() - start
 
         # ---- Model-update phase (cycle control + deconvolve + convergence) ----
@@ -1573,6 +1594,7 @@ def imaging_cycle(
                 **cycle_control_params,
                 "max_iter_per_cycle_updated": max_iter_per_cycle_updated,
                 "threshold_per_cycle": threshold_per_cycle,
+                "keep_residual": keeps_residual,
                 **setup_products["deconvolve_params"],
             }
             refinement_threshold = refinement_threshold_per_cycle(
@@ -1612,7 +1634,9 @@ def imaging_cycle(
             update_counts(cycle_control_state, imaging_dict)
             has_changed = None
             if beam_models is not None:
-                has_changed = find_changed_planes(img_xds, before_model_update)
+                has_changed = find_changed_planes(
+                    img_xds, before_model_update, processing_function_threads
+                )
             record_model_update(
                 cycle_control_state, imaging_dict, has_changed=has_changed
             )

@@ -15,8 +15,19 @@ from astroviper.processing_functions.coordinates.coordinate_transforms import (
     inverse_sin_project,
     sin_project,
 )
+from astroviper.processing_functions.image_analysis.image_statistics import for_planes
 from astroviper.processing_functions.image_analysis.image_values_at import (
     image_derivatives_at,
+)
+from astroviper.processing_functions.imaging.residual_update.sky_model_pixels import (
+    NO_FLUX,
+    PLANE_DIMS,
+    find_pixels_with_flux,
+    has_these_pixels,
+)
+from astroviper.processing_functions.imaging.utils.row_blocks import (
+    copy_planes,
+    for_row_blocks,
 )
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     STOKES,
@@ -30,66 +41,77 @@ from astroviper.processing_functions.visibility_prediction.point_source_list imp
     set_point_sources_of_channel,
     turn_point_source_flux,
 )
-
-_PLANE_DIMS = ("time", "frequency", "polarization", "l", "m")
+from astroviper.utils.pairwise_sum import PairwiseSum
 
 # From this best part on a change stays whole. It then lowers the weighted sum of the squared
 # residual visibilities by at least 89 % of what the best part would.
 _SMALLEST_BEST_PART_OF_A_WHOLE_CHANGE = 0.75
 
+# Most pixels that the rule takes at once: 2 MB for each array in double precision.
+_BLOCK_PIXELS = 1 << 18
+
 
 def remember_model_step(
     img_xds,
+    model_pixels,
+    copy_residual=True,
+    processing_function_threads=1,
     image_data_group_model_name="model",
     image_data_group_residual_name="residual",
 ):
     """Keep what :func:`take_model_step` needs of the images before a model update.
 
-    The model update changes both images in place, and the residual update that follows it
+    The model update changes the sky model in place, and the residual update that follows it
     makes a new residual image.
 
     Parameters
     ----------
     img_xds : xarray.Dataset
-        Image with a flat noise residual image and, after the first model update, a sky
-        model.
+        Image with a flat noise residual image.
+    model_pixels : dict
+        The sky model, from
+        :func:`~astroviper.processing_functions.imaging.residual_update.sky_model_pixels.find_model_pixels`;
+        empty before the first model update.
+    copy_residual : bool, optional
+        ``False`` if the model update leaves the residual image as it is
+        (``keep_residual`` of
+        :func:`~astroviper.processing_functions.imaging.model_update.deconvolve.validate_deconvolve_params`).
+        Then it is not copied.
+    processing_function_threads : int, optional
     image_data_group_model_name, image_data_group_residual_name : str, optional
-        Data groups whose ``sky`` is the sky model and the residual image.
+        Data groups of the sky model, for its listed point sources, and of the residual
+        image.
 
     Returns
     -------
     dict
-        ``"residual"``, a copy of the residual image, ``[n_time, n_frequency,
-        n_polarization, n_l, n_m]``; ``"model"``, for the index of each plane the pixels
-        of the sky model that are not zero, as indices into the flat plane, and their values;
-        and ``"point_sources"``, for each channel ``(time, frequency)`` its listed point
-        sources.
+        ``"residual"``, the residual image, ``[n_time, n_frequency, n_polarization, n_l,
+        n_m]``; ``"model"``, the pixels with flux of each plane; and ``"point_sources"``,
+        for each channel ``(time, frequency)`` its listed point sources.
     """
-    data_groups = img_xds.attrs["data_groups"]
-    residual = image_planes(img_xds, data_groups[image_data_group_residual_name])
-    pixels_and_values = {}
-    for plane in np.ndindex(residual.shape[:3]):
-        pixels, values = np.empty(0, dtype=int), np.empty(0)
-        if image_data_group_model_name in data_groups:
-            model = image_planes(img_xds, data_groups[image_data_group_model_name])[
-                plane
-            ]
-            pixels = np.flatnonzero(model)
-            values = model.flat[pixels]
-        pixels_and_values[plane] = pixels, values
-    return {
-        "residual": residual.copy(),
-        "model": pixels_and_values,
-        "point_sources": {
-            channel: point_sources_of_channel(
-                img_xds, channel, image_data_group_model_name
-            )
-            for channel in np.ndindex(residual.shape[:2])
-        },
+    data_group = img_xds.attrs["data_groups"][image_data_group_residual_name]
+    residual = image_planes(img_xds, data_group)
+    model = {
+        plane: model_pixels.get(plane, NO_FLUX)
+        for plane in np.ndindex(residual.shape[:3])
     }
+    if copy_residual:
+        copied = np.empty_like(residual)
+        copy_planes(copied, residual, processing_function_threads)
+        residual = copied
+    point_sources = {
+        channel: point_sources_of_channel(img_xds, channel, image_data_group_model_name)
+        for channel in np.ndindex(residual.shape[:2])
+    }
+    return {"residual": residual, "model": model, "point_sources": point_sources}
 
 
-def find_changed_planes(img_xds, previous, image_data_group_model_name="model"):
+def find_changed_planes(
+    img_xds,
+    previous,
+    processing_function_threads=1,
+    image_data_group_model_name="model",
+):
     """Which planes of the sky model have other pixels after a model update.
 
     A deconvolver can find components and change nothing: a component that is smaller than
@@ -102,6 +124,7 @@ def find_changed_planes(img_xds, previous, image_data_group_model_name="model"):
         Image directly after the model update.
     previous : dict
         From :func:`remember_model_step`, before it.
+    processing_function_threads : int, optional
     image_data_group_model_name : str, optional
         Data group whose ``sky`` is the sky model.
 
@@ -112,11 +135,9 @@ def find_changed_planes(img_xds, previous, image_data_group_model_name="model"):
     data_group = img_xds.attrs["data_groups"][image_data_group_model_name]
     models = image_planes(img_xds, data_group)
     has_changed = np.ones(models.shape[:3], dtype=bool)
-    for plane, (old_pixels, old_values) in previous["model"].items():
-        pixels = np.flatnonzero(models[plane])
-        has_changed[plane] = not (
-            np.array_equal(pixels, old_pixels)
-            and np.array_equal(models[plane].flat[pixels], old_values)
+    for plane, pixels in previous["model"].items():
+        has_changed[plane] = not has_these_pixels(
+            models[plane], pixels, processing_function_threads
         )
     return has_changed
 
@@ -124,6 +145,8 @@ def find_changed_planes(img_xds, previous, image_data_group_model_name="model"):
 def take_model_step(
     img_xds,
     previous,
+    model_pixels,
+    processing_function_threads=1,
     image_data_group_model_name="model",
     image_data_group_residual_name="residual",
 ):
@@ -175,6 +198,12 @@ def take_model_step(
         the next residual image shows them again.
     previous : dict
         From :func:`remember_model_step`, before the model update.
+    model_pixels : dict
+        The sky model after the residual update, from
+        :func:`~astroviper.processing_functions.imaging.residual_update.sky_model_pixels.find_model_pixels`.
+        Changed in place where the sky model changes.
+    processing_function_threads : int, optional
+        Number of planes at a time.
     image_data_group_model_name, image_data_group_residual_name : str, optional
         Data groups whose ``sky`` is the sky model and the residual image.
 
@@ -189,13 +218,31 @@ def take_model_step(
     data_groups = img_xds.attrs["data_groups"]
     models = image_planes(img_xds, data_groups[image_data_group_model_name])
     residuals = image_planes(img_xds, data_groups[image_data_group_residual_name])
-    part, slopes = np.ones(models.shape[:3]), np.zeros((2, *models.shape[:3]))
-    b_0_of_list, b_1_of_list = _slopes_of_point_sources(
+    slopes = _slopes_of_point_sources(
         img_xds,
         previous,
         image_data_group_model_name,
         image_data_group_residual_name,
     )
+    part, has_new_pixels = np.ones(models.shape[:3]), np.zeros(models.shape[:3], bool)
+
+    def add_slopes_of_pixels(plane):
+        old, new, size = (
+            previous["model"][plane],
+            model_pixels[plane],
+            models[plane].size,
+        )
+        n_pixel = sum(len(pixels) for pixels, _, _ in _changes(old, new, size))
+        sums = PairwiseSum(n_pixel), PairwiseSum(n_pixel)
+        images = previous["residual"][plane], residuals[plane]
+        for pixels, _, change in _changes(old, new, size):
+            has_new_pixels[plane] |= np.any(change)
+            for total, image in zip(sums, images, strict=True):
+                total.add(change * image.flat[pixels])
+        slopes[:, *plane] += [total.result() for total in sums]
+
+    for_planes(add_slopes_of_pixels, residuals, processing_function_threads)
+
     is_intensity = np.array([str(x) == "I" for x in img_xds.polarization.values])
     has_moved = {
         channel: is_intensity.any()
@@ -204,31 +251,20 @@ def take_model_step(
         )
         for channel, old in previous["point_sources"].items()
     }
+    # The parts as they are: a number out of the array ``part`` is in double precision, and the
+    # images are then mixed in it.
+    parts = {}
     # Stokes I comes first: the other planes may have to follow it.
     for plane in sorted(np.ndindex(part.shape), key=lambda at: not is_intensity[at[2]]):
         channel = plane[:2]
-        model, residual = models[plane], residuals[plane]
-        old_residual = previous["residual"][plane]
-        old_pixels, old_values = previous["model"][plane]
-        # The pixels with flux before or after the change, sorted.
-        pixels = np.union1d(old_pixels, np.flatnonzero(model))
-        old_model = np.zeros(pixels.size)
-        old_model[np.searchsorted(pixels, old_pixels)] = old_values
-        change = model.flat[pixels] - old_model
-        b_0 = np.sum(change * old_residual.flat[pixels]) + b_0_of_list[plane]
-        b_1 = np.sum(change * residual.flat[pixels]) + b_1_of_list[plane]
-        kept = _part_to_keep(b_0, b_1)
-        if has_moved[channel] and not is_intensity[plane[2]] and not np.any(change):
+        kept = _part_to_keep(*slopes[:, *plane])
+        if (
+            has_moved[channel]
+            and not is_intensity[plane[2]]
+            and not has_new_pixels[plane]
+        ):
             kept = part[channel][is_intensity][0]
-        if kept == 0.0:
-            model.flat[pixels] = old_model
-            residual[...] = old_residual
-        elif kept < 1.0:
-            model.flat[pixels] = old_model + kept * change
-            residual *= kept
-            residual += (1.0 - kept) * old_residual
-        part[plane] = kept
-        slopes[:, *plane] = b_0, b_1
+        part[plane] = parts[plane] = kept
     for channel, old in previous["point_sources"].items():
         new = point_sources_of_channel(img_xds, channel, image_data_group_model_name)
         if np.any(part[channel] < 1.0) and not _are_equal(old, new):
@@ -240,7 +276,50 @@ def take_model_step(
             set_point_sources_of_channel(
                 img_xds, channel, mixed, image_data_group_model_name
             )
+
+    def shorten(plane):
+        kept = parts[plane]
+        if kept == 1.0:
+            return
+        model, residual = models[plane], residuals[plane]
+        old, old_residual = previous["model"][plane], previous["residual"][plane]
+        for pixels, old_model, change in _changes(old, model_pixels[plane], model.size):
+            model.flat[pixels] = old_model + kept * change if kept else old_model
+
+        def mix(rows):
+            if kept:
+                residual[rows] *= kept
+                residual[rows] += (1.0 - kept) * old_residual[rows]
+            else:
+                residual[rows] = old_residual[rows]
+
+        for_row_blocks(mix, residual.shape)
+        model_pixels[plane] = find_pixels_with_flux(model) if kept else old
+
+    for_planes(shorten, residuals, processing_function_threads)
     return part, slopes
+
+
+def _changes(old, new, n_pixel):
+    """The change of a plane of the sky model with ``n_pixel`` pixels, part by part: the
+    pixels that have flux before or after it, as ascending indices into the flat plane, their
+    old values and what was added to them, both in double precision."""
+    has_lists = old.pixels is not None and new.pixels is not None
+    if has_lists and len(old.pixels) + len(new.pixels) <= _BLOCK_PIXELS:
+        pixels = np.union1d(old.pixels, new.pixels)
+        before, after = np.zeros((2, len(pixels)))
+        before[np.searchsorted(pixels, old.pixels)] = old.values
+        after[np.searchsorted(pixels, new.pixels)] = new.values
+        yield pixels, before, after - before
+        return
+    for start in range(0, n_pixel, _BLOCK_PIXELS):
+        stop = min(start + _BLOCK_PIXELS, n_pixel)
+        before, after = (
+            of_plane.between(start, stop).astype(np.float64) for of_plane in (old, new)
+        )
+        pixels = np.flatnonzero((before != 0) | (after != 0))
+        before = before[pixels]
+        yield start + pixels, before, after[pixels] - before
 
 
 def squares_after_part(before, after, part, slopes):
@@ -412,4 +491,4 @@ def _mix_point_sources(old, new, part, img_xds):
 
 def image_planes(img_xds, data_group):
     """The ``sky`` of a data group as an array with the dimensions of the planes first."""
-    return img_xds[data_group["sky"]].transpose(*_PLANE_DIMS).values
+    return img_xds[data_group["sky"]].transpose(*PLANE_DIMS).values

@@ -1,4 +1,5 @@
 import functools
+import math
 import time
 
 import numpy as np
@@ -24,6 +25,7 @@ from astroviper.processing_functions.imaging.utils.imaging_dict import (
     ITERATION_HISTORY_FIELDS,
     add_to_imaging_dict,
 )
+from astroviper.processing_functions.imaging.utils.row_blocks import copy_planes
 from astroviper.processing_functions.imaging.utils.shared_planes import (
     one_of_shared_planes,
 )
@@ -151,6 +153,12 @@ def validate_deconvolve_params(deconvolve_params, *, input_checked=False):
           makes them. Read by :func:`deconvolve` only, which then cleans region by region.
           ``clean_box``, ``record_iteration_history`` and ``exact_psf_subtraction`` need
           one PSF for the image and are refused beside it.
+        - ``keep_residual`` : bool, leave the residual image as it is, and clean a copy of
+          one plane after the other, or of all planes with ``max_point_sources``: the fit
+          needs them at once. Only with ``region_psf_xds``, where the planes follow each
+          other in any case. The imaging cycles set it: the rule for the length of a change
+          of the sky model needs the residual from before the model update. Read by
+          :func:`deconvolve` only. Default ``False``.
         - ``asp_stop_after_hogbom_run`` : bool, end an Asp model update after
           a Hogbom run as CASA and LibRA do (see :func:`asp_clean`). Default
           ``False``.
@@ -207,6 +215,7 @@ def validate_deconvolve_params(deconvolve_params, *, input_checked=False):
         "max_iter_divergence": 1,
         "record_iteration_history": False,
         "exact_psf_subtraction": False,
+        "keep_residual": False,
         "asp_stop_after_hogbom_run": False,
         "asp_residual_components": True,
         "asp_scale_significance": True,
@@ -355,7 +364,7 @@ def _per_plane_per_cycle_limits(deconvolve_params, nt, nf, npol, threshold_dtype
     return max_iter_per_cycle_updated, threshold_per_cycle
 
 
-def _plane_peak_abs_signed(arr, mask=None):
+def _plane_peak_abs_signed(arr, mask=None, processing_function_threads=1):
     """
     Return the signed value of a 2-D plane at its absolute-value peak.
 
@@ -377,23 +386,51 @@ def _plane_peak_abs_signed(arr, mask=None):
         Signed value of ``arr`` at its absolute-value maximum within the
         mask. NaN if every pixel is masked.
     """
-    return imgstats.plane_peak_abs_signed(arr, mask=mask)
+    return imgstats.plane_peak_abs_signed(arr, mask, processing_function_threads)
 
 
-def _peaks_and_model_flux(residual, mask, model, processing_function_threads):
+def _peaks(residual, mask, processing_function_threads):
     """The residual with the largest absolute value inside the mask and in the whole plane,
-    and the sum of the model (0 for ``None``), each ``[time, frequency, polarization]``."""
-    peak, peak_nomask, model_flux = np.zeros((3, *residual.shape[:-2]))
+    each ``[time, frequency, polarization]``."""
+    peak, peak_nomask = np.zeros((2, *residual.shape[:-2]))
+    of_each = max(1, processing_function_threads // peak.size)
 
     def of_plane(plane):
         inside = None if mask is None else mask[plane]
-        peak[plane] = _plane_peak_abs_signed(residual[plane], mask=inside)
-        peak_nomask[plane] = _plane_peak_abs_signed(residual[plane])
-        if model is not None:
-            model_flux[plane] = float(model[plane].sum())
+        peak[plane] = _plane_peak_abs_signed(residual[plane], inside, of_each)
+        peak_nomask[plane] = _plane_peak_abs_signed(residual[plane], None, of_each)
 
     imgstats.for_planes(of_plane, residual, processing_function_threads)
-    return peak, peak_nomask, model_flux
+    return peak, peak_nomask
+
+
+def _model_flux(model, processing_function_threads):
+    """The sum of each plane of the model, ``[time, frequency, polarization]``."""
+    model_flux = np.zeros(model.shape[:-2])
+
+    def of_plane(plane):
+        model_flux[plane] = float(model[plane].sum())
+
+    imgstats.for_planes(of_plane, model, processing_function_threads)
+    return model_flux
+
+
+def _statistics_after_update(
+    residual, mask, processing_function_threads, primary_beam, primary_beam_limit
+):
+    """What :func:`create_imaging_dict` needs of the residual after a model update."""
+    peakres, peakres_nomask = _peaks(residual, mask, processing_function_threads)
+    return {
+        **imgstats.cube_residual_statistics(
+            residual,
+            mask,
+            processing_function_threads,
+            primary_beam,
+            primary_beam_limit,
+        ),
+        "peakres": peakres,
+        "peakres_nomask": peakres_nomask,
+    }
 
 
 def starting_statistics(
@@ -444,12 +481,13 @@ def starting_statistics(
     mask_name = residual_data_group.get("mask", None)
     mask_arr = img_xds[mask_name].values if mask_name in img_xds else None
 
-    start_peakres, start_peakres_nomask, start_model_flux = _peaks_and_model_flux(
-        residual_arr,
-        mask_arr,
-        None if zero_model else model_arr,
-        processing_function_threads,
+    start_peakres, start_peakres_nomask = _peaks(
+        residual_arr, mask_arr, processing_function_threads
     )
+    if zero_model:
+        start_model_flux = np.zeros(model_arr.shape[:-2])
+    else:
+        start_model_flux = _model_flux(model_arr, processing_function_threads)
     start_model_flux += sum(
         point_source_flux_by_sign(
             img_xds, image_data_group_in_name, image_data_group_out_name
@@ -476,13 +514,11 @@ def create_imaging_dict(
     Parameters
     ----------
     img_xds : xarray.Dataset
-        Image dataset providing the residual via the input data group
-        and the model and (optional) mask via the modified output data
-        group, plus the ``time``, ``frequency``, and ``polarization``
-        coordinates.
+        Image dataset providing the model via the output data group, plus the
+        ``time``, ``frequency``, and ``polarization`` coordinates.
     image_data_group_in_name : str
-        Name of the input data group whose ``"sky"`` key resolves to the
-        post-CLEAN residual variable and ``"mask"`` to the optional mask.
+        Name of the data group with the primary beam, for the flux of the listed
+        point sources.
     image_data_group_out_name : str
         Name of the modified output data group whose ``"sky"`` key
         resolves to the post-CLEAN model variable.
@@ -501,6 +537,9 @@ def create_imaging_dict(
         - ``min_psf_fraction``, ``max_psf_fraction``, ``max_psf_sidelobe``
         - ``masksum`` : ``(nt, nf, np)`` per-plane count of valid (unmasked)
           pixels.
+        - ``peakres``, ``peakres_nomask`` and the statistics of
+          :data:`~astroviper.processing_functions.image_analysis.image_statistics.RESIDUAL_STATISTICS` :
+          ``(nt, nf, np)``, of the residual after the model update.
 
         Optional key: ``stop_code``, an ``(nt, nf, np)`` int array of the
         reason the deconvolver ended each plane's model update (its iteration
@@ -535,14 +574,8 @@ def create_imaging_dict(
         Per-plane deconvolution statistics keyed by
         ``Key(time, pol, chan)``.
     """
-    residual_data_group = img_xds.attrs["data_groups"][image_data_group_in_name]
     model_data_group = img_xds.attrs["data_groups"][image_data_group_out_name]
-
-    residual_arr = img_xds[residual_data_group["sky"]].values
     model_arr = img_xds[model_data_group["sky"]].values
-
-    mask_name = residual_data_group.get("mask", None)
-    mask_arr = img_xds[mask_name].values if mask_name in img_xds else None
 
     ntime = img_xds.sizes["time"]
     nchan = img_xds.sizes["frequency"]
@@ -571,19 +604,15 @@ def create_imaging_dict(
         for field in COMPONENT_COUNT_FIELDS
         if field in selected_calculations
     }
-    residual_statistics = imgstats.cube_residual_statistics(
-        residual_arr,
-        mask_arr,
-        processing_function_threads,
-        primary_beam_of_noise(img_xds, image_data_group_in_name),
-        deconvolve_params.get("primary_beam_limit", 0.0),
-    )
+    residual_statistics = {
+        field: selected_calculations[field] for field in imgstats.RESIDUAL_STATISTICS
+    }
+    peakres = selected_calculations["peakres"]
+    peakres_nomask = selected_calculations["peakres_nomask"]
     model_flux_positive, model_flux_negative = imgstats.cube_flux_by_sign(
         model_arr, processing_function_threads
     )
-    peakres, peakres_nomask, model_flux = _peaks_and_model_flux(
-        residual_arr, mask_arr, model_arr, processing_function_threads
-    )
+    model_flux = _model_flux(model_arr, processing_function_threads)
     # The model flux is that of the pixels and of the listed point sources.
     listed_positive, listed_negative = point_source_flux_by_sign(
         img_xds, image_data_group_in_name, image_data_group_out_name
@@ -609,9 +638,7 @@ def create_imaging_dict(
     threshold_per_cycle_is_per_plane = np.ndim(threshold_per_cycle_used) > 0
     refinement_threshold = deconvolve_params.get("refinement_threshold_per_cycle")
     if refinement_threshold is not None:
-        refinement_threshold = np.broadcast_to(
-            refinement_threshold, residual_arr.shape[:3]
-        )
+        refinement_threshold = np.broadcast_to(refinement_threshold, iters.shape)
 
     imaging_dict = {}
 
@@ -703,7 +730,8 @@ def deconvolve(
     in C++.
 
     The residual and model image variables of ``img_xds`` are mutated in
-    place: the residual has CLEAN components subtracted from it, and the
+    place: the residual has CLEAN components subtracted from it, unless
+    ``deconvolve_params["keep_residual"]``, and the
     model has the same components added. The per-plane ``(time,
     frequency, polarization)`` loop is delegated to the C++ binding,
     which dispatches planes across ``processing_function_threads`` ``std::thread``
@@ -717,7 +745,8 @@ def deconvolve(
         Image dataset containing the residual, PSF, and (optionally)
         model variables with dimensions
         ``(time, frequency, polarization, y, x)``. The residual and
-        model variables are updated in place.
+        model variables are updated in place, the residual not with
+        ``deconvolve_params["keep_residual"]``.
     deconvolver : str, optional
         Deconvolver to use. ``"hogbom"`` (default) for Hogbom
         CLEAN or ``"asp"`` for Adaptive Scale Pixel CLEAN.
@@ -920,6 +949,9 @@ def deconvolve(
     deconvolve_params = validate_deconvolve_params(
         deconvolve_params, input_checked=True
     )
+    keep_residual = deconvolve_params["keep_residual"]
+    if keep_residual and region_psf_xds is None:
+        raise ValueError("keep_residual = True needs region_psf_xds.")
 
     max_psf_fraction = deconvolve_params["max_psf_fraction"]
     min_psf_fraction = deconvolve_params["min_psf_fraction"]
@@ -978,8 +1010,14 @@ def deconvolve(
     of_point_sources = {}
     if deconvolve_params.get("max_point_sources"):
         start = time.time()
+        if keep_residual:
+            # The fit takes all planes of a channel together.
+            copied = np.empty_like(residual_arr)
+            copy_planes(copied, residual_arr, processing_function_threads)
+            residual_arr = copied
         of_point_sources = fit_point_sources(
             img_xds,
+            residual_arr,
             psf_arr,
             _mask_in_box(mask_arr, deconvolve_params["clean_box"], residual_arr.shape),
             limits[1],
@@ -1023,42 +1061,8 @@ def deconvolve(
         model_update_in_levels,
     )
 
-    def clean(mask_cube, max_iter_per_cycle_updated, threshold_per_cycle):
-        """Run the deconvolver once for all planes."""
-        if region_psf_xds is not None:
-            return model_update_by_regions(
-                deconvolver,
-                region_psf_xds,
-                residual_arr,
-                model_arr,
-                mask_cube,
-                max_iter_per_cycle_updated,
-                threshold_per_cycle,
-                deconvolve_params,
-                processing_function_threads,
-                n_planes_at_once=n_planes_at_once,
-                kernels=kernels,
-            )
-        return DECONVOLVERS[deconvolver].deconvolve(
-            residual_cube=residual_arr,
-            psf_cube=psf_arr,
-            model_cube=model_arr,
-            deconvolve_params={
-                **deconvolve_params,
-                "max_iter_per_cycle_updated": max_iter_per_cycle_updated,
-                "threshold_per_cycle": threshold_per_cycle,
-            },
-            processing_function_threads=processing_function_threads,
-            mask_cube=mask_cube,
-            n_planes_at_once=n_planes_at_once,
-            kernels=kernels,
-            input_checked=True,
-        )
-
     refinement_threshold = deconvolve_params.get("refinement_threshold_per_cycle")
-    if refinement_threshold is None:
-        results = clean(mask_arr, *limits)
-    else:
+    if refinement_threshold is not None:
         _check_mask_type(mask_arr)
         role = "beam_fit_params_point_spread_function"
         if role not in data_group_in:
@@ -1066,16 +1070,90 @@ def deconvolve(
                 "refinement_threshold_per_cycle needs the clean beam, but the data group "
                 f"{image_data_group_in_name!r} has no {role!r}."
             )
-        results = model_update_in_levels(
-            clean,
-            residual_arr,
-            model_arr,
-            _mask_in_box(mask_arr, deconvolve_params["clean_box"], residual_arr.shape),
-            *limits,
-            np.broadcast_to(refinement_threshold, residual_arr.shape[:3]),
-            img_xds[data_group_in[role]].values,
-            [np.diff(img_xds[axis].values[:2]).item() for axis in ("l", "m")],
+        beams = img_xds[data_group_in[role]].values
+        refinement_threshold = np.broadcast_to(
+            refinement_threshold, residual_arr.shape[:3]
         )
+    beam_of_noise = primary_beam_of_noise(img_xds, image_data_group_in_name)
+
+    def update(planes, residual_cube):
+        """Run the model update of the ``planes``, three slices of the cube, whose residual
+        is ``residual_cube``. Changes it and the model in place. Returns what the deconvolver
+        does and the statistics of the residual after it."""
+        model_cube = model_arr[planes]
+        mask_of_planes = None if mask_arr is None else mask_arr[planes]
+        params = dict(deconvolve_params)
+        if isinstance(params.get(positive_only), tuple):
+            params[positive_only] = params[positive_only][planes[2]]
+        if np.ndim(params.get("threshold")) > 0:
+            of_all = np.broadcast_to(params["threshold"], residual_arr.shape[:3])
+            params["threshold"] = of_all[planes]
+
+        def clean(mask_cube, max_iter_per_cycle_updated, threshold_per_cycle):
+            """Run the deconvolver once for all of these planes."""
+            if region_psf_xds is not None:
+                return model_update_by_regions(
+                    deconvolver,
+                    region_psf_xds.isel(time=planes[0], frequency=planes[1]),
+                    residual_cube,
+                    model_cube,
+                    mask_cube,
+                    max_iter_per_cycle_updated,
+                    threshold_per_cycle,
+                    params,
+                    processing_function_threads,
+                    n_planes_at_once=n_planes_at_once,
+                    kernels=kernels,
+                )
+            return DECONVOLVERS[deconvolver].deconvolve(
+                residual_cube=residual_cube,
+                psf_cube=psf_arr,
+                model_cube=model_cube,
+                deconvolve_params={
+                    **params,
+                    "max_iter_per_cycle_updated": max_iter_per_cycle_updated,
+                    "threshold_per_cycle": threshold_per_cycle,
+                },
+                processing_function_threads=processing_function_threads,
+                mask_cube=mask_cube,
+                n_planes_at_once=n_planes_at_once,
+                kernels=kernels,
+                input_checked=True,
+            )
+
+        of_planes = [limit[planes] for limit in limits]
+        if refinement_threshold is None:
+            results = clean(mask_of_planes, *of_planes)
+        else:
+            of_beams = planes if beams.shape[2] > 1 else planes[:2]
+            results = model_update_in_levels(
+                clean,
+                residual_cube,
+                model_cube,
+                _mask_in_box(
+                    mask_of_planes, deconvolve_params["clean_box"], residual_cube.shape
+                ),
+                *of_planes,
+                refinement_threshold[planes],
+                beams[of_beams],
+                [np.diff(img_xds[axis].values[:2]).item() for axis in ("l", "m")],
+            )
+        statistics = _statistics_after_update(
+            residual_cube,
+            mask_of_planes,
+            processing_function_threads,
+            None if beam_of_noise is None else beam_of_noise[planes],
+            deconvolve_params.get("primary_beam_limit", 0.0),
+        )
+        return {**results, **statistics}
+
+    if keep_residual:
+        is_copy = bool(of_point_sources)
+        results = _update_in_copies(
+            update, residual_arr, processing_function_threads, is_copy
+        )
+    else:
+        results = update(3 * (slice(None),), residual_arr)
     n_diverged_windows = results.get("n_diverged_windows")
     if n_diverged_windows is not None and n_diverged_windows.any():
         # The caller sees one part of the image, and only this model update. A warning for
@@ -1113,7 +1191,13 @@ def deconvolve(
             "stop_code": stop_code,
             **{
                 field: results[field]
-                for field in ITERATION_HISTORY_FIELDS + COMPONENT_COUNT_FIELDS
+                for field in (
+                    *ITERATION_HISTORY_FIELDS,
+                    *COMPONENT_COUNT_FIELDS,
+                    *imgstats.RESIDUAL_STATISTICS,
+                    "peakres",
+                    "peakres_nomask",
+                )
                 if field in results
             },
         },
@@ -1122,6 +1206,59 @@ def deconvolve(
     if of_point_sources:
         record_cycle_time(imaging_dict, "t_fit_point_sources", t_fit_point_sources)
     return imaging_dict
+
+
+def n_planes_copied(n_polarization, image_shape):
+    """
+    How many planes a model update with ``keep_residual`` copies and cleans at once.
+
+    Large ones follow each other: then all threads take one plane. The threads would spend
+    a good part of their time on starting for the statistics of small ones. The fit of the
+    listed point sources comes before and needs a copy of all planes. Then no other copy is
+    made, and so many planes are cleaned at once.
+
+    Parameters
+    ----------
+    n_polarization : int
+    image_shape : sequence of int, [2]
+        Pixels along ``l`` and ``m``.
+
+    Returns
+    -------
+    int
+        Those of one time and channel that have together at most four million pixels, or one.
+    """
+    return min(n_polarization, max(1, (1 << 22) // math.prod(image_shape)))
+
+
+def _update_in_copies(
+    update, residual_cube, processing_function_threads, is_copy=False
+):
+    """Run the model update of :func:`n_planes_copied` planes after the other, each time with
+    a copy of their residual, or with the residual itself if this is a copy.
+
+    ``update`` takes the three slices of the planes and their residual, which it changes.
+    Returns its results for all planes. No plane has an iteration history."""
+    results = {}
+    *n_time_channel, n_polarization = residual_cube.shape[:3]
+    n_at_once = n_planes_copied(n_polarization, residual_cube.shape[3:])
+    if not is_copy:
+        copied = np.empty_like(residual_cube[:1, :1, :n_at_once])
+    for i_time, i_channel in np.ndindex(*n_time_channel):
+        for first in range(0, n_polarization, n_at_once):
+            last = min(first + n_at_once, n_polarization)
+            planes = np.s_[i_time : i_time + 1, i_channel : i_channel + 1, first:last]
+            residual = residual_cube[planes]
+            if not is_copy:
+                copy = copied[:, :, : last - first]
+                copy_planes(copy, residual, processing_function_threads)
+                residual = copy
+            for name, value in update(planes, residual).items():
+                of_all = results.setdefault(
+                    name, np.zeros(residual_cube.shape[:3], np.asarray(value).dtype)
+                )
+                of_all[planes] = value
+    return results
 
 
 def _check_mask_type(mask_cube):

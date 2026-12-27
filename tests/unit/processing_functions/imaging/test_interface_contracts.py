@@ -777,7 +777,8 @@ def _cube_residual_update(stages, beam_models=False):
             },
         },
     )
-    model = _taylor_plane().rename("SKY_MODEL")
+    dims = ("time", "frequency", "polarization", "l", "m")
+    model = xr.DataArray([[[[[0.0, 1.0], [2.0, 0.0]]]]], dims=dims, name="SKY_MODEL")
     grid_df = pd.DataFrame({"T_vis_grid": [0.5]})
 
     def make_residual_image(image):
@@ -821,6 +822,11 @@ def _cube_residual_update(stages, beam_models=False):
             else {}
         )
         assert img_xds.SKY_MODEL.identical(model)
+        # The cycles with beam models keep the sky model as a list of its pixels.
+        kept = overrides["setup_products"].get("model_pixels", {})
+        assert {plane: p.pixels.tolist() for plane, p in kept.items()} == (
+            {(0, 0, 0): [1, 2]} if beam_models else {}
+        )
         assert list(timing_df) == [
             "T_gcf",
             "T_degrid",

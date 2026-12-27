@@ -355,7 +355,10 @@ class ImagerCube(Imager):
             (:func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.apply_flat_noise_matrix`).
             Q and U of the residual and of the model refer to the axis ``m`` of the image.
             A gridder with ``applies_beam`` needs its ``gcf_xds``, too, and the products
-            must be those of the same gridder.
+            must be those of the same gridder. After a sky model was predicted there is
+            also ``model_pixels``, its pixels with flux as
+            :func:`~astroviper.processing_functions.imaging.residual_update.sky_model_pixels.find_model_pixels`
+            returns them.
         visibility_prediction_params : dict or None, optional
             How the visibilities of the sky model are predicted with ``beam_models``;
             ``None`` without them. ``None`` or a dict with some of these keys:

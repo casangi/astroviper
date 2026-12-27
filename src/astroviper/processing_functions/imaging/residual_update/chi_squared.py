@@ -17,6 +17,9 @@ import numpy as np
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
 )
+from astroviper.processing_functions.imaging.residual_update.sky_model_pixels import (
+    NO_FLUX,
+)
 from astroviper.processing_functions.imaging.residual_update.take_model_step import (
     image_planes,
     squares_after_part,
@@ -182,6 +185,7 @@ def remember_best_model(
     history,
     n_model_updates,
     chi_squared_excess,
+    model_pixels,
     previous=None,
     image_data_group_model_name="model",
     image_data_group_residual_name="residual",
@@ -197,17 +201,20 @@ def remember_best_model(
     Parameters
     ----------
     img_xds : xarray.Dataset
-        Image after :func:`add_chi_squared` and, if there was a model update, with a sky
-        model.
+        Image after :func:`add_chi_squared`.
     history : dict
         Empty before the first residual update. Changed in place: what this module keeps
         of each channel ``(time, frequency)``. This has the best sky model, as the pixels
-        that are not zero and their values, and its listed point sources.
+        with flux of each polarization, and its listed point sources.
     n_model_updates : int
         The number of model updates until now.
     chi_squared_excess : numpy.ndarray, [n_time, n_frequency]
         The first array of :func:`chi_squared_excess`: 0 but after a change that was
         shortened.
+    model_pixels : dict
+        The sky model, from
+        :func:`~astroviper.processing_functions.imaging.residual_update.sky_model_pixels.find_model_pixels`;
+        empty before the first model update.
     previous : dict, optional
         From
         :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.remember_model_step`
@@ -215,11 +222,8 @@ def remember_best_model(
         call: a residual update of the same sky model makes chi squared exact.
     image_data_group_model_name, image_data_group_residual_name : str, optional
     """
-    data_groups = img_xds.attrs["data_groups"]
-    models = None
-    if image_data_group_model_name in data_groups:
-        models = image_planes(img_xds, data_groups[image_data_group_model_name])
-    name = data_groups[image_data_group_residual_name]["chi_squared_imaging"]
+    data_group = img_xds.attrs["data_groups"][image_data_group_residual_name]
+    name = data_group["chi_squared_imaging"]
     for channel, value in np.ndenumerate(img_xds[name].values - chi_squared_excess):
         kept = history.setdefault(
             channel,
@@ -236,8 +240,10 @@ def remember_best_model(
         )
         if kept["stop_code"] is not None:
             continue
-        planes = [] if models is None else models[channel]
-        model = [_pixels_and_values(plane) for plane in planes]
+        model = [
+            model_pixels.get((*channel, polarization), NO_FLUX)
+            for polarization in range(img_xds.sizes["polarization"])
+        ]
         point_sources = point_sources_of_channel(
             img_xds, channel, image_data_group_model_name
         )
@@ -261,6 +267,7 @@ def remember_best_model(
 def return_to_best_model(
     img_xds,
     history,
+    model_pixels,
     stop_codes=None,
     has_two_levels=False,
     image_data_group_model_name="model",
@@ -285,6 +292,8 @@ def return_to_best_model(
     history : dict
         From :func:`remember_best_model`. Changed in place: why a channel got its best sky
         model back.
+    model_pixels : dict
+        The one that :func:`remember_best_model` got. Changed in place with the sky model.
     stop_codes : numpy.ndarray of int, [n_time, n_frequency, n_polarization], optional
         At the end of a run, when chi squared is exact: the stop code of each plane
         (:func:`~astroviper.processing_functions.imaging.utils.cycle_control.check_convergence`).
@@ -314,8 +323,9 @@ def return_to_best_model(
             data_group = img_xds.attrs["data_groups"][image_data_group_model_name]
             planes = image_planes(img_xds, data_group)[channel]
             planes[...] = 0.0
-            for plane, (pixels, values) in zip(planes, kept["model"], strict=False):
-                plane.flat[pixels] = values
+            for polarization, pixels in enumerate(kept["model"]):
+                pixels.write(planes[polarization])
+                model_pixels[*channel, polarization] = pixels
             if has_point_source_list(img_xds, image_data_group_model_name):
                 set_point_sources_of_channel(
                     img_xds,
@@ -342,22 +352,13 @@ def _is_larger(value, other, start):
     return value > max((1.0 + _SMALLEST_GROWTH) * other, _ROUNDING * start)
 
 
-def _pixels_and_values(plane):
-    """The pixels of a sky model that are not zero, in the flat plane, and their values."""
-    pixels = np.flatnonzero(plane)
-    return pixels, plane.flat[pixels]
-
-
 def _has_changed(model, point_sources, previous, channel):
     """Whether the sky model of a channel has other pixels, values or listed point sources
     than before."""
-    before = [previous["point_sources"][channel]]
-    before += [previous["model"][*channel, plane] for plane in range(len(model))]
     return any(
-        not np.array_equal(new, old)
-        for part, part_before in zip([point_sources, *model], before, strict=True)
-        for new, old in zip(part, part_before, strict=True)
-    )
+        not plane.is_same(previous["model"][*channel, polarization])
+        for polarization, plane in enumerate(model)
+    ) or not all(map(np.array_equal, point_sources, previous["point_sources"][channel]))
 
 
 def record_best_model(cycle_control_state, imaging_dict, history):

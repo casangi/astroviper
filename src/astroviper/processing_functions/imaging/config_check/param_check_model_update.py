@@ -274,6 +274,7 @@ def check_model_update(config, *, mode, require_complete=False):
         "psf_region_size",
         "max_point_sources",
         "region_psf_xds",
+        "keep_residual",
         "entropy_stop",
         "entropy_max_snr",
         "entropy_spatial_bins",
@@ -417,6 +418,7 @@ def check_model_update(config, *, mode, require_complete=False):
     # The deconvolver classes declare who records the history and who subtracts
     # a PSF of twice the image size.
     boolean_controls = (
+        "keep_residual",
         "asp_stop_after_hogbom_run",
         "asp_residual_components",
         "asp_scale_significance",

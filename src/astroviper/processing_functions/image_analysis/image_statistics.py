@@ -282,6 +282,22 @@ def _rows_per_block(plane):
     return max(1, SCAN_BLOCK_ELEMENTS // max(1, plane.shape[-1]))
 
 
+def _of_blocks(function, plane, processing_function_threads=1):
+    """What ``function`` returns for each block of rows of a plane, which it gets as a slice,
+    in the order of the rows."""
+    n_rows = _rows_per_block(plane)
+    blocks = [slice(row, row + n_rows) for row in range(0, plane.shape[0], n_rows)]
+    if processing_function_threads <= 1:
+        return map(function, blocks)
+    with ThreadPoolExecutor(processing_function_threads) as pool:
+        return list(pool.map(function, blocks))
+
+
+def _threads_of_a_plane(cube, processing_function_threads):
+    """The threads for the blocks of one plane while the others go to the other planes."""
+    return max(1, processing_function_threads // max(1, math.prod(cube.shape[:-2])))
+
+
 def for_planes(function, cube, processing_function_threads=1):
     """
     Call a function for every plane of a cube, several at a time in threads.
@@ -300,7 +316,7 @@ def for_planes(function, cube, processing_function_threads=1):
         list(pool.map(function, np.ndindex(cube.shape[:-2])))
 
 
-def plane_peak_abs_signed(plane, mask=None):
+def plane_peak_abs_signed(plane, mask=None, processing_function_threads=1):
     """
     Signed value of a plane at its largest absolute value, without a copy of
     the plane.
@@ -316,30 +332,27 @@ def plane_peak_abs_signed(plane, mask=None):
         2-D image plane.
     mask : numpy.ndarray, optional
         Array of the same shape; only pixels where ``mask > 0.5`` count.
+    processing_function_threads : int, optional
 
     Returns
     -------
     float
         Signed value at the absolute peak. NaN when no pixel counts.
     """
-    rows = _rows_per_block(plane)
-    best = -1.0
-    best_index = None
-    n_columns = plane.shape[-1]
-    for start in range(0, plane.shape[0], rows):
-        block = plane[start : start + rows]
-        magnitude = np.abs(block)
+
+    def peak(rows):
+        magnitude = np.abs(plane[rows])
         magnitude[np.isnan(magnitude)] = -1.0
         if mask is not None:
-            magnitude[~(mask[start : start + rows] > 0.5)] = -1.0
+            magnitude[~(mask[rows] > 0.5)] = -1.0
         flat = int(np.argmax(magnitude))
-        value = float(magnitude.flat[flat])
+        return float(magnitude.flat[flat]), float(plane[rows].flat[flat])
+
+    best, signed = -1.0, float("nan")
+    for value, with_sign in _of_blocks(peak, plane, processing_function_threads):
         if value > best:
-            best = value
-            best_index = (start + flat // n_columns, flat % n_columns)
-    if best_index is None or best < 0.0:
-        return float("nan")
-    return float(plane[best_index])
+            best, signed = value, with_sign
+    return signed
 
 
 def plane_extrema(plane, mask=None):
@@ -467,7 +480,11 @@ def _mad_step(n_pixels):
 
 
 def plane_residual_statistics(
-    plane, mask=None, primary_beam=None, primary_beam_limit=0.0
+    plane,
+    mask=None,
+    processing_function_threads=1,
+    primary_beam=None,
+    primary_beam_limit=0.0,
 ):
     """
     Statistics of a residual plane inside and outside a mask, without a copy
@@ -483,6 +500,8 @@ def plane_residual_statistics(
         2-D residual plane.
     mask : numpy.ndarray, optional
         Array of the same shape; the mask is where ``mask > 0.5``.
+    processing_function_threads : int, optional
+        The result does not depend on it.
     primary_beam : numpy.ndarray, optional
         Array of the same shape, for a plane whose noise ends with its
         primary beam: only the pixels with a primary beam of at least
@@ -498,7 +517,6 @@ def plane_residual_statistics(
         subsample of at most :data:`MAD_SAMPLES` pixels of the plane), and
         the skew and the excess kurtosis inside it.
     """
-    rows = _rows_per_block(plane)
 
     def pixels_that_count(values, part):
         counted = np.isfinite(values)
@@ -506,36 +524,43 @@ def plane_residual_statistics(
             counted &= primary_beam_support(primary_beam[part], primary_beam_limit)
         return counted
 
-    count = {True: 0, False: 0}
-    squares = {True: 0.0, False: 0.0}
-    total = 0.0
-    largest, smallest = -np.inf, np.inf
-    for start in range(0, plane.shape[0], rows):
-        block = np.asarray(plane[start : start + rows], dtype=np.float64)
-        finite = pixels_that_count(block, np.s_[start : start + rows])
-        inside = finite if mask is None else finite & (mask[start : start + rows] > 0.5)
-        for region, selected in ((True, inside), (False, finite & ~inside)):
+    def of_block(rows):
+        """The number of the pixels and the sum of their squares, outside and inside the mask,
+        and inside it their sum, the largest and the smallest one."""
+        block = np.asarray(plane[rows], dtype=np.float64)
+        finite = pixels_that_count(block, rows)
+        inside = finite if mask is None else finite & (mask[rows] > 0.5)
+        found = []
+        for selected in (finite & ~inside, inside):
             values = block[selected]
-            count[region] += values.size
             # No np.dot here: OpenBLAS built with OpenMP returns wrong products when threads
             # of one process call it at once.
-            squares[region] += float(np.square(values).sum())
-            if region and values.size:
-                total += float(values.sum())
-                largest = max(largest, float(values.max()))
-                smallest = min(smallest, float(values.min()))
-    n = count[True]
+            found += values.size, float(np.square(values).sum())
+        if not values.size:
+            return *found, 0.0, -np.inf, np.inf
+        return *found, float(values.sum()), float(values.max()), float(values.min())
+
+    def central_sums(rows):
+        """The sums for the second, third and fourth central moment inside the mask."""
+        block = np.asarray(plane[rows], dtype=np.float64)
+        inside = pixels_that_count(block, rows)
+        if mask is not None:
+            inside &= mask[rows] > 0.5
+        d = block[inside] - mean
+        d2 = d * d
+        return d2.sum(), (d2 * d).sum(), (d2 * d2).sum()
+
+    # The sums of the blocks are added in the order of the rows, whatever thread made them.
+    totals, largest, smallest = np.zeros(5), -np.inf, np.inf
+    for *sums, high, low in _of_blocks(of_block, plane, processing_function_threads):
+        totals += sums
+        largest, smallest = max(largest, high), min(smallest, low)
+    n_outside, squares_outside, n, squares, total = totals.tolist()
     mean = total / n if n else np.nan
     central = np.zeros(3)  # second, third and fourth central moments x n
     if n:
-        for start in range(0, plane.shape[0], rows):
-            block = np.asarray(plane[start : start + rows], dtype=np.float64)
-            inside = pixels_that_count(block, np.s_[start : start + rows])
-            if mask is not None:
-                inside &= mask[start : start + rows] > 0.5
-            d = block[inside] - mean
-            d2 = d * d
-            central += (d2.sum(), (d2 * d).sum(), (d2 * d2).sum())
+        for sums in _of_blocks(central_sums, plane, processing_function_threads):
+            central += sums
     m2, m3, m4 = central / n if n else (np.nan,) * 3
     step = _mad_step(plane.size)
     sample = np.asarray(plane[::step, ::step], dtype=np.float64)
@@ -548,12 +573,11 @@ def plane_residual_statistics(
         else np.nan
     )
 
-    def rms(region):
-        return np.sqrt(squares[region] / count[region]) if count[region] else np.nan
-
     return {
-        "rms_in_mask": float(rms(True)),
-        "rms_outside_mask": float(rms(False)),
+        "rms_in_mask": math.sqrt(squares / n) if n else np.nan,
+        "rms_outside_mask": math.sqrt(squares_outside / n_outside)
+        if n_outside
+        else np.nan,
         "max_in_mask": largest if n else np.nan,
         "min_in_mask": smallest if n else np.nan,
         "mad_rms_outside_mask": mad,
@@ -579,7 +603,7 @@ def cube_residual_statistics(
     mask : numpy.ndarray, optional
         Array of the shape of ``cube``.
     processing_function_threads : int, optional
-        Number of planes at a time.
+        The planes share them, and then the blocks of rows of each plane.
     primary_beam : numpy.ndarray, optional
         Array of the shape of ``cube``.
     primary_beam_limit : float, optional
@@ -591,11 +615,13 @@ def cube_residual_statistics(
         :data:`RESIDUAL_STATISTICS`.
     """
     result = {name: np.empty(cube.shape[:-2]) for name in RESIDUAL_STATISTICS}
+    of_each = _threads_of_a_plane(cube, processing_function_threads)
 
     def of_plane(index):
         stats = plane_residual_statistics(
             cube[index],
             None if mask is None else mask[index],
+            of_each,
             None if primary_beam is None else primary_beam[index],
             primary_beam_limit,
         )
@@ -615,7 +641,7 @@ def residual_statistics_bytes(cube_shape, processing_function_threads=1):
     cube_shape : sequence of int
         Shape of the cube; the last two axes are the image plane.
     processing_function_threads : int, optional
-        Number of planes at a time.
+        As that function takes them.
 
     Returns
     -------
@@ -624,12 +650,14 @@ def residual_statistics_bytes(cube_shape, processing_function_threads=1):
     """
     plane = cube_shape[-2:]
     step = _mad_step(math.prod(plane))
-    # Of a plane four arrays of its subsample, or five of a block of its rows.
+    n_plane = math.prod(cube_shape[:-2])
+    planes = min(max(1, processing_function_threads), n_plane)
+    of_each = max(1, processing_function_threads // max(1, n_plane))
+    # Of a plane four arrays of its subsample, or five of each block of its rows.
     of_plane = max(
         4 * math.prod(math.ceil(n / step) for n in plane),
-        5 * min(math.prod(plane), SCAN_BLOCK_ELEMENTS),
+        5 * min(math.prod(plane), of_each * SCAN_BLOCK_ELEMENTS),
     )
-    planes = min(max(1, processing_function_threads), math.prod(cube_shape[:-2]))
     return 8 * planes * of_plane
 
 

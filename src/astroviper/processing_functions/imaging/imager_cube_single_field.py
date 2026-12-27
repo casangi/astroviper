@@ -134,7 +134,8 @@ class ImagerCubeSingleField(ImagerCube):
         else only the turn to the correlation basis; the image, back in Stokes
         parameters
         (:func:`~astroviper.processing_functions.imaging.residual_update.make_residual_image.make_residual_image`),
-        after which the model returns to the dataset; and the timing frame. With
+        after which the model returns to the dataset: meanwhile only its pixels with
+        flux are in memory; and the timing frame. With
         the products of ``beam_models`` in ``setup_products``
         :func:`~astroviper.processing_functions.imaging.residual_update.predict_sky_model.predict_sky_model_visibilities`
         makes the model visibilities, and the image has flat noise; a ``gcf_xds``
@@ -178,6 +179,11 @@ class ImagerCubeSingleField(ImagerCube):
         from astroviper.processing_functions.imaging.residual_update.predict_sky_model import (
             PREDICTION_STAGES,
             predict_sky_model_visibilities,
+        )
+        from astroviper.processing_functions.imaging.residual_update.sky_model_pixels import (
+            find_model_pixels,
+            with_pixels,
+            without_pixels,
         )
 
         if image_data_variables_keep is None:
@@ -246,6 +252,10 @@ class ImagerCubeSingleField(ImagerCube):
                         kernels=kernels,
                     )
                 )
+            model_pixels = find_model_pixels(model, processing_function_threads)
+            model = without_pixels(model)
+            if has_beam_models:
+                setup_products["model_pixels"] = model_pixels
 
             start = time.time()
             calculate_residual_visibilities(
@@ -286,7 +296,7 @@ class ImagerCubeSingleField(ImagerCube):
             kernels=kernels,
         )
         if model_exists:
-            img_xds[model.name] = model
+            img_xds[model.name] = with_pixels(model, model_pixels)
         if has_beam_models:
             start = time.time()
             add_chi_squared(

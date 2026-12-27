@@ -10,6 +10,9 @@ from astroviper.processing_functions.imaging.residual_update import (
     chi_squared,
     take_model_step,
 )
+from astroviper.processing_functions.imaging.residual_update.sky_model_pixels import (
+    find_model_pixels,
+)
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     check_convergence,
     ensure_planes,
@@ -185,18 +188,29 @@ def test_a_channel_gets_its_best_sky_model_back():
             excess[0, channel] = float(whole) - float(left or whole)
         if n == 1:
             _add_sky_model(img_xds, sky_models)
+        pixels = {}
         if n > 0:
             for name, of_updates in sky_models.items():
                 img_xds[name].values[0, going_on] = of_updates[n, 0, going_on]
-        chi_squared.remember_best_model(img_xds, history, min(n, 5), excess, previous)
-        has_returned = chi_squared.return_to_best_model(img_xds, history)
-        previous = take_model_step.remember_model_step(img_xds) if n < 5 else None
+            pixels = find_model_pixels(img_xds.SKY_MODEL)
+        chi_squared.remember_best_model(
+            img_xds, history, min(n, 5), excess, pixels, previous
+        )
+        has_returned = chi_squared.return_to_best_model(img_xds, history, pixels)
+        if has_returned:
+            for plane, found in find_model_pixels(img_xds.SKY_MODEL).items():
+                assert pixels[plane].is_same(found)
+        previous = None
+        if n < 5:
+            previous = take_model_step.remember_model_step(img_xds, pixels)
         if n > 0:
             grown = [c for c, (*_, r) in enumerate(CHANNELS) if r and r[1:] == (n, 5)]
             check(n, has_returned, grown)
 
     stop_codes = np.array([[codes for _, codes, _ in CHANNELS]])
-    has_returned = chi_squared.return_to_best_model(img_xds, history, stop_codes)
+    has_returned = chi_squared.return_to_best_model(
+        img_xds, history, pixels, stop_codes
+    )
     check(6, has_returned, [9, 10, 11])
 
     # The first plane of each channel is above its threshold now, and the second one below.
@@ -276,9 +290,12 @@ def test_a_channel_with_two_levels_goes_on_with_one_before_it_stops():
             for name, of_updates in sky_models.items():
                 img_xds[name].values[...] = of_updates[n]
         img_xds.CHI_SQUARED_IMAGING.values[0] = values
-        chi_squared.remember_best_model(img_xds, history, n, np.zeros((1, 2)), previous)
+        pixels = find_model_pixels(img_xds.SKY_MODEL)
+        chi_squared.remember_best_model(
+            img_xds, history, n, np.zeros((1, 2)), pixels, previous
+        )
         has_returned = chi_squared.return_to_best_model(
-            img_xds, history, has_two_levels=True
+            img_xds, history, pixels, has_two_levels=True
         )
         assert has_returned == (n in (3, 6) and n > n_before), n
         previous, n_before = None, n
@@ -289,7 +306,7 @@ def test_a_channel_with_two_levels_goes_on_with_one_before_it_stops():
                 np.testing.assert_array_equal(found[0], of_updates[n_best, 0, 0], name)
                 np.testing.assert_array_equal(found[1], of_updates[n, 0, 1], name)
             continue
-        previous = take_model_step.remember_model_step(img_xds)
+        previous = take_model_step.remember_model_step(img_xds, pixels)
         chi_squared.record_best_model(state, record, history)
         upper = get_per_cycle_limits(state, record)[1][0, :, 0]
         lower = refinement_threshold_per_cycle(state, record, upper[None, :, None])
@@ -486,7 +503,7 @@ def test_the_best_model_has_the_list_of_its_cycle(monkeypatch):
     monkeypatch.setattr(
         take_model_step,
         "take_model_step",
-        lambda img_xds, previous: (np.ones((1, 1, 4)), np.zeros((2, 1, 1, 4))),
+        lambda *_: (np.ones((1, 1, 4)), np.zeros((2, 1, 1, 4))),
     )
 
     def image(max_cycles):

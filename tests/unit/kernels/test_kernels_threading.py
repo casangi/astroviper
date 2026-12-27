@@ -158,7 +158,8 @@ CHAIN = {
     (f"{NT}/simulation/simulate_processing_set.py", "simulate_processing_set"): KEYWORD,
     # processing functions and the call sites
     (f"{IM}/model_update/deconvolve.py", "deconvolve"): KEYWORD,
-    (f"{IM}/model_update/deconvolve.py", "deconvolve.clean"): CLOSURE,
+    (f"{IM}/model_update/deconvolve.py", "deconvolve.update"): CLOSURE,
+    (f"{IM}/model_update/deconvolve.py", "deconvolve.update.clean"): CLOSURE,
     (f"{IM}/model_update/deconvolve.py", "hogbom_clean"): KEYWORD,
     (f"{IM}/model_update/deconvolve.py", "hogbom_clean_many_threads"): KEYWORD,
     (f"{IM}/model_update/deconvolve.py", "_hogbom_clean"): KEYWORD,
@@ -1910,7 +1911,7 @@ def test_the_walk_sees_every_edge(tree):
         ),
         ((f"{DC}/aspclean/deconvolver_asp.py", "DeconvolverAsp.deconvolve"), (deconvolve, "asp_clean")),
         # a method read on a registry: called, and read into a name (grid_method)
-        ((deconvolve, "deconvolve.clean"), (f"{DC}/aspclean/deconvolver_asp.py", "DeconvolverAsp.deconvolve")),
+        ((deconvolve, "deconvolve.update.clean"), (f"{DC}/aspclean/deconvolver_asp.py", "DeconvolverAsp.deconvolve")),
         (
             (f"{GR}/measurement_sets.py", "grid_measurement_sets"),
             (f"{GR}/direct_fourier_transform/gridder_direct_fourier_transform.py", "GridderDirectFourierTransform.grid_uv_sampling"),
@@ -2005,10 +2006,12 @@ MUTANTS = {
     "a registry call without kernels": (
         "forwards",
         f"{IM}/model_update/deconvolve.py",
-        "            mask_cube=mask_cube,\n            n_planes_at_once=n_planes_at_once,\n"
-        "            kernels=kernels,\n",
-        "            mask_cube=mask_cube,\n            n_planes_at_once=n_planes_at_once,\n",
-        "deconvolve.clean -> DeconvolverHogbom.deconvolve: kernels is not passed on",
+        "                mask_cube=mask_cube,\n"
+        "                n_planes_at_once=n_planes_at_once,\n"
+        "                kernels=kernels,\n",
+        "                mask_cube=mask_cube,\n"
+        "                n_planes_at_once=n_planes_at_once,\n",
+        "deconvolve.update.clean -> DeconvolverHogbom.deconvolve: kernels is not passed on",
     ),
     "a registry read into a name, its method called without kernels": (
         "forwards",

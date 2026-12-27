@@ -10,6 +10,7 @@ in `processing_functions/`. A function that makes a figure is in
 | `data_partitioning.py` | Number of chunks, CPUs and memory of the workers |
 | `data_tree.py` | Release of `xarray.DataTree` objects |
 | `interface.py` | `Interface` and `make_registry` |
+| `pairwise_sum.py` | The sum of an array in pieces, with the bits of `numpy.sum` |
 | `param_docs.py` | Descriptions of parameters that functions share |
 | `polarization_labels.py` | Names and order of correlations |
 | `task_records.py` | Timing, identity and memory of a graph node |

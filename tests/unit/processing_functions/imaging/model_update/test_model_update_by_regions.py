@@ -3,6 +3,7 @@ planes calculated by hand."""
 
 import re
 import threading
+from importlib import import_module
 
 import numpy as np
 import pytest
@@ -35,6 +36,12 @@ from astroviper.processing_functions.imaging.utils.cycle_control import (
     MODEL_UPDATE_THRESHOLD_PER_CYCLE,
     complete_cycle_control_params,
 )
+from astroviper.processing_functions.visibility_prediction.point_source_list import (
+    PointSources,
+    make_point_source_list,
+    set_point_sources_of_channel,
+)
+from tests.unit.processing_functions.imaging import exact_small_field as field
 
 DIMS = ("time", "frequency", "polarization", "l", "m")
 
@@ -142,6 +149,88 @@ def test_one_region_is_the_model_update_of_the_image(deconvolver, lower_level):
             assert level == (lower_level and [lower_level * threshold])
 
 
+@pytest.mark.parametrize(
+    "deconvolver, lower_level, n_at_once, max_point_sources",
+    [
+        ("hogbom", 0.02, None, 0),
+        ("hogbom", 0.02, 1, 3),
+        ("asp", None, 1, 0),
+        ("asp", None, None, 3),
+    ],
+)
+def test_the_residual_image_can_stay_as_it_is(
+    deconvolver, lower_level, n_at_once, max_point_sources, monkeypatch
+):
+    """Then the planes of two channels, each with its own PSFs and primary beam, are cleaned
+    in copies: small ones together, large ones one after the other. The fit of the listed
+    point sources changes such copies, too. The sky model and the record are those of a model
+    update that changes the residual."""
+    module = import_module(deconvolve.__module__)
+    assert [
+        module.n_planes_copied(4, (n, n)) for n in (100, 1024, 1025, 1448, 3000)
+    ] == [4, 4, 3, 2, 1]
+    if n_at_once is not None:
+        monkeypatch.setattr(module, "n_planes_copied", lambda *_: n_at_once)
+    image, psf = _image()
+    image.attrs |= field.empty_image(["I", "Q"]).attrs | image.attrs
+    image.SKY_RESIDUAL.attrs["sky_convention"] = "flat_noise"
+    # The noise of the image ends with this primary beam.
+    image.PRIMARY_BEAM.attrs["method"] = "weight_matrix"
+    image.PRIMARY_BEAM.values[..., 25:] = 0.1
+    other = image.copy(deep=True).assign_coords(frequency=[3.1e9])
+    other.SKY_RESIDUAL.values[:] *= 0.8
+    other.MASK.values[..., :8] = False
+    other.PRIMARY_BEAM.values[..., 20:] = 0.1
+    squares = [(0, 12, 0, 15), (0, 12, 15, 30), (12, 24, 0, 15), (12, 24, 15, 30)]
+    before = xr.concat([image, other], "frequency", data_vars="minimal")
+    if max_point_sources:
+        # One source is known: a part of its flux, and nearly its place.
+        make_point_source_list(before, max_point_sources)
+        ra_dec = field.source_ra_dec(field.CENTER, (20, 4), (24, 30))
+        known = PointSources(np.array([[0.3, 0.0, 0.0, 0.0]]), ra_dec[None])
+        for channel in range(2):
+            set_point_sources_of_channel(before, (0, channel), known)
+    images = [before.copy(deep=True) for _ in range(2)]
+    region_psf_xds = xr.concat(
+        [_region_psfs(4 * [psf**power], squares) for power in (1, 3)],
+        "frequency",
+        data_vars="minimal",
+        coords="minimal",
+        compat="override",
+    )
+    params = {
+        "gain": 0.2,
+        "threshold_per_cycle": 0.05,
+        "primary_beam_limit": 0.2,
+        "region_psf_xds": region_psf_xds,
+        "max_point_sources": max_point_sources,
+        # In Q, where the source is negative, another value than in I.
+        "asp_residual_component_positive_only": None,
+    }
+    if deconvolver == "hogbom":
+        del params["asp_residual_component_positive_only"]
+        params["refinement_threshold_per_cycle"] = lower_level
+    changed, kept = (
+        deconvolve(img_xds, deconvolver, {**params, "keep_residual": keep})
+        for img_xds, keep in zip(images, (False, True), strict=True)
+    )
+    for plane, fields in (*changed.items(), *kept.items()):
+        # The fit leaves false peaks. The deconvolver stays above them.
+        assert (fields["threshold_per_cycle"][0] > 0.05) == (max_point_sources > 0)
+        assert fields["iter_done"][0] > 0 or (plane.pol == 1 and max_point_sources)
+        if max_point_sources:
+            assert fields["n_fitted_point_sources"][0] > 0
+            assert fields.pop("t_fit_point_sources")[0] > 0.0
+    np.testing.assert_equal(kept, changed)
+    for name in {"SKY_MODEL", *before.data_vars} - {"SKY_RESIDUAL"}:
+        assert np.array_equal(images[1][name], images[0][name], equal_nan=True), name
+    assert np.array_equal(images[1].SKY_RESIDUAL, before.SKY_RESIDUAL)
+    assert not np.array_equal(images[0].SKY_RESIDUAL, before.SKY_RESIDUAL)
+
+    with pytest.raises(ValueError, match="keep_residual = True needs region_psf_xds"):
+        deconvolve(images[0], deconvolver, {"keep_residual": True})
+
+
 @pytest.mark.parametrize("with_regions", [False, True])
 @pytest.mark.parametrize(
     "deconvolver, kernel, controls",
@@ -177,10 +266,24 @@ def test_every_call_of_a_kernel_gets_the_limit_of_the_planes(
     assert len(limits) >= 2 and set(limits) == {3}
 
 
-@pytest.mark.parametrize("with_regions", [False, True])
-def test_asp_knows_the_planes_that_go_down_to_the_threshold(with_regions, monkeypatch):
-    """The model update ends at the threshold of I, but above the one of Q."""
+@pytest.mark.parametrize(
+    "with_regions, keep_residual, positive_only",
+    [
+        (False, False, True),
+        (False, False, None),
+        (True, False, None),
+        (True, True, None),
+    ],
+)
+def test_asp_knows_the_planes_that_go_down_to_the_threshold(
+    with_regions, keep_residual, positive_only, monkeypatch
+):
+    """The model update ends at the threshold of I, but above the one of Q. With
+    ``keep_residual`` the planes are cleaned one after the other. With components of both
+    signs in Q only (``None``), one field has a call for each of the two planes, too."""
     clean_cube, reached = aspclean.clean_cube, []
+    module = import_module(deconvolve.__module__)
+    monkeypatch.setattr(module, "n_planes_copied", lambda *_: 1)
 
     def recorder(**arguments):
         reached.extend(np.ravel(arguments["threshold_reached"]).tolist())
@@ -192,6 +295,8 @@ def test_asp_knows_the_planes_that_go_down_to_the_threshold(with_regions, monkey
         "max_iter_per_cycle_updated": 1000,
         "threshold_per_cycle": 0.2,
         "threshold": [0.2, 0.1],
+        "keep_residual": keep_residual,
+        "asp_residual_component_positive_only": positive_only,
     }
     if with_regions:
         square = (0, img_xds.sizes["l"], 0, img_xds.sizes["m"])
