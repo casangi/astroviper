@@ -666,53 +666,72 @@ def _correcting_transforms(
     )
 
     covariance, area_ratio, state = correcting_covariance(beam, restoring_beam)
-    transforms, not_contained, no_fit = {}, [], []
+    _check_target_planes(beam, restoring_beam, state, plane_coordinate, empty_planes)
+    transforms = {}
     for index in np.ndindex(beam.shape[:2]):
         if empty_planes is not None and empty_planes[index]:
             continue
-        if state[index] == "no fit":
-            no_fit.append(index)
-        elif state[index] == "not contained":
-            not_contained.append(index)
-        elif covariance[index].any() or area_ratio[index] != 1.0:
+        if covariance[index].any() or area_ratio[index] != 1.0:
             transforms[index] = (
                 covariance[index] / pixel_size**2,
                 float(area_ratio[index]),
             )
-    if not_contained or no_fit:
-        name, values = plane_coordinate or ("plane index", range(beam.shape[1]))
-        growth = [
-            ((time_index, values[plane_index]), factor)
-            for (time_index, plane_index), factor in _growth_factors(
-                beam, restoring_beam, not_contained
-            )
-        ]
-        without_fit = [
-            (time_index, values[plane_index]) for time_index, plane_index in no_fit
-        ]
-        raise ValueError(
-            f"restoring_beam {list(map(float, restoring_beam))} rad cannot be "
-            f"achieved for these (time index, {name}) planes. "
-            "Not contained by the target (growth factor that would "
-            f"contain them): {growth}. Without a PSF fit: {without_fit}."
-        )
     return transforms
 
 
-def _growth_factors(beam, restoring_beam, planes):
-    """``(time, plane)`` with the uniform growth of the target that would
-    contain the plane's PSF beam, ``sqrt(max eig(S_T^-1 S_p))``."""
+def check_cube_restoring_beam(image, restoring_beam, data_group_name):
+    """Check the target against all fitted, nonempty time/frequency planes."""
     from astroviper.processing_functions.image_analysis.common_beam import (
-        growth_factor,
+        correcting_covariance,
     )
 
-    if not planes:
-        return []
-    growth = growth_factor(np.array([beam[index] for index in planes]), restoring_beam)
-    return [
-        (index, round(float(factor), 6))
-        for index, factor in zip(planes, growth, strict=True)
-    ]
+    group = image.attrs["data_groups"][data_group_name]
+    beam = image[group["beam_fit_params_point_spread_function"]].values[:, :, 0]
+    _, _, state = correcting_covariance(beam, restoring_beam)
+    _check_target_planes(
+        beam,
+        restoring_beam,
+        state,
+        ("frequency in Hz", image.frequency.values),
+        _cube_planes_without_data(image, data_group_name),
+        time_coords=image.time.values,
+    )
+
+
+def _check_target_planes(
+    beam, target, state, plane_coordinate, empty_planes, *, time_coords=None
+):
+    from astroviper.processing_functions.image_analysis.common_beam import growth_factor
+
+    usable = True if empty_planes is None else ~empty_planes
+    missing = np.argwhere((state == "no fit") & usable)
+    outside = np.where((state == "not contained") & usable)
+    if not len(missing) and not len(outside[0]):
+        return
+
+    axis, coords = plane_coordinate or ("plane index", range(beam.shape[1]))
+
+    def location(time, plane):
+        label = (
+            f"time index {time}"
+            if time_coords is None
+            else f"time {time_coords[time]} (index {time})"
+        )
+        return f"({label}, {axis} {coords[plane]})"
+
+    message = f"restoring_beam {list(map(float, target))} rad cannot be achieved."
+    if len(outside[0]):
+        factors = growth_factor(beam[outside], target)
+        worst = int(np.argmax(factors))
+        plane = location(outside[0][worst], outside[1][worst])
+        message += f" Maximum growth factor for both target axes: {float(factors[worst])} at {plane}."
+    if len(missing):
+        message += (
+            " Without a PSF fit: "
+            + ", ".join(location(*index) for index in missing)
+            + "."
+        )
+    raise ValueError(message)
 
 
 def _restore_plane_to_beam(

@@ -44,6 +44,7 @@ DISTRIBUTED_APPLICATION_TIMING_PHASES = [
             # Measurement Set v2 input only (0.0 for a processing set).
             ("add lazy input data", "T_add_lazy_input_data"),
             ("input preflight", "T_input_preflight"),
+            ("check target restoring beam", "T_check_restoring_beam"),
             ("write empty image to disk", "T_write_empty_image"),
             ("create empty data vars on disk", "T_create_empty_data_variables"),
             ("create map/reduce graph", "T_create_map_reduce_graph"),
@@ -1054,6 +1055,12 @@ def image_cube_single_field(
 
     Notes
     -----
+    An explicit target restoring beam triggers a read-only PSF pass before
+    creating output. Across all frequency chunks, the driver reports the largest
+    factor by which both target axes must grow and the time and frequency that
+    require it. It lists missing fits on usable data separately. A successful
+    check proceeds to normal channel imaging, which fits its PSFs during setup.
+
     The report (made by :func:`make_report`, see
     :func:`~astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report`)
     starts with the parameters of the call and the kernels that ran; its
@@ -1382,6 +1389,20 @@ def image_cube_single_field(
         input_params["data_group"] = get_data_group_of_tasks(
             node_task_data_mapping, ps_xdt, processing_set_data_group_name
         )
+
+    timing_distributed_application["T_check_restoring_beam"] = 0.0
+    if restoring_beam is not None:
+        start = time.time()
+        _check_cube_target_before_output(
+            ps_xdt,
+            node_task_data_mapping,
+            input_params,
+            compute_backend,
+            mpi_cluster_setup,
+            reduce_mode,
+            reduce_n_batch,
+        )
+        timing_distributed_application["T_check_restoring_beam"] = time.time() - start
 
     start = time.time()
     if output_image_format == "zarr":
@@ -1994,6 +2015,79 @@ def _log_parallelism_and_layout(
                 "extent)."
             )
     logger.info("\n".join(layout_lines))
+
+
+def _check_cube_target_before_output(
+    ps_xdt,
+    task_mapping,
+    input_params,
+    compute_backend,
+    mpi_cluster_setup,
+    reduce_mode,
+    reduce_n_batch,
+):
+    """Gather fit and sampling metadata before opening the destination for writing."""
+    from graphviper.graph_tools import map, reduce
+
+    from astroviper.distributed_applications.imaging.point_spread_function_cube_single_field import (
+        combine_point_spread_function_results,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    # GraphVIPER copies the payload per chunk. Only send PSF inputs, so a
+    # user clean mask or per-channel cycle settings never travel with this pass.
+    keys = (
+        "image_params",
+        "imaging_weights_params",
+        "input_data_store",
+        "processing_set_data_group_name",
+        "instrument_polarization_basis",
+        "single_precision_image",
+        "processing_function_threads",
+        "fft_backend",
+        "psf_fitting_method",
+        "gridding_kernel_params",
+        "primary_beam_params",
+        "io_engine",
+        "gridder",
+        "input_checked",
+    )
+    params = {key: input_params[key] for key in keys}
+    params["kernels"] = input_params["kernels"]
+    params.update(
+        data_group=input_params.get("data_group"),
+        load_correlated_data=False,
+        beam_check_only=True,
+    )
+    graph = map(
+        input_data=ps_xdt,
+        node_task_data_mapping=task_mapping,
+        node_task=node_tasks.imaging.point_spread_function_cube_single_field,
+        input_params=params,
+        in_memory_compute=False,
+    )
+    graph = reduce(
+        graph,
+        combine_point_spread_function_results,
+        {},
+        mode=reduce_mode,
+        n_batch=reduce_n_batch,
+    )
+    # Only the final imaging graph may arm MPI's process-exit watchdog.
+    psf_mpi_setup = dict(mpi_cluster_setup or {}, teardown_force_exit_seconds=None)
+    result, _ = _compute_cube_graph(
+        graph,
+        compute_backend,
+        psf_mpi_setup,
+        False,
+        input_params["processing_function_threads"],
+        None,
+        {},
+    )
+    fits = result["point_spread_function_properties"].sortby("frequency")
+    IMAGERS["cube_single_field"].check_restoring_beam(
+        fits, input_params["restoring_beam"]
+    )
 
 
 def _compute_cube_graph(

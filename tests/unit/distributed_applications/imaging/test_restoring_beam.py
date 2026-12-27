@@ -45,9 +45,9 @@ CYCLE_CONTROL_PARAMS = {
 
 
 @pytest.fixture(scope="module")
-def processing_set(tmp_path_factory):
+def processing_set(tmp_path_factory, request):
     """1 Jy unpolarised point source at the phase centre, 8 VLA antennas in D
-    configuration, 4 times, 2 channels at 3.0 and 3.4 GHz, linear feeds."""
+    configuration, 4 times, linear feeds, channels starting at 3 GHz."""
     store = tmp_path_factory.mktemp("restoring_beam") / "point.ps.zarr"
     with dask.config.set(scheduler="synchronous"):
         simulate_processing_set(
@@ -65,7 +65,7 @@ def processing_set(tmp_path_factory):
             frequency_params={
                 "freq_start": 3e9,
                 "freq_delta": 0.4e9,
-                "n_channels": 2,
+                "n_channels": getattr(request, "param", 2),
                 "channel_width": 1e7,
             },
             polarization=["XX", "YY"],
@@ -174,8 +174,75 @@ def test_a_cube_target_matching_one_channel_must_still_contain_the_others(
             processing_set, tmp_path / "target.img.zarr", keep, restoring_beam=target
         )
     assert keep == ["sky_residual", "sky_model"]
+    assert received == []
+    assert not (tmp_path / "target.img.zarr").exists()
+
+    # A feasible target still reaches each imaging task as three plain floats.
+    target = [1.05 * psf_beam[..., 0].max()] * 2 + [0.0]
+    _image_cube(
+        processing_set, tmp_path / "valid.img.zarr", keep, restoring_beam=target
+    )
     assert received == [list(target)]
     assert all(type(value) is float for value in received[0])
+
+
+@pytest.mark.parametrize("processing_set", [4], indirect=True)
+@pytest.mark.parametrize(("chunks", "io_engine"), [(2, "xradio"), (4, "chunk")])
+def test_cube_target_reports_worst_plane_and_missing_fit_across_chunks(
+    processing_set, tmp_path, monkeypatch, chunks, io_engine
+):
+    module = importlib.import_module(
+        "astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit"
+    )
+    fit = module.point_spread_function_gaussian_fit
+    params = _image_params(processing_set)
+    params["time_coords"] = [58760.0]
+    frequencies = params["frequency_coords"]
+    # The largest and smallest failures are in different chunks. A third
+    # channel has usable visibilities but no fit, and the fourth fits.
+    target = np.array([50 * ARCSEC, 50 * ARCSEC, 0.0])
+    factors = dict(zip(frequencies, [1.025, np.nan, 1.20000004, 0.85], strict=True))
+
+    def known_beams(image, **kwargs):
+        timing = fit(image, **kwargs)
+        frequency = float(image.frequency.item())
+        image.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[...] = (
+            target * factors[frequency]
+        )
+        return timing
+
+    monkeypatch.setattr(module, "point_spread_function_gaussian_fit", known_beams)
+    destination = tmp_path / "existing.img.zarr"
+    destination.mkdir()
+    marker = destination / "original"
+    marker.write_text("preserve")
+    with dask.config.set(scheduler="synchronous"), pytest.raises(ValueError) as error:
+        image_cube_single_field(
+            ps_store=processing_set,
+            image_store=str(destination),
+            image_params=params,
+            imaging_weights_params={"weighting": "natural"},
+            cycle_control_params=CYCLE_CONTROL_PARAMS,
+            processing_set_data_group_name="base",
+            n_mapping_parallelism={"frequency": chunks},
+            io_engine=io_engine,
+            restore=True,
+            restoring_beam=target,
+            single_precision_image=False,
+            overwrite=True,
+        )
+    maximum, missing = str(error.value).split("Without a PSF fit:")
+    factor, location = maximum.split("Maximum growth factor for both target axes: ")[
+        1
+    ].split(" at ")
+    assert float(factor) == pytest.approx(1.20000004, abs=1e-12, rel=0)
+    assert f"time 58760.0 (index 0), frequency in Hz {frequencies[2]}" in location
+    assert (
+        missing.strip()
+        == f"(time 58760.0 (index 0), frequency in Hz {frequencies[1]})."
+    )
+    assert list(destination.iterdir()) == [marker]
+    assert marker.read_text() == "preserve"
 
 
 @pytest.fixture(scope="module")

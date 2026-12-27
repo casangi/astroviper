@@ -13,6 +13,15 @@ class ImagerCubeSingleField(ImagerCube):
     field_layout = "single_field"
 
     @staticmethod
+    def check_restoring_beam(image, restoring_beam):
+        """Validate one target against the assembled cube PSF fits and weights."""
+        from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+            check_cube_restoring_beam,
+        )
+
+        check_cube_restoring_beam(image, restoring_beam, "residual")
+
+    @staticmethod
     def imaging_setup(
         ps_xdt,
         img_xds,
