@@ -82,7 +82,11 @@ def calculate_visibilities_cpp(
     def integers(values):
         return np.ascontiguousarray(values, dtype=np.int64)
 
-    kinds = {"channel_width": float, "mean_antenna_map": integers}  # the others: floats
+    kinds = {  # the others: floats
+        "channel_width": float,
+        "hanning_smoothing": bool,
+        "mean_antenna_map": integers,
+    }
     _kernel(
         visibility,
         floats(uvw),

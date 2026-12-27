@@ -37,6 +37,7 @@ struct Inputs {
     const double* array_velocity = nullptr;       // [n_time, 3], in units of the speed of light
     const double* frequency_factor = nullptr;     // [n_time], from `frequency` to that of the beams
     double channel_width = 0.0;                   // Hz
+    bool hanning_smoothing = false;               // of channels with this width; otherwise the mean over it
     const double* uvw_rotation = nullptr;         // [n_time, 3], rad, of the baselines in an integration
     const double* pointing_motion = nullptr;      // [n_time, 2], rad, of the antennas in it, to the east and north
     const double* mean_antenna_weight = nullptr;  // [n_mean_antenna]: these are the last antennas

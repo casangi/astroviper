@@ -24,9 +24,10 @@ the data:
 Of the effects of measured data
 (:mod:`~astroviper.processing_functions.visibility_prediction.data_effects`) the degridder
 has the scale of the baselines. The direct sum has all of them, so what the degridder leaves
-out is in its error: the means over a channel and an integration. Channels of 2 MHz at 3 GHz
-take 3e-3 of a source at the half power point in the B configuration of the VLA, and 4e-2 on
-the longest baseline.
+out is in its error: the mean over a channel or its smoothing, and the mean over an
+integration. Means over 2 MHz at 3 GHz take 3e-3 of a source at the half power point in the B
+configuration of the VLA, and 4e-2 on the longest baseline. Smoothed channels take about six
+times as much.
 """
 
 import math
@@ -613,9 +614,9 @@ class Degridder:
             for of_ms in self.data.values()
         ):
             reason = (
-                "The degridder leaves out the means over a channel and an integration, for "
-                "which data_effects ask, and it takes the mean of the pointings and of the "
-                "parallactic angles of two antennas"
+                "The degridder leaves out the mean over a channel or its smoothing, and the "
+                "mean over an integration, for which data_effects ask, and it takes the mean "
+                "of the pointings and of the parallactic angles of two antennas"
             )
         faint, total = (of_model[channel, 0] for of_model in flux_of_pixels)
         logger.warning(

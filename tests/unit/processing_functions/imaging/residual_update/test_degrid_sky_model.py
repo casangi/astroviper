@@ -130,18 +130,25 @@ def test_the_error_is_that_of_the_data_that_are_imaged(observe, n_lattice, monke
     assert measure(0.0, has_data=False) == (recorded, error)
 
 
-def test_the_error_has_the_means_that_the_degridder_leaves_out(observe, monkeypatch):
-    """The direct sum, with which the degridder compares itself, has channels of 50 MHz."""
+@pytest.mark.parametrize(
+    "effect",
+    [{"channel_width": 5e7}, {"channel_width": 2e7, "hanning_smoothing": True}],
+)
+def test_the_error_has_the_means_that_the_degridder_leaves_out(
+    observe, monkeypatch, effect
+):
+    """The direct sum, with which the degridder compares itself, has channels of 50 MHz, or
+    smoothed ones of 20 MHz."""
     warnings = []
     monkeypatch.setattr(logger, "warning", warnings.append)
     observation = observe()
     products = observation[-1]
-    products["antenna_responses"]["ms_0"]["channel_width"] = 5e7
+    products["antenna_responses"]["ms_0"].update(effect)
     exact = predict(observation, predict="dft")
     error = relative_error(predict(observation, tolerance=3e-4), exact)
     recorded = products["gridded_prediction_error"].item()
     assert error > 5e-3 and 1 / 1.5 < recorded / error < 1.5
-    assert "leaves out the means over a channel" in warnings.pop()
+    assert "leaves out the mean over a channel or its smoothing" in warnings.pop()
 
 
 def test_measurement_sets_share_the_ffts(observe, monkeypatch):

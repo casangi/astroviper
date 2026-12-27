@@ -62,7 +62,7 @@ def test_errors_in_single_precision():
 
 
 @BOTH_DTYPES
-@pytest.mark.parametrize("effects", [(), vis.EFFECTS])
+@pytest.mark.parametrize("effects", [(), vis.EFFECTS, vis.SMOOTHED])
 @pytest.mark.parametrize("shape", [{}, {"n_time": 1, "n_source": 1300}])
 def test_bits_do_not_depend_on_the_threads_or_the_instruction_set(
     shape, effects, dtype
@@ -79,7 +79,7 @@ def test_bits_do_not_depend_on_the_threads_or_the_instruction_set(
 
 
 @BOTH_DTYPES
-@pytest.mark.parametrize("effects", [(), vis.EFFECTS])
+@pytest.mark.parametrize("effects", [(), vis.EFFECTS, vis.SMOOTHED])
 def test_bits_do_not_depend_on_the_other_times_and_channels(effects, dtype):
     """An observation can come in one call or in several. The threads share the times and
     channels of the whole call here, but the sources of a call with one time. The uvw are near
@@ -102,7 +102,7 @@ def test_bits_do_not_depend_on_the_other_times_and_channels(effects, dtype):
 
 
 @BOTH_DTYPES
-@pytest.mark.parametrize("effects", [(), vis.EFFECTS])
+@pytest.mark.parametrize("effects", [(), vis.EFFECTS, vis.SMOOTHED])
 def test_more_channels_than_a_thread_takes_together(monkeypatch, effects, dtype):
     """The kernel shares between the channels of a time what does not depend on them. The bits
     are those of a call for each channel."""

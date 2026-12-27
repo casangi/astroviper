@@ -426,6 +426,7 @@ const std::vector<double>& Worker::visibilities(const Channels& channels, i64 be
     block.correlation = plan_.correlation.data();
     block.n_polarization = call_.n_polarization;
     block.are_means = are_means_;
+    block.hanning_smoothing = call_.hanning_smoothing;
     block.channel_scale = call_.channel_width / kSpeedOfLight;
     block.mean_antenna_weight = mean_antenna_weight_.data();
     block.mean_antenna_map = mean_antenna_map_.data();

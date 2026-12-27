@@ -5,7 +5,8 @@ Fast visibilities of point sources, selected by ``kernels="vis=fast"``.
 (``processing_functions/visibility_prediction/visibility_kernel_cpp``) and adds to
 ``visibility`` the same direct sum over the sources: a beam, a pointing and angles
 of their own for each antenna, any selection of Mueller elements, and the effects of a
-measurement (the velocity of the array, and the means over a channel and an integration).
+measurement (the velocity of the array, the mean over a channel or the smoothing of
+channels, and the mean over an integration).
 
 Precision. It follows the dtype of ``visibility``:
 
@@ -13,12 +14,13 @@ Precision. It follows the dtype of ``visibility``:
   of the absolute fluxes of the sources;
 * complex64, which the reference refuses: out to 10 degrees from the phase centre the
   visibilities of a source of 1 Jy have an error of at most 1e-6 Jy, and of 2e-7 Jy
-  rms over the times and baselines (measured: 3.3e-7 and 6e-8). The errors of many
-  sources add up like independent ones, so they grow like the square root of the
-  number of sources: only the sums over blocks of 128 sources are in single
-  precision, everything before and after them in double. At most they are 1e-6 of the
-  sum of the absolute fluxes, as for one source (measured: 4.0e-7, for equal sources
-  at one place, whose errors are the same).
+  rms over the times and baselines (measured: 3e-7 and 6e-8, with the means over a
+  channel and an integration 5e-7 and 6e-8, for smoothed channels 8e-7 and 1.1e-7).
+  The errors of many sources add up like independent ones, so they grow like the
+  square root of the number of sources: only the sums over blocks of 128 sources are
+  in single precision, everything before and after them in double. At most they are
+  1e-6 of the sum of the absolute fluxes, as for one source (measured: 4.0e-7, for
+  equal sources at one place, whose errors are the same).
 
 The bits of a visibility do not depend on ``processing_function_threads``, on the
 instruction set or on the other times and channels of the call.
@@ -39,11 +41,12 @@ What makes it fast:
   of at most 1.6e-7 rad out to 10 degrees from the phase centre, and of 1.7e-6 rad
   anywhere). Where it does not hold, and always for complex128, each baseline has its
   own phases, which takes 1.6 times as long.
-* The means over a channel and an integration need the beams at up to five places of the
-  mean antennas only. What the changes of two of them give together is the same for all
-  baselines between their antennas, and is calculated once. The phases of the antennas have
-  what moves the fringe, and each baseline has what makes it weaker. Where a phase turns by
-  more than ``kMostTurns`` in a channel and an integration, each baseline has its own phases.
+* The means over a channel, a smoothed one too, and over an integration need the beams at up
+  to five places of the mean antennas only. What the changes of two of them give together is
+  the same for all baselines between their antennas, and is calculated once. The phases of the
+  antennas have what moves the fringe, and each baseline has what makes it weaker. Where a
+  phase turns by more than ``kMostTurns`` in a channel and an integration, each baseline has
+  its own phases.
 * A thread takes up to 8 channels of a time together, which share the directions, the
   angles and most of the phases.
 * The functions J_(n+1)(k) / k of the aperture models come from one table over k,

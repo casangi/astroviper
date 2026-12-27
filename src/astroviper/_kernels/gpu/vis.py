@@ -5,18 +5,25 @@ Visibilities of point sources on the GPU, selected by ``kernels="vis=gpu"``.
 (``processing_functions/visibility_prediction/visibility_kernel_cpp``) and adds to
 ``visibility`` the same direct sum over the sources: a beam, a pointing and angles
 of their own for each antenna, any selection of Mueller elements, and the effects of a
-measurement (the velocity of the array, and the means over a channel and an integration).
+measurement (the velocity of the array, the mean over a channel or the smoothing of
+channels, and the mean over an integration).
 The sum is calculated by ``cuda/vis.cu``.
 
 Precision. The GPU takes the calls with a complex64 ``visibility``, which the
 reference refuses. Out to 10 degrees from the phase centre the visibilities of a source
 of 1 Jy have an error of at most 1e-6 Jy, and of 2e-7 Jy rms over the times and
-baselines (measured: 8e-7 and 1.3e-7). The errors of many sources add up like
-independent ones, so they grow like the square root of the number of sources. At most
-they are 1e-6 of the sum of the absolute fluxes, as for one source (measured: 4.9e-7,
-for equal sources at one place, whose errors are the same). The bits do not depend on
-the device memory that a call may use. For the symmetric beam models a NaN in a
-parallactic angle does not reach the same visibilities as in the reference.
+baselines (measured: 5e-7 and 1.2e-7, for smoothed channels 9e-7 and 1.2e-7). This is for
+a phase that turns by at most 4 over the width of a channel and over an integration. How
+far it turns there is calculated in single precision, so more turns give larger errors:
+10 of them up to 9e-7 Jy in the mean over a channel and 2e-6 Jy in a smoothed one, and 42
+(a source at 10 degrees, baselines of 36 km and channels of 2 MHz) up to 4e-6 and 6e-6 Jy.
+
+The errors of many sources add up like independent ones, so they grow like the square root
+of the number of sources. At most they are 1e-6 of the sum of the absolute fluxes, as for
+one source (measured: 4.9e-7, for equal sources at one place, whose errors are the same).
+The bits do not depend on the device memory that a call may use. For the symmetric beam
+models a NaN in a parallactic angle does not reach the same visibilities as in the
+reference.
 
 As for ``vis=fast``, ``direction_offset`` can also be the phase centres,
 ``[n_time | 1, 2]`` in rad, and with an ``array_velocity`` it must be. Then the offsets of
@@ -34,7 +41,8 @@ How it works:
 * The kernel ``changes`` finds from the mean antennas how the beams change within a channel
   and an integration. It moves the offsets of the sources, so that the phases are for the
   mean place in both, and has what the changes add to the Jones matrices of the antennas and
-  to the visibilities. Each baseline then has two factors ``sinc``.
+  to the visibilities. Each baseline then has two factors, for how much weaker the two
+  means make a fringe.
 * The times, the channels and the sources come in tiles. The fields of the antennas
   and the sums of a tile take at most ``TILE_BYTES``, and less where the device memory
   that is free, or that ``gpu_memory_limit`` allows, is too small for that.
@@ -124,7 +132,7 @@ _PARAMETERS = (
     "processing_function_threads",
 )
 # How far the places at which the beams of a channel and of an integration are needed are from
-# the middle, in units of the width: kMeanPoint of cuda/vis.cu.
+# the middle, in units of the width: kMeanPoint of cuda/vis.cu, or 1 in a smoothed channel.
 _MEAN_POINT = 0.5 * 0.6**0.5
 _SPEED_OF_LIGHT = 299792458.0
 # The scale and the number of radii of the Airy disk of CASA (beam_model.cpp).
@@ -154,7 +162,7 @@ _LAUNCH = np.dtype(
     + [(name, "i8") for name in ("n_flux_time", "n_flux_channel")]
     + [("n_interval", "i8"), ("n_order", "i8"), ("intervals_per_unit", "f8")]
     + [("circular", "i8"), ("selection", "i8")]
-    + [("n_mean", "i8"), ("channel_width", "f8")]
+    + [("n_mean", "i8"), ("channel_width", "f8"), ("hanning_smoothing", "i8")]
 )
 _KINDS = {"aperture": 0, "analytic": 1, "polynomial": 2}  # of struct Model
 
@@ -409,7 +417,7 @@ def _change_of_radii(call):
         factor *= np.abs(call["frequency_factor"]).max()
     if call.get("mean_antenna_weight") is not None:
         width = np.abs(call.get("channel_width", 0.0) / call["frequency"]).max()
-        factor *= 1 + _MEAN_POINT * width
+        factor *= 1 + (1.0 if call.get("hanning_smoothing") else _MEAN_POINT) * width
     if call.get("pointing_motion") is not None:
         way = np.linalg.norm(call["pointing_motion"], axis=-1).max()
         addend = _MEAN_POINT * way
@@ -720,7 +728,8 @@ class _Prediction:
                 + (*flux.shape[1:3], *there.radial_table.shape[:2])
                 + (_fast().RADIAL_INTERVALS_PER_UNIT,)
                 + (self.call["circular_receptors"], self.selection, self.n_mean)
-                + (self.call.get("channel_width", 0.0) / _SPEED_OF_LIGHT,),
+                + (self.call.get("channel_width", 0.0) / _SPEED_OF_LIGHT,)
+                + (self.call.get("hanning_smoothing", False),),
                 _LAUNCH,
             )
 

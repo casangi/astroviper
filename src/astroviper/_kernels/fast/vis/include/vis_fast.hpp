@@ -46,6 +46,7 @@ struct Call {
     // [n_antenna - n_mean_antenna], the number of the mean antenna that stands for each other one
     const i64* mean_antenna_map = nullptr;
     double channel_width = 0.0;                   // Hz
+    bool hanning_smoothing = false;               // of channels with this width; otherwise the mean over it
     std::vector<beam_model::BeamModel> beam_models;
     int processing_function_threads = 1;
 
@@ -72,8 +73,9 @@ void calculate_visibilities(const Call& call, astroviper::fast::Isa isa);
 inline constexpr double kUvwTolerance = 1e-7;
 
 // How far a phase turns in a channel and in an integration is the difference between two antennas in
-// single precision. With this limit the error is at most 5e-7 turns, or 7e-7 of the mean of a fringe
-// (measured: 1.7e-7 with the rest of the errors, and 6e-8 rms).
+// single precision. With this limit the two have an error of at most 2.4e-7 turns together, which is
+// 3.3e-7 of the mean of a fringe and 7.5e-7 of a smoothed one (measured with the rest of the errors:
+// 5e-7 and 8e-7, rms 6e-8 and 1.1e-7).
 inline constexpr double kMostTurns = 4.0;
 
 // The table of the aperture models, made at the first call with bessel_j_over_x() of the reference.

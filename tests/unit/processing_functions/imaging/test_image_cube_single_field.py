@@ -1182,14 +1182,25 @@ def test_each_effect_of_measured_data():
         assert record["data_effects"] == others
 
 
-def test_the_cycles_correct_a_psf_without_the_mean_over_a_channel():
-    """A channel of 50 MHz takes 1e-3 of a source. Only the prediction has this: the PSF and
-    the primary beam keep their bits, and the cycles correct what the PSF does not tell."""
-    ms_xdt = field.observe(beam_model_map=(0,) * 9, channel_width=5e7, n_point=4)
+@pytest.mark.parametrize(
+    "effect, channel_width", [("channel_width", 5e7), ("hanning_smoothing", 2e7)]
+)
+def test_the_cycles_correct_a_psf_without_the_mean_over_a_channel(
+    effect, channel_width
+):
+    """The mean over 50 MHz and the smoothing of channels of 20 MHz take 1e-3 of a source.
+    Only the prediction has this: the PSF and the primary beam keep their bits, and the cycles
+    correct what the PSF does not tell."""
+    ms_xdt = field.observe(
+        beam_model_map=(0,) * 9,
+        channel_width=channel_width,
+        hanning_smoothing=effect == "hanning_smoothing",
+        n_point=4,
+    )
     keep = ["sky_residual", "sky_model", "point_spread_function"]
     without, corrected = (
         _image_with(ms_xdt, data_effects, image_data_variables_keep=keep)
-        for data_effects in (None, ["channel_width"])
+        for data_effects in (None, [effect])
     )
     for name in ("POINT_SPREAD_FUNCTION", "PRIMARY_BEAM"):
         np.testing.assert_array_equal(corrected[name], without[name])

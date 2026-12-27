@@ -348,6 +348,11 @@ def test_the_largest_radius_at_which_a_call_needs_the_beams():
     before = gpu._largest_radius(call)
     call["pointing_ra_dec"][1, 4, 0] = call["point_source_ra_dec"][2, 9, 1] = np.nan
     assert gpu._largest_radius(call) == pytest.approx(before, rel=0.02)
+    # A smoothed channel needs the beams at the middle of the next one, too.
+    call = vis.make_call(effects=vis.SMOOTHED)
+    width = call["channel_width"] / call["frequency"].min()
+    without = gpu._largest_radius(call | {"channel_width": 0.0})
+    assert gpu._largest_radius(call) == pytest.approx((1 + width) * without)
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])

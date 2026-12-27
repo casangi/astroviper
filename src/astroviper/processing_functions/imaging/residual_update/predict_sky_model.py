@@ -163,8 +163,9 @@ def predict_sky_model_visibilities(
     complex_dtype : numpy.dtype, optional
         Type of ``VISIBILITY_MODEL``, ``complex64`` or ``complex128``. The direct sum has
         double precision, except for ``complex64`` with ``vis=fast`` or ``vis=gpu``: there
-        a source of 1 Jy has an error below 1e-6 Jy. The uv grids of the degridder have
-        single precision.
+        a source of 1 Jy has an error below 1e-6 Jy, within the limits that
+        :func:`~astroviper.processing_functions.visibility_prediction.point_source_visibilities.add_point_source_visibilities`
+        names. The uv grids of the degridder have single precision.
     visibility_prediction_params : dict or None, optional
         ``predict``, ``n_dft_pixels`` and ``convolution_function_tolerance``. ``None`` and
         keys that are not there: the defaults of

@@ -43,6 +43,8 @@ EFFECTS = (
     "mean_antenna_map",
 )
 MEAN_ANTENNAS = EFFECTS[-2:]
+#: The same for smoothed channels.
+SMOOTHED = (*EFFECTS, "hanning_smoothing")
 
 #: name -> the changes of the arguments of :func:`make_call`
 CASES = {
@@ -107,6 +109,13 @@ EFFECT_CASES = {
     },
     "channel width": {"effects": ("channel_width", *MEAN_ANTENNAS)},
     "channel width without mean antennas": {"effects": ("channel_width",)},
+    "smoothed channels and all others": {"effects": SMOOTHED},
+    "smoothed channels": {
+        "effects": ("channel_width", "hanning_smoothing", *MEAN_ANTENNAS)
+    },
+    "smoothed channels without mean antennas": {
+        "effects": ("channel_width", "hanning_smoothing")
+    },
     "integration time": {"effects": ("uvw_rotation",)},
     "motion of the pointing": {"effects": ("pointing_motion", *MEAN_ANTENNAS)},
 }
@@ -182,7 +191,7 @@ def make_call(
     arguments, by their names, that take the place of them. ``beyond_the_table`` and
     ``beyond_valid_radius``: of :func:`beam_models`. The first source is behind the
     antennas, the next three are 0.28 rad from their pointings, the others within
-    ``FIELD``. ``effects``: which ones of ``EFFECTS`` the call has. Its phases turn by up
+    ``FIELD``. ``effects``: which ones of ``SMOOTHED`` the call has. Its phases turn by up
     to 4 over a channel and over an integration then.
     """
     rng = np.random.default_rng(7)
@@ -246,6 +255,7 @@ def _effects(call, centre, names, rng):
         "array_velocity": velocity,
         "frequency_factor": 1 + rng.normal(0, 1e-3, n_time),
         "channel_width": 4e6,
+        "hanning_smoothing": True,
         "uvw_rotation": rng.normal(0, 2e-3, (n_time, 3)),
         "pointing_motion": rng.normal(0, 1e-3, (n_time, 2)),
         "mean_antenna_weight": np.array([0.7, 0.3]),
@@ -369,8 +379,10 @@ def check_errors_in_single_precision(entry, of_sum):
 
 
 def check_means_over_any_number_of_turns(entry):
-    """For a source of 1 Jy whose phase turns by almost nothing up to 100 times over a channel
-    and over an integration the bounds of the docstrings hold as without these means."""
+    """A source of 1 Jy whose phase turns by almost nothing up to 100 times over a channel and
+    over an integration has errors within the bounds of the docstrings, as without these means.
+    The GPU promises this for up to 4 turns. Beyond them a few values can have larger errors,
+    but none of these here."""
     turning = np.random.default_rng(1).normal(0, 1, (N_TIME, 3))
     for width, rotation in (
         (1e4, 1e-6), (1e5, 1e-5), (5e5, 1e-4), (4e6, 2e-3), (2e7, 1e-2), (1e8, 0.1),
@@ -379,8 +391,10 @@ def check_means_over_any_number_of_turns(entry):
             call = call_near_the_pointing(arcmin, 1)
             call["channel_width"] = width
             call["uvw_rotation"] = rotation * turning
-            error = np.abs(run(entry, call) - reference(call))
-            assert error.max() <= 1e-6 and np.sqrt(np.mean(error**2)) <= 2e-7
+            for smoothed in (False, True):
+                call["hanning_smoothing"] = smoothed
+                error = np.abs(run(entry, call) - reference(call))
+                assert error.max() <= 1e-6 and np.sqrt(np.mean(error**2)) <= 2e-7
 
 
 def call_with_other_uvw():

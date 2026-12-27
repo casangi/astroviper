@@ -111,9 +111,10 @@ struct Block {
     const double* uvw;  // [n_baseline, 3], m
     i64 n_baseline;
 
-    // Whether the visibilities are means over a channel or an integration. The phase of a source turns
-    // by channel_scale times its path over the channel, and at most by these turns over the two.
-    bool are_means;
+    // Whether the visibilities are means over a channel or an integration, and that over the channel is
+    // the smoothing of channels of this width. The phase of a source turns by channel_scale times its
+    // path over the channel, and at most by these turns over the two.
+    bool are_means, hanning_smoothing;
     double channel_scale;  // channel width / speed of light, 1 / m
     double largest_over_channel, largest_over_time;
     // The antennas that tell how the beams change, with their weights: over the channel, whose width

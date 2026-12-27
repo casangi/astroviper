@@ -57,21 +57,34 @@ antenna response can have more of a real measurement
   integration ``q = k_s . (r x uvw)``. Left out are the curvature of the phase within the
   integration, ``pi W^2 T^2 p nu / (12 c)`` rad with the turn ``W T`` of the Earth, and the
   product of the two means, whose first order is zero.
+* ``hanning_smoothing``: a visibility has 1/4, 1/2 and 1/4 of those of three neighbouring
+  channels of a correlator, which are ``B`` apart and have one frequency each. In the place of
+  ``sinc(B p / c)`` stands ``cos^2(pi B p / c)`` for a path below ``c / (2 B)``, and 0 for a
+  longer one: the correlator does not measure such delays. For a short path the loss is six
+  times that of the mean. The first and the last channel of a window have one neighbour only;
+  they are treated as the others. Channels that nobody smoothed or averaged have lost the
+  sources with a longer path, too. Their prediction, without an effect of the channel, has
+  them.
 * The beams change within the channel, and with ``pointing_motion`` within the integration.
   The mean is that over three points of each interval (Gauss-Legendre): the middle, where an
-  antenna has the matrix ``K_a``, and two places ``i``, where it has ``K_a + D_i``. The change
-  ``D_i`` is that of a mean antenna, which stands for all antennas with one beam model
+  antenna has the matrix ``K_a``, and two places ``i``, where it has ``K_a + D_i``. In a smoothed
+  channel these places are the middles of its neighbours. The change ``D_i`` is that of a mean
+  antenna, which stands for all antennas with one beam model
   (:func:`~astroviper.processing_functions.visibility_prediction.antenna_response.with_mean_antennas`).
-  With the weight ``w = 5 / 18`` of each place and ``M = w sum_i D_i``, over the two places in
-  the channel and the two in the integration, the mean of ``K_a1 S K_a2^H`` is::
+  With the weight ``w_i`` of a place, ``5 / 18`` or in a smoothed channel ``1 / 4``, and
+  ``M = sum_i w_i D_i``, over the two places in the channel and the two in the integration, the
+  mean of ``K_a1 S K_a2^H`` is::
 
-      (K_a1 + M_1) S (K_a2 + M_2)^H + w sum_i D_1i S D_2i^H - M_1 S M_2^H
+      (K_a1 + M_1) S (K_a2 + M_2)^H + sum_i w_i D_1i S D_2i^H - M_1 S M_2^H
 
   The last two terms are the same for all baselines between two beam models. A source has its
   phase at the mean place in the interval, with the power of the mean antennas as the weight.
   Left out are the differences between the changes of the antennas of a mean one, for example
   because of their pointing errors; the differences between the places of the baselines and
-  correlations; the turn of the antennas about their axes within the integration (8e-6 of a
+  correlations; the orders of this phase above the first one in the path, which in a smoothed
+  channel are at most 0.18 of the change of the power from one channel to the next (2 MHz at
+  3 GHz and 11 km: up to 4e-5 of a source in a visibility and 2e-6 in the image of one field);
+  the turn of the antennas about their axes within the integration (8e-6 of a
   source for 1.5 arcmin in an integration 5 to 20 degrees from the zenith and 4e-5 at 1 degree,
   for a beam with asymmetric terms of 5 %, and nothing for a round one); and the change of the
   coefficients of a beam model within the channel.
@@ -114,6 +127,9 @@ from astroviper.utils.value_checks import require_shape
 # points this far from the middle have this weight each, and that at the middle the rest.
 _MEAN_POINT = 0.5 * np.sqrt(0.6)
 _MEAN_WEIGHT = 5.0 / 18.0
+# In a smoothed channel they are the middles of its two neighbours.
+_SMOOTHED_POINT = 1.0
+_SMOOTHED_WEIGHT = 0.25
 
 
 def add_point_source_visibilities(
@@ -140,7 +156,8 @@ def add_point_source_visibilities(
         Changed in place: the visibilities of the sources are added. ``complex64``
         or ``complex128``. The sum over the sources has double precision, except for
         ``complex64`` with ``vis=fast`` or ``vis=gpu``: there a source of 1 Jy has an
-        error below 1e-6 Jy out to 10 degrees from the phase centre.
+        error below 1e-6 Jy out to 10 degrees from the phase centre, on the GPU as long as
+        its phase turns by at most 4 over a channel and over an integration.
     uvw : np.ndarray, [n_time, n_baseline, 3], m
         About the phase centre of each time. If ``antenna_response`` has the velocity of the
         array: with the scale of the apparent sky, as
@@ -344,6 +361,7 @@ def calculate_visibilities_numpy(
     array_velocity=None,
     frequency_factor=None,
     channel_width=0.0,
+    hanning_smoothing=False,
     uvw_rotation=None,
     pointing_motion=None,
     mean_antenna_weight=(),
@@ -441,6 +459,7 @@ def calculate_visibilities_numpy(
                         source_flux,
                         received,
                         channel_width / frequency,
+                        hanning_smoothing,
                         motion[i_time],
                         mueller_selection,
                     )
@@ -460,7 +479,8 @@ def calculate_visibilities_numpy(
                     change = np.cross(uvw_rotation[i_time], uvw[i_time]) @ offset
                     over_time = change[:, None] * frequency / SPEED_OF_LIGHT
                 turns = over_channel * place_in_channel + over_time * place_in_time
-                fringe *= np.sinc(over_channel) * np.sinc(over_time)
+                of_channel = _smoothed if hanning_smoothing else np.sinc
+                fringe *= of_channel(over_channel) * np.sinc(over_time)
                 fringe *= np.exp(2j * np.pi * turns)
 
             flux_scaled = apply_mueller(
@@ -519,8 +539,20 @@ def _sample_beam(model, l_m, in_front, parallactic_angle, elevation, frequency):
     return jones
 
 
+def _smoothed(turns):
+    """What is left of a fringe in a smoothed channel, if it turns by ``turns`` from one channel
+    to the next: nothing from half a turn on, which the correlator does not measure."""
+    return np.where(np.abs(turns) >= 0.5, 0.0, np.cos(np.pi * turns) ** 2)
+
+
 def _change_of_beams(
-    mean_antennas, flux, frequency, relative_width, motion, mueller_selection
+    mean_antennas,
+    flux,
+    frequency,
+    relative_width,
+    hanning_smoothing,
+    motion,
+    mueller_selection,
 ):
     """The means over a channel and an integration that the change of the beams makes, for one
     source at one time (the equation of the module docstring).
@@ -535,6 +567,8 @@ def _change_of_beams(
     frequency : np.ndarray, [n_frequency], Hz
     relative_width : np.ndarray, [n_frequency]
         Width of the channels over their frequency.
+    hanning_smoothing : bool
+        Whether they were smoothed.
     motion : np.ndarray, [2], rad
         Way of the antennas in the integration.
     mueller_selection : np.ndarray of int
@@ -551,8 +585,12 @@ def _change_of_beams(
         The terms without the ``K`` of an antenna: those of all baselines from the antennas of
         one mean antenna to those of another one.
     """
+    of_integration = of_channel = (_MEAN_POINT, _MEAN_WEIGHT)
+    if hanning_smoothing:
+        of_channel = (_SMOOTHED_POINT, _SMOOTHED_WEIGHT)
+    point, place_weight = np.transpose([of_channel, of_integration])
     # The middle, and two places in the channel and in the integration.
-    places = _MEAN_POINT * np.array([[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]])
+    places = point * np.array([[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]])
     shape = (len(mean_antennas), len(places) - 1, frequency.size, 4)
     # The changes from the middle to the other places, in the basis of the receptors and on the sky.
     of_beam, on_sky = np.zeros((2, *shape), complex)
@@ -580,16 +618,21 @@ def _change_of_beams(
         of_middle, *of_places = weight * np.sum(np.abs(jones) ** 2, axis=-1)
         for effect in range(2):
             before, after = of_places[2 * effect : 2 * effect + 2]
-            power[effect] += _MEAN_WEIGHT * (before + after)
-            power[effect] += (1.0 - 2.0 * _MEAN_WEIGHT) * of_middle
-            moment[effect] += _MEAN_WEIGHT * _MEAN_POINT * (after - before)
+            power[effect] += place_weight[effect] * (before + after)
+            power[effect] += (1.0 - 2.0 * place_weight[effect]) * of_middle
+            moment[effect] += place_weight[effect] * point[effect] * (after - before)
     in_channel, in_time = np.divide(
         moment, power, out=np.zeros_like(moment), where=power > 0
     )
 
+    # Of the places without the middle, over the weight of the last ones.
+    relative_weight = np.repeat(place_weight / place_weight[1], 2)[:, None, None]
+
+    def mean(changes):  # over the places, the third axis from the end
+        return place_weight[1] * np.sum(relative_weight * changes, axis=-3)
+
     def between(changes):  # the antennas of each mean one and those of each other one
         return apply_mueller(changes[:, None], changes, flux, mueller_selection)
 
-    of_all_baselines = _MEAN_WEIGHT * between(on_sky).sum(axis=2)
-    of_all_baselines -= between(_MEAN_WEIGHT * on_sky.sum(axis=1))
-    return in_channel, in_time, _MEAN_WEIGHT * of_beam.sum(axis=1), of_all_baselines
+    of_all_baselines = mean(between(on_sky)) - between(mean(on_sky))
+    return in_channel, in_time, mean(of_beam), of_all_baselines

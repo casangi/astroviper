@@ -30,7 +30,8 @@ void calculate_visibilities_py(py::array visibility, py::array uvw, py::array an
                                bool circular_receptors, py::array mueller_selection,
                                int processing_function_threads, std::optional<py::array> array_velocity,
                                std::optional<py::array> frequency_factor, double channel_width,
-                               std::optional<py::array> uvw_rotation, std::optional<py::array> pointing_motion,
+                               bool hanning_smoothing, std::optional<py::array> uvw_rotation,
+                               std::optional<py::array> pointing_motion,
                                std::optional<py::array> mean_antenna_weight,
                                std::optional<py::array> mean_antenna_map) {
     const auto visibility_info = checked_buffer<std::complex<double>>(visibility, "visibility", 4, true);
@@ -124,6 +125,7 @@ void calculate_visibilities_py(py::array visibility, py::array uvw, py::array an
     in.array_velocity = of_times(array_velocity, "array_velocity", 3);
     in.frequency_factor = of_times(frequency_factor, "frequency_factor", 0);
     in.channel_width = channel_width;
+    in.hanning_smoothing = hanning_smoothing;
     in.uvw_rotation = of_times(uvw_rotation, "uvw_rotation", 3);
     in.pointing_motion = of_times(pointing_motion, "pointing_motion", 2);
     require(mean_antenna_weight.has_value() == mean_antenna_map.has_value(),
@@ -180,8 +182,8 @@ PYBIND11_MODULE(_visibility_kernel_ext, m) {
           py::arg("parallactic_angle"), py::arg("elevation"), py::arg("receptor_position_angle"), py::arg("corrected_angle"),
           py::arg("circular_receptors"), py::arg("mueller_selection"), py::arg("processing_function_threads") = 1,
           py::kw_only(), py::arg("array_velocity") = py::none(), py::arg("frequency_factor") = py::none(),
-          py::arg("channel_width") = 0.0, py::arg("uvw_rotation") = py::none(),
-          py::arg("pointing_motion") = py::none(), py::arg("mean_antenna_weight") = py::none(),
-          py::arg("mean_antenna_map") = py::none(),
+          py::arg("channel_width") = 0.0, py::arg("hanning_smoothing") = false,
+          py::arg("uvw_rotation") = py::none(), py::arg("pointing_motion") = py::none(),
+          py::arg("mean_antenna_weight") = py::none(), py::arg("mean_antenna_map") = py::none(),
           "Add the visibilities of point sources to `visibility` in place (complex128, C-contiguous).");
 }

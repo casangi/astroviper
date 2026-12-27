@@ -137,12 +137,29 @@ def one_source():
 
 
 # The effects of a measurement: the speed of the array in units of the speed of light and the
-# frequency that it measures over that of the data, the width of a channel (Hz), the length of
-# an integration (s) and the way of the antennas in it (rad). Then how much of a source of 1 Jy
-# they change at least, and the error that is left.
+# frequency that it measures over that of the data, the width of a channel (Hz) and whether it
+# is smoothed, the length of an integration (s) and the way of the antennas in it (rad). The
+# channels (Hz) and the largest u, v and w (m) can be others than those of measurement(). Then
+# how much of a source of 1 Jy the effects change at least, and the error that is left.
 MEASUREMENTS = {
     "aberration": ({"speed": 0.01, "frequency_factor": 1.007}, 1e-2, 1e-9),
     "channel_width": ({"channel_width": 4e6}, 1e-2, 2.5e-5),
+    "hanning_smoothing": (
+        {"channel_width": 2e6, "hanning_smoothing": True, "frequency": (3.0e9, 2.9e9)},
+        2e-2,
+        3e-5,
+    ),
+    # up to 0.7 times the inverse of the channel width, and nothing is left from half of it on
+    "hanning_smoothing of long delays": (
+        {
+            "channel_width": 4e6,
+            "hanning_smoothing": True,
+            "frequency": (3.0e9,),
+            "largest_uvw": 9000.0,
+        },
+        0.2,
+        5e-4,
+    ),
     "integration_time": ({"integration_time": 10.0}, 5e-3, 5e-5),
     "beam_motion": ({"integration_time": 0.45, "motion": 4.4e-4}, 5e-3, 8e-5),
     "all": (
@@ -157,6 +174,11 @@ MEASUREMENTS = {
         8e-5,
     ),
 }
+MEASUREMENTS["all, smoothed"] = (
+    {**MEASUREMENTS["all"][0], "hanning_smoothing": True},
+    2e-2,
+    8e-5,
+)
 
 
 @cache
@@ -167,12 +189,13 @@ def measurement(name):
     Four antennas with the same aperture model, with leakage and squint, and five sources of
     1 Jy within one width of the beam, on baselines of up to 5 km at 3 GHz."""
     effects, _, _ = MEASUREMENTS[name]
-    speed, factor, channel_width, integration_time, motion = (
+    speed, factor, channel_width, hanning_smoothing, integration_time, motion = (
         effects.get(name, default)
         for name, default in (
             ("speed", 0.0),
             ("frequency_factor", 1.0),
             ("channel_width", 0.0),
+            ("hanning_smoothing", False),
             ("integration_time", 0.0),
             ("motion", 0.0),
         )
@@ -199,9 +222,10 @@ def measurement(name):
     array = {
         "antenna1": np.array([0, 0, 0, 1, 2]),
         "antenna2": np.array([1, 2, 3, 3, 3]),
-        "frequency": np.array([2.9e9, 3.0e9]),
+        "frequency": np.array(effects.get("frequency", (2.9e9, 3.0e9))),
     }
-    uvw = rng.uniform(-3000.0, 3000.0, (n_time, 5, 3))
+    largest_uvw = effects.get("largest_uvw", 3000.0)
+    uvw = rng.uniform(-largest_uvw, largest_uvw, (n_time, 5, 3))
     # The antennas move to the east and three times slower to the north.
     way = motion * np.array([1.0, 0.3])
     expected = [
@@ -221,6 +245,7 @@ def measurement(name):
             beam_model_map=np.zeros(n_antenna, int),
             velocity=velocity[[t]],
             channel_width=channel_width * factor,
+            hanning_smoothing=hanning_smoothing,
             integration_time=integration_time,
             pointing_rate=np.broadcast_to(
                 way / [np.cos(pointing[t, 0, 1]), 1.0] / (integration_time or 1.0),
@@ -234,6 +259,7 @@ def measurement(name):
         "array_velocity": velocity,
         "frequency_factor": np.full(n_time, factor),
         "channel_width": channel_width,
+        "hanning_smoothing": hanning_smoothing,
         "uvw_rotation": turn * np.stack([0 * cos_dec, cos_dec, sin_dec], axis=-1),
         "pointing_motion": np.tile(way, (n_time, 1)),
     }

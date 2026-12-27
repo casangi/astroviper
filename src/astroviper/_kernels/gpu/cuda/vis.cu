@@ -64,6 +64,7 @@ struct Launch {
     i64 selection;            // the elements of the sums F, see fields()
     i64 n_mean;               // the mean antennas, see changes()
     double channel_width;     // divided by the speed of light, 1 / m
+    i64 hanning_smoothing;    // whether the mean over a channel is the smoothing of channels of this width
 
     // The row of offsets[n_offset_time, n_offset_channel, n_source, 3] for a time and a channel.
     __device__ __forceinline__ i64 offset_row(i64 time, i64 channel) const {
@@ -373,6 +374,11 @@ __global__ __launch_bounds__(kPart) void changes(
     extern __shared__ float4 coefficients[];
     constexpr double kMeanPoint = 0.38729833462074168852;  // sqrt(0.6) / 2
     constexpr float kMeanWeight = 5.0f / 18.0f;
+    // Of the two places in the channel and in the integration: how far they are from the middle, in units of the
+    // width, and their weights in the mean.
+    const bool smoothed = launch.hanning_smoothing != 0;
+    const double points[2] = {smoothed ? 1.0 : kMeanPoint, kMeanPoint};
+    const float place_weights[2] = {smoothed ? 0.25f : kMeanWeight, kMeanWeight};
     const i64 s = blockIdx.x * (i64)kPart + threadIdx.x, pair = blockIdx.y;
     const i64 time = pair / launch.n_channel, channel = pair % launch.n_channel;
     const bool is_source = s < launch.n_source;  // the other threads help with the coefficients
@@ -399,11 +405,14 @@ __global__ __launch_bounds__(kPart) void changes(
             const float2 angle = receptor_angle(antenna, frame, n);
             float4 middle[2];
             beam(x, y, middle[0], middle[1]);
-            const float of_middle = (1.0f - 2.0f * kMeanWeight) * power_of(middle);
-            float its_power[2] = {of_middle, of_middle}, its_moment[2] = {};
+            const float of_middle = power_of(middle);
+            float its_power[2], its_moment[2] = {};
+            for (int effect = 0; effect < 2; ++effect)
+                its_power[effect] = (1.0f - 2.0f * place_weights[effect]) * of_middle;
             for (int place = 0; place < 4; ++place) {
                 const int effect = place / 2;
-                const double point = place % 2 == 0 ? -kMeanPoint : kMeanPoint;
+                const double point = place % 2 == 0 ? -points[effect] : points[effect];
+                const float weight = place_weights[effect];
                 // Another frequency changes the beam as a scale of the directions.
                 const double wider = effect == 0 ? 1.0 + point * relative_width : 1.0;
                 const double moved = effect == 0 ? 0.0 : point;
@@ -411,16 +420,16 @@ __global__ __launch_bounds__(kPart) void changes(
                 if (to_x == x && to_y == y) continue;  // without this effect
                 float4 jones[2];
                 beam(to_x, to_y, jones[0], jones[1]);
-                const float there = kMeanWeight * power_of(jones);
+                const float there = weight * power_of(jones);
                 its_power[effect] += there;
                 its_moment[effect] += (float)point * there;
                 float4* const step = steps[a][place + 1];
                 for (int p = 0; p < 2; ++p) {
                     jones[p] = add(jones[p], -1.0f, middle[p]);
-                    change[p] = add(change[p], kMeanWeight, jones[p]);
+                    change[p] = add(change[p], weight, jones[p]);
                 }
                 to_sky(antenna, launch.circular, angle, jones, step);
-                for (int p = 0; p < 2; ++p) steps[a][0][p] = add(steps[a][0][p], kMeanWeight, step[p]);
+                for (int p = 0; p < 2; ++p) steps[a][0][p] = add(steps[a][0][p], weight, step[p]);
             }
             // Without the direction of a mean antenna (NaN) nothing is known about its change.
             const float of_all_places = power_of(steps[a][0]) + of_middle;
@@ -447,7 +456,7 @@ __global__ __launch_bounds__(kPart) void changes(
                 float4 sum = zero;
                 for (int i = 0; i < 5; ++i) {
                     const float2 q0 = visibility(first[i], steps[a2][i][0]), q1 = visibility(first[i], steps[a2][i][1]);
-                    sum = add(sum, i == 0 ? -1.0f : kMeanWeight, make_float4(q0.x, q0.y, q1.x, q1.y));
+                    sum = add(sum, i == 0 ? -1.0f : place_weights[(i - 1) / 2], make_float4(q0.x, q0.y, q1.x, q1.y));
                 }
                 of_all[(a1 * NMean + a2) * Rows + g] = sum;
             }
@@ -534,6 +543,16 @@ __device__ __forceinline__ float sinc(float x) {
     return fmaf(z, fmaf(z, series, -1.6449340582f), 1.0f);
 }
 
+// cos^2(pi x), but 0 from half a turn on, with an error below 2e-7.
+__device__ __forceinline__ float smoothing(float x) {
+    const float z = x * x;
+    float cosine = fmaf(z, -0.0246404700f, 0.2350691575f);
+    cosine = fmaf(z, cosine, -1.3352366262f);
+    cosine = fmaf(z, cosine, 4.0587110137f);
+    cosine = fmaf(z, fmaf(z, cosine, -4.9348021857f), 1.0f);
+    return z >= 0.25f ? 0.0f : cosine * cosine;
+}
+
 // part_sums[part, pair, baseline, Rows, 2]: the sums over the sources of the part and j of F_pj conj(E_qj), for each F
 // of the first antenna and for q = 0 and 1. uvw_of_baselines[time, baseline, 3] (m), if it is given, is what the uvw of
 // the antennas do not have. A block calculates a part for a pair and up to blockDim.x baselines.
@@ -564,6 +583,7 @@ __global__ __launch_bounds__(kSumThreads) void sums(
     const auto turns = [](const float* over, float4 direction) {
         return fmaf(over[0], direction.x, fmaf(over[1], direction.y, over[2] * direction.z));
     };
+    const bool smoothed = launch.hanning_smoothing != 0;
     const i64 begin = part * kPart, end = min(begin + kPart, launch.n_source);
     if (Means) {
         const AntennaFrame& of_1 = antennas[time * launch.n_antenna + antenna1[b]];
@@ -598,7 +618,9 @@ __global__ __launch_bounds__(kSumThreads) void sums(
             float weaker = 1.0f;
             if (Means) {
                 const float4 direction = directions[s];
-                weaker = sinc(turns(over_channel, direction)) * sinc(turns(over_time, direction));
+                const float of_channel = turns(over_channel, direction);
+                weaker = smoothed ? smoothing(of_channel) : sinc(of_channel);
+                weaker *= sinc(turns(over_time, direction));
             }
             float2 of_baseline = make_float2(weaker, 0.0f);  // the fringe with this factor, for of_all
             if (beams_change) {

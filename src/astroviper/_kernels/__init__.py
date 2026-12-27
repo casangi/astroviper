@@ -86,7 +86,8 @@ pointing of each antenna) is that of
 with the reference to 1e-12 of the sum of the absolute fluxes, and one of
 complex64, which the reference refuses, with an error below 1e-6 Jy for a
 source of 1 Jy out to 10 degrees from the phase centre. ``vis=gpu``
-(``_kernels.gpu.vis``) has the same bound for complex64, and hands complex128,
+(``_kernels.gpu.vis``) has the same bound for complex64, as long as the phase of the
+source turns by at most 4 over a channel and over an integration, and hands complex128,
 in which the simulator and the weight matrix calculate, over to ``vis=fast``.
 Both also take the phase centres as ``direction_offset`` and calculate the offsets
 of the sources from them, so that a mosaic needs no array of times x sources.

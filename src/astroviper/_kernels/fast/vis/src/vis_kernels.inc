@@ -339,6 +339,7 @@ template <typename Real>
 void change_of_beams(const Block& block) {
     constexpr double kMeanPoint = 0.38729833462074168852;  // sqrt(0.6) / 2
     constexpr double kMeanWeight = 5.0 / 18.0;
+    constexpr double kSmoothedPoint = 1.0, kSmoothedWeight = 0.25;
     const auto power_of = [](const Matrix& k) {
         return norm(k.element[0]) + norm(k.element[1]) + norm(k.element[2]) + norm(k.element[3]);
     };
@@ -349,16 +350,22 @@ void change_of_beams(const Block& block) {
         return out;
     };
     struct Place {
-        int effect;    // in the channel (0) or in the integration (1)
-        double point;  // from the middle, in units of its width
-    } places[kMeanPlaces] = {};
-    i64 n_place = 1;  // the first one is the middle, which later has the mean
+        int effect;     // in the channel (0) or in the integration (1)
+        double point;   // from the middle, in units of its width
+        double weight;  // in the mean
+    } places[kMeanPlaces] = {{0, 0.0, -1.0}};  // the first one is the middle, which later has the mean
+    i64 n_place = 1;
+    double weight_of_middle[2] = {1.0, 1.0};  // in the mean over the channel and over the integration
     for (int effect = 0; effect < 2; ++effect) {
         const bool changes = effect == 0 ? block.relative_width != 0.0
                                          : block.pointing_motion[0] != 0.0 || block.pointing_motion[1] != 0.0;
         if (!changes) continue;
-        places[n_place++] = {effect, -kMeanPoint};
-        places[n_place++] = {effect, kMeanPoint};
+        const bool smoothed = effect == 0 && block.hanning_smoothing;
+        const double point = smoothed ? kSmoothedPoint : kMeanPoint;
+        const double weight = smoothed ? kSmoothedWeight : kMeanWeight;
+        places[n_place++] = {effect, -point, weight};
+        places[n_place++] = {effect, point, weight};
+        weight_of_middle[effect] = 1.0 - 2.0 * weight;
     }
     Sources& source = *block.sources;
     const i64 n_mean = block.n_mean_antenna;
@@ -373,24 +380,24 @@ void change_of_beams(const Block& block) {
             const View view = view_of(block, group, s);
             const Matrix middle = beam_of(block, group, view, view.l, view.m);
             const Vec of_middle = power_of(middle);
-            Vec of_mean[2] = {(1.0 - 2.0 * kMeanWeight) * of_middle, (1.0 - 2.0 * kMeanWeight) * of_middle};
+            Vec of_mean[2] = {weight_of_middle[0] * of_middle, weight_of_middle[1] * of_middle};
             Vec shift[2] = {}, of_all = of_middle;
             Matrix change{}, mean{};
             for (i64 p = 1; p < n_place; ++p) {
-                const auto [effect, point] = places[p];
+                const auto [effect, point, weight] = places[p];
                 // Another frequency changes the beam as a scale of the directions.
                 const double frequency = 1.0 + point * block.relative_width;
                 const Vec l = effect == 0 ? frequency * view.l : view.l - point * block.pointing_motion[0];
                 const Vec m = effect == 0 ? frequency * view.m : view.m - point * block.pointing_motion[1];
                 const Matrix jones = beam_of(block, group, view, l, m);
-                const Vec there = kMeanWeight * power_of(jones);
+                const Vec there = weight * power_of(jones);
                 of_mean[effect] += there;
                 shift[effect] += point * there;
                 Matrix& k = step(a, p).second;
                 k = on_sky(correction, jones - middle, view);
                 of_all += power_of(k);
-                change = change + times(kMeanWeight, jones - middle);
-                mean = mean + times(kMeanWeight, k);
+                change = change + times(weight, jones - middle);
+                mean = mean + times(weight, k);
             }
             // Without the direction of a mean antenna (NaN) nothing is known about its change.
             const Mask known = (Mask)(of_all == of_all);
@@ -427,8 +434,7 @@ void change_of_beams(const Block& block) {
                         const Complex* const second = step(a2, p).second.element + 2 * c.q;
                         const Complex term = times_conjugate(first[c.first[0]], second[0]) +
                                              times_conjugate(first[c.first[1]], second[1]);
-                        const double weight = p == 0 ? -1.0 : kMeanWeight;
-                        sum = sum + Complex{weight * term.re, weight * term.im};
+                        sum = sum + Complex{places[p].weight * term.re, places[p].weight * term.im};
                     }
 #pragma GCC unroll 4
                     for (i64 lane = 0; lane < kLanes; ++lane) {
@@ -472,8 +478,10 @@ void mean_phases(const Block& block, const double* uvw, double* __restrict cosin
     }
 }
 
-// Multiplies the fringe of each source with the two factors sin(pi x) / (pi x) for the turns x of the
-// phase over the channel and the integration.
+// Multiplies the fringe of each source with what the means over the channel and the integration leave of
+// it, for the turns x of its phase over each: sin(pi x) / (pi x), and with kSmoothed over the channel
+// cos^2(pi x), but nothing from half a turn on.
+template <bool kSmoothed>
 void weaken(i64 n_source, const double* __restrict over_channel, const double* __restrict over_time,
             double* __restrict cosine, double* __restrict sine) {
     const auto sinc = [](double x) {
@@ -482,8 +490,14 @@ void weaken(i64 n_source, const double* __restrict over_channel, const double* _
         const double angle = 0.5 * astroviper::kTwoPi * x;
         return angle == 0.0 ? 1.0 : sine_of_half / (angle == 0.0 ? 1.0 : angle);
     };
+    const auto of_channel = [&](double x) {
+        if constexpr (!kSmoothed) return sinc(x);
+        double cosine_of_half, sine_of_half;
+        astroviper::cos_sin_of_turns<true>(0.5 * x, cosine_of_half, sine_of_half);
+        return x * x >= 0.25 ? 0.0 : cosine_of_half * cosine_of_half;
+    };
     for (i64 s = 0; s < n_source; ++s) {
-        const double weaker = sinc(over_channel[s]) * sinc(over_time[s]);
+        const double weaker = of_channel(over_channel[s]) * sinc(over_time[s]);
         cosine[s] *= weaker;
         sine[s] *= weaker;
     }
@@ -512,7 +526,7 @@ void turn(const double* __restrict cosine, const double* __restrict sine, i64 n_
 typedef float Floats __attribute__((vector_size(32), may_alias));
 typedef std::int32_t FloatMask __attribute__((vector_size(32), may_alias));
 
-// The turns x of a phase for which multiply_by_sinc() works: |x| <= kFewTurns, |x| <= 0.5, or |x| < 2^21.
+// The turns x of a phase for which a mean is calculated: |x| <= kFewTurns, |x| <= 0.5, or |x| < 2^21.
 enum class Turns { few, half, any };
 constexpr double kFewTurns = 0.06;
 
@@ -539,9 +553,23 @@ template <Turns kTurns>
                           z * (0.8117417097f + z * (-0.1907498837f + z * (0.0261020660f - 0.0022474919f * z))));
 }
 
-// factor = sin(pi x) / (pi x) for the turns x of the phases of a baseline, from those of its antennas,
-// times `in` if there is one.
+// Multiplies the factor with cos^2(pi x), or with 0 from half a turn on, to 2e-8 besides the rounding.
 template <Turns kTurns>
+[[gnu::always_inline]] inline void multiply_by_smoothing(const Floats& x, Floats& factor) {
+    const Floats z = x * x;
+    Floats cosine;
+    if constexpr (kTurns == Turns::few)
+        cosine = 1.0f - z * (4.9347947804f - 4.0520333398f * z);
+    else
+        cosine = 1.0f + z * (-4.9348021857f +
+                             z * (4.0587110137f + z * (-1.3352366262f + z * (0.2350691575f - 0.0246404700f * z))));
+    factor *= cosine * cosine;
+    if constexpr (kTurns == Turns::any) factor = z >= 0.25f ? Floats{} : factor;
+}
+
+// The factor of each source by which a mean makes its fringe weaker (see weaken()), for the turns of the
+// phases of a baseline from those of its antennas, times `in` if there is one.
+template <Turns kTurns, bool kSmoothed>
 void factors_of_baseline(i64 n_source, const float* first, const float* second, const float* in, float* factor) {
     constexpr i64 kCount = sizeof(Floats) / sizeof(float);
     const Floats* const a = reinterpret_cast<const Floats*>(first);
@@ -549,9 +577,19 @@ void factors_of_baseline(i64 n_source, const float* first, const float* second, 
     const Floats one = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     for (i64 i = 0; i < n_source / kCount; ++i) {
         Floats of_source = in == nullptr ? one : reinterpret_cast<const Floats*>(in)[i];
-        multiply_by_sinc<kTurns>(a[i] - b[i], of_source);
+        if constexpr (kSmoothed)
+            multiply_by_smoothing<kTurns>(a[i] - b[i], of_source);
+        else
+            multiply_by_sinc<kTurns>(a[i] - b[i], of_source);
         reinterpret_cast<Floats*>(factor)[i] = of_source;
     }
+}
+
+// The function above for phases that turn by at most `largest`.
+template <bool kSmoothed>
+auto factors_over(double largest) {
+    if (largest <= kFewTurns) return factors_of_baseline<Turns::few, kSmoothed>;
+    return largest <= 0.5 ? factors_of_baseline<Turns::half, kSmoothed> : factors_of_baseline<Turns::any, kSmoothed>;
 }
 
 // The fringe[2, kBlock] of a baseline (cosine, sine) from those of its antennas.
@@ -642,12 +680,9 @@ void add_block(const Block& block, double* visibility) {
     }
     alignas(64) Real turned[2 * kMaxFirst * kBlock], factor[kBlock], fringe[2 * kBlock];
     alignas(64) double over_channel[kBlock], over_time[kBlock];
-    const auto factors_over = [](double largest) {
-        if (largest <= kFewTurns) return factors_of_baseline<Turns::few>;
-        return largest <= 0.5 ? factors_of_baseline<Turns::half> : factors_of_baseline<Turns::any>;
-    };
-    const auto factors_over_channel = factors_over(block.largest_over_channel);
-    const auto factors_over_time = factors_over(block.largest_over_time);
+    const auto factors_over_channel = block.hanning_smoothing ? factors_over<true>(block.largest_over_channel)
+                                                              : factors_over<false>(block.largest_over_channel);
+    const auto factors_over_time = factors_over<false>(block.largest_over_time);
     for (i64 b = 0; b < block.n_baseline; ++b, visibility += 2 * block.n_polarization) {
         const i64 a1 = block.antenna1[b], a2 = block.antenna2[b];
         const Real* of_all = nullptr;
@@ -679,7 +714,8 @@ void add_block(const Block& block, double* visibility) {
         } else {
             if (block.are_means) {
                 mean_phases(block, block.uvw + 3 * b, cosine, sine, over_channel, over_time);
-                weaken(n_source, over_channel, over_time, cosine, sine);
+                const auto weaken_fringe = block.hanning_smoothing ? weaken<true> : weaken<false>;
+                weaken_fringe(n_source, over_channel, over_time, cosine, sine);
             } else {
                 phases(block, block.uvw + 3 * b, cosine, sine);
             }

@@ -51,6 +51,7 @@ from tests.unit.processing_functions.imaging import exact_small_field as field
 from tests.unit.processing_functions.imaging import exact_small_mosaic as mosaic
 from tests.unit.processing_functions.visibility_prediction.test_data_effects import (
     OF_AVERAGED_CHANNELS,
+    OF_SMOOTHED_CHANNELS,
 )
 
 CENTERS = {"circular": (1.0, np.radians(-20.0)), "linear": (1.0, np.radians(75.0))}
@@ -311,23 +312,30 @@ def test_three_epochs_of_an_array_that_moves_with_the_earth():
     assert max(error.values()) < 1e-6, error
 
 
-def test_the_effects_of_a_scan():
-    """The antennas move over the fields, by 7/3 arcmin in each integration of 100 s, and the
-    channel has 20 MHz. The two beam models have very different changes."""
+@pytest.mark.parametrize(
+    "data_effects, channel_width",
+    [(OF_AVERAGED_CHANNELS, 2e7), (OF_SMOOTHED_CHANNELS, 8e6)],
+    ids=["averaged channel", "smoothed channel"],
+)
+def test_the_effects_of_a_scan(data_effects, channel_width):
+    """The antennas move over the fields, by 7/3 arcmin in each integration of 100 s. The mean
+    over 20 MHz and the smoothing of channels of 8 MHz take the same from a source. The two
+    beam models have very different changes."""
     length = 100.0
     time = np.repeat([0.0, 90.0, 180.0], 9) * 86400 + np.tile(np.arange(9), 3) * length
     ms_xdt = mosaic.observe(
         center=CENTERS["circular"],
         n_integration=3,
         time=1772323200.0 + time,
-        channel_width=2e7,
+        channel_width=channel_width,
+        hanning_smoothing="hanning_smoothing" in data_effects,
         integration_time=length,
         scan_rate=field.ARCMIN / length * np.array([-7.0 / 3.0, 0.0]),
         n_point=4,
     )
     error = _errors_with(ms_xdt, None)
     assert error["residual"] > 5e-4 and error["model"] > 3e-3, error
-    error = _errors_with(ms_xdt, OF_AVERAGED_CHANNELS)
+    error = _errors_with(ms_xdt, data_effects)
     assert error["residual"] < 1.8e-4 and error["model"] < 7e-5, error
 
 

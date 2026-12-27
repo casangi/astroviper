@@ -37,14 +37,14 @@ ANTENNA_ANGLES = (
 )
 
 # What the kernels need for the effects of measured data (data_effects.py), if the response has
-# them: with a row for each time, and the width of a channel.
+# them: with a row for each time, and what tells how a channel was made.
 EFFECTS_IN_TIME = (
     "array_velocity",
     "frequency_factor",
     "uvw_rotation",
     "pointing_motion",
 )
-_MEASUREMENT_EFFECTS = (*EFFECTS_IN_TIME, "channel_width")
+_MEASUREMENT_EFFECTS = (*EFFECTS_IN_TIME, "channel_width", "hanning_smoothing")
 
 # So many beam models have a mean antenna each (with_mean_antennas), which costs the prediction as
 # much as five antennas. With more of them, dishes whose diameters differ by less than this have one.
@@ -96,10 +96,12 @@ def make_antenna_response(
         :func:`~astroviper.processing_functions.visibility_prediction.data_effects.measurement_effects`:
         ``array_velocity`` (``[n_time, 3]``, in units of the speed of light),
         ``frequency_factor`` (``[n_time]``, the frequency that the array measures over that
-        of the data), ``channel_width`` (Hz), ``uvw_rotation`` (``[n_time, 3]``, rad: the turn
-        of the baselines in an integration, as a vector along the axes of u, v and w) and
-        ``pointing_motion`` (``[n_time, 2]``, rad: the way of the antennas to the east and to
-        the north in an integration). ``None``: none.
+        of the data), ``channel_width`` (Hz: a visibility is the mean over its channel),
+        ``hanning_smoothing`` (bool: it is not this mean, but the channels of this width were
+        smoothed), ``uvw_rotation`` (``[n_time, 3]``, rad: the turn of the baselines in an
+        integration, as a vector along the axes of u, v and w) and ``pointing_motion``
+        (``[n_time, 2]``, rad: the way of the antennas to the east and to the north in an
+        integration). ``None``: none.
 
     Returns
     -------
@@ -138,7 +140,7 @@ def make_antenna_response(
     if antenna_receptor_angle is None:
         antenna_receptor_angle = np.zeros(n_antenna)
     effects = {
-        name: np.asarray(value, dtype=np.float64)
+        name: np.asarray(value, dtype=bool if name == "hanning_smoothing" else float)
         for name, value in (measurement_effects or {}).items()
     }
     unknown = set(effects) - set(_MEASUREMENT_EFFECTS)

@@ -73,7 +73,7 @@ const char* calculate_visibilities(const std::optional<std::string>& isa, py::ar
                                py::array mueller_selection, int processing_function_threads,
                                const std::optional<py::array>& array_velocity,
                                const std::optional<py::array>& frequency_factor, double channel_width,
-                               const std::optional<py::array>& uvw_rotation,
+                               bool hanning_smoothing, const std::optional<py::array>& uvw_rotation,
                                const std::optional<py::array>& pointing_motion,
                                const std::optional<py::array>& mean_antenna_weight,
                                const std::optional<py::array>& mean_antenna_map) {
@@ -102,6 +102,7 @@ const char* calculate_visibilities(const std::optional<std::string>& isa, py::ar
     call.circular_receptors = circular_receptors;
     call.processing_function_threads = processing_function_threads;
     call.channel_width = channel_width;
+    call.hanning_smoothing = hanning_smoothing;
 
     const py::array& out = visibility;
     const i64 n_observing = call.n_antenna - call.n_mean_antenna;
@@ -197,9 +198,9 @@ PYBIND11_MODULE(_vis_fast_ext, module) {
                py::arg("receptor_position_angle"), py::arg("corrected_angle"), py::arg("circular_receptors"),
                py::arg("mueller_selection"), py::arg("processing_function_threads") = 1, py::kw_only(),
                py::arg("array_velocity") = py::none(), py::arg("frequency_factor") = py::none(),
-               py::arg("channel_width") = 0.0, py::arg("uvw_rotation") = py::none(),
-               py::arg("pointing_motion") = py::none(), py::arg("mean_antenna_weight") = py::none(),
-               py::arg("mean_antenna_map") = py::none(),
+               py::arg("channel_width") = 0.0, py::arg("hanning_smoothing") = false,
+               py::arg("uvw_rotation") = py::none(), py::arg("pointing_motion") = py::none(),
+               py::arg("mean_antenna_weight") = py::none(), py::arg("mean_antenna_map") = py::none(),
                "Adds the visibilities to `visibility` (complex64 or complex128) and returns 'fast', or writes "
                "nothing and returns 'declined'. isa: 'best', 'generic', or None, which returns the same and "
                "calculates nothing.");

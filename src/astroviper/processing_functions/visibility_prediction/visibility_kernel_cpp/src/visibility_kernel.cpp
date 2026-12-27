@@ -22,9 +22,10 @@ namespace {
 
 constexpr double kSpeedOfLight = 299792458.0;
 
-// As _MEAN_POINT and _MEAN_WEIGHT of the Python module point_source_visibilities.
+// As _MEAN_POINT to _SMOOTHED_WEIGHT of the Python module point_source_visibilities.
 const double kMeanPoint = 0.5 * std::sqrt(0.6);
 constexpr double kMeanWeight = 5.0 / 18.0;
+constexpr double kSmoothedPoint = 1.0, kSmoothedWeight = 0.25;
 
 // The plain products: std::complex would also test every result for NaN.
 inline Complex multiply(Complex a, Complex b) {
@@ -176,8 +177,13 @@ public:
     ChangeOfBeams(const Inputs& in, const std::vector<BeamModel>& beam_models, const Correlations& correlations)
         : in_(in), beam_models_(beam_models), correlations_(correlations), at_(in.n_frequency),
           power_(2 * in.n_frequency), moment_(2 * in.n_frequency) {
-        if (in.channel_width != 0.0) places_.insert(places_.end(), {{0, -kMeanPoint}, {0, kMeanPoint}});
-        if (in.pointing_motion != nullptr) places_.insert(places_.end(), {{1, -kMeanPoint}, {1, kMeanPoint}});
+        const auto add_places = [this](int effect, double point, double weight) {
+            places_.insert(places_.end(), {{effect, -point, weight}, {effect, point, weight}});
+            weight_of_middle_[effect] = 1.0 - 2.0 * weight;
+        };
+        if (in.channel_width != 0.0 && in.hanning_smoothing) add_places(0, kSmoothedPoint, kSmoothedWeight);
+        if (in.channel_width != 0.0 && !in.hanning_smoothing) add_places(0, kMeanPoint, kMeanWeight);
+        if (in.pointing_motion != nullptr) add_places(1, kMeanPoint, kMeanWeight);
         // The other places have the numbers 1, 2, ... after the middle, which later has the mean.
         const std::size_t n_place = places_.size() + 1, n_channel = in.n_frequency;
         jones_.resize(n_place * n_channel * 4);
@@ -222,8 +228,8 @@ public:
                     for (int e = 0; e < 4; ++e) {
                         Complex& of_place = on_sky[p * n_channel][e];
                         of_place = is_known ? of_place - on_sky[0][e] : 0.0;
-                        mean[e] += kMeanWeight * of_place;
-                        if (is_known) change[e] += kMeanWeight * (jones[4 * p * n_channel + e] - jones[e]);
+                        mean[e] += weight_at(p) * of_place;
+                        if (is_known) change[e] += weight_at(p) * (jones[4 * p * n_channel + e] - jones[e]);
                     }
                 on_sky[0] = mean;
                 for (std::int64_t p = 0; p < n_place; ++p)
@@ -240,7 +246,7 @@ public:
                     for (std::int64_t o = 0; o < in_.n_polarization; ++o) {
                         Complex sum = 0.0;
                         for (std::int64_t p = 0; p < n_place; ++p)
-                            sum += (p == 0 ? -1.0 : kMeanWeight) *
+                            sum += (p == 0 ? -1.0 : weight_at(p)) *
                                    correlations_.visibility(first_of(i, p, c),
                                                             on_sky_[(j * n_place + p) * n_channel + c].data(), o);
                         *of_all_baselines++ = sum;
@@ -250,9 +256,11 @@ public:
 
 private:
     struct Place {
-        int effect;    // in the channel (0) or in the integration (1)
-        double point;  // from the middle, in units of its width
+        int effect;     // in the channel (0) or in the integration (1)
+        double point;   // from the middle, in units of its width
+        double weight;  // in the mean
     };
+    double weight_at(std::int64_t p) const { return places_[p - 1].weight; }
 
     // jones_[n_place, n_frequency, 4] of a mean antenna, and P^-1 J F as on_sky[n_place, n_frequency].
     void set_jones(std::int64_t t, const AntennaFrame& antenna, const SkyFrame& source, const BeamModel& model,
@@ -268,7 +276,7 @@ private:
             double l = view.l, m = view.m;
             at_ = received;
             if (p > 0) {
-                const auto [effect, point] = places_[p - 1];
+                const auto [effect, point, weight] = places_[p - 1];
                 if (effect == 0) {
                     for (std::int64_t c = 0; c < n_channel; ++c)
                         at_[c] *= 1.0 + point * (in_.channel_width / scalar_load(in_.frequency, c));
@@ -292,9 +300,9 @@ private:
             return power_of(matrix_of(&jones_[4 * (p * in_.n_frequency + c)]));
         };
         for (int effect = 0; effect < 2; ++effect)
-            power_[2 * c + effect] += (1.0 - 2.0 * kMeanWeight) * weight * power_at(0);
+            power_[2 * c + effect] += weight_of_middle_[effect] * weight * power_at(0);
         for (std::size_t p = 0; p < places_.size(); ++p) {
-            const double power = kMeanWeight * weight * power_at(p + 1);
+            const double power = places_[p].weight * weight * power_at(p + 1);
             power_[2 * c + places_[p].effect] += power;
             moment_[2 * c + places_[p].effect] += places_[p].point * power;
         }
@@ -312,6 +320,7 @@ private:
     const std::vector<BeamModel>& beam_models_;
     const Correlations& correlations_;
     std::vector<Place> places_;
+    double weight_of_middle_[2] = {1.0, 1.0};  // in the mean over the channel and over the integration
     std::vector<double> at_, work_;
     std::vector<double> power_, moment_;  // [n_frequency, 2], of the channel and of the integration
     std::vector<Complex> jones_;          // [n_place, n_frequency, 4]
@@ -363,7 +372,8 @@ public:
             for (std::int64_t i = 0; i < n_turns; ++i) astroviper::cos_sin_of_turns<true>(turns[i], c_[i], s_[i]);
         if (place == nullptr) return;
         for (std::int64_t i = 0; i < n_turns; ++i) over_time_[i] = sinc(over_time_[i]);
-        for (std::int64_t b = 0; b < n; ++b) over_channel_[b] = sinc(over_channel_[b]);
+        for (std::int64_t b = 0; b < n; ++b)
+            over_channel_[b] = in_.hanning_smoothing ? smoothed(over_channel_[b]) : sinc(over_channel_[b]);
         for (std::int64_t b = 0; b < n; ++b)
             for (std::int64_t i = b * n_frequency; i < (b + 1) * n_frequency; ++i) {
                 const double weaker = over_channel_[b] * over_time_[i];
@@ -380,6 +390,11 @@ private:
         astroviper::cos_sin_of_turns<true>(0.5 * x, cosine_of_half, sine_of_half);
         const double angle = 0.5 * astroviper::kTwoPi * x;
         return angle == 0.0 ? 1.0 : sine_of_half / (angle == 0.0 ? 1.0 : angle);
+    }
+    static double smoothed(double x) {  // cos^2(pi x) up to half a turn, then 0
+        double cosine_of_half, sine_of_half;
+        astroviper::cos_sin_of_turns<true>(0.5 * x, cosine_of_half, sine_of_half);
+        return std::abs(x) >= 0.5 ? 0.0 : cosine_of_half * cosine_of_half;
     }
 
     const Inputs& in_;
