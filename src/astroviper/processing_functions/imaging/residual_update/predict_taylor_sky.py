@@ -181,7 +181,8 @@ def install_taylor_sky(img_xds, sky_xds, image_data_group_name="model"):
         residual, the Taylor terms of the sky times the primary beam, as the ``sky`` of the
         data group.
     sky_xds : xarray.Dataset or None
-        As for :func:`predict_taylor_sky`; ``None`` for a model without components.
+        As for :func:`predict_taylor_sky`, with all Stokes parameters of the image or more;
+        ``None`` for a model without components.
     image_data_group_name : str, optional
     """
     residual = img_xds[img_xds.attrs["data_groups"]["residual"]["sky"]]
@@ -196,7 +197,8 @@ def install_taylor_sky(img_xds, sky_xds, image_data_group_name="model"):
         l_index, m_index = sky_xds.L_INDEX.values, sky_xds.M_INDEX.values
         primary_beam = img_xds.PRIMARY_BEAM.isel(time=0, frequency=0, polarization=0)
         primary_beam = primary_beam.transpose("l", "m").values[l_index, m_index]
-        sky = sky_xds.SKY.transpose("taylor_term", "polarization", "pixel").values
+        sky = sky_xds.SKY.sel(polarization=img_xds.polarization.values)
+        sky = sky.transpose("taylor_term", "polarization", "pixel").values
         model[0][:, :, l_index, m_index] = sky * primary_beam
     img_xds["SKY_MODEL"] = (("time", "taylor_term", "polarization", "l", "m"), model)
     modify_data_groups_xds(

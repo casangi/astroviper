@@ -167,6 +167,10 @@ def test_a_list_of_pixels_as_the_model_of_an_image():
         rtol=1e-6,
     )
     assert np.count_nonzero(model) == flux.size
+    # An image with a part of the Stokes parameters gets these.
+    part = img_xds.sel(polarization=["V"]).drop_vars("SKY_MODEL")
+    install_taylor_sky(part, sky_xds)
+    np.testing.assert_array_equal(part.SKY_MODEL.values[0], model[:, [3]])
 
     install_taylor_sky(img_xds, None)
     assert not img_xds.SKY_MODEL.values.any()

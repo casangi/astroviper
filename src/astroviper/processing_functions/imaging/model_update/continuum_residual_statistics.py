@@ -42,6 +42,8 @@ def build_continuum_residual_imaging_dict(
         (:func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.size_of_terms`),
         and ``peakres_taylor_terms`` has the largest absolute value of each term inside
         the clean support. The entropy and the SNR stay those of Taylor term zero.
+        ``chi_squared`` and ``n_valid`` are those of each image channel, from the variables
+        with these roles in the data group.
 
     Returns
     -------
@@ -132,6 +134,10 @@ def build_continuum_residual_imaging_dict(
                 fields["peakres_taylor_terms"] = largest_terms(
                     terms[:, tt, pp], selected
                 )
+                for role in ("chi_squared", "n_valid"):
+                    of_channels = img_xds[group[role]]
+                    of_channels = of_channels.transpose("time", "image_channel")
+                    fields[role] = of_channels.values[tt].copy()
             if cycle_control_params.get("record_iteration_history", False):
                 for field in ITERATION_HISTORY_FIELDS:
                     fields[field] = np.empty(0)

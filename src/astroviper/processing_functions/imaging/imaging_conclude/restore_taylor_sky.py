@@ -1,17 +1,42 @@
 """The restoration of a continuum image that is made with the beam of each antenna."""
 
-import numpy as np
+import time
 
+import numpy as np
+import xarray as xr
+
+from astroviper.processing_functions.image_analysis.common_beam import noise_growth
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     resolve_continuum_restoration_products,
     resolve_restoration_product,
     restore_image_arrays,
     write_continuum_restoration,
 )
+from astroviper.processing_functions.imaging.imaging_conclude.spectral_index import (
+    SPECTRAL_INDEX_RULE,
+    make_spectral_index,
+)
 from astroviper.processing_functions.imaging.normalization.taylor_normalization import (
     principal_taylor_residual,
 )
 from astroviper.utils.param_docs import shares_param_docs
+
+_POWER_LAW = (
+    "of the power law I_0 (nu / nu_0)**(alpha + beta ln(nu / nu_0)) of Stokes I, nu_0 the "
+    "reference frequency, whose Taylor terms are nearest to the restored ones, with the "
+    "weights of the image channels at the pixel"
+)
+# Role: the least number of Taylor terms, the type and the description of the image, in the
+# order of make_spectral_index.
+_SPECTRAL_PRODUCTS = {
+    "alpha": (2, "spectral_index", f"alpha {_POWER_LAW}. With two terms beta is 0."),
+    "alpha_error": (
+        2,
+        "spectral_index_error",
+        "The standard deviation of ALPHA from the noise of the restored terms.",
+    ),
+    "beta": (3, "spectral_curvature", f"beta {_POWER_LAW}."),
+}
 
 
 @shares_param_docs
@@ -36,12 +61,22 @@ def restore_taylor_sky(
     The primary beam is the same for all terms. Q and U refer to the axis ``m`` of the
     image, as in the model and in the residual.
 
+    With two Taylor terms or more the restored Stokes I gives the spectral index, its error
+    and, with three or more, the curvature
+    (:mod:`~astroviper.processing_functions.imaging.imaging_conclude.spectral_index`), from
+    the terms with flat sky if they are made. With a ``restoring_beam`` the noise of the
+    restored terms is that of the residual times
+    :func:`~astroviper.processing_functions.image_analysis.common_beam.noise_growth`.
+
     Parameters
     ----------
     img_xds : xarray.Dataset
-        Continuum image with one time, with residual, model, the fitted beam and the primary
-        beam. Changed in place: ``SKY_RESTORED_FLAT_NOISE`` and ``SKY_RESTORED_FLAT_SKY``
-        ``(time, taylor_term, polarization, l, m)`` as ``restoration_output`` asks for,
+        Continuum image with one time, all its Taylor terms and any of its Stokes
+        parameters, with residual, model, the fitted beam, the primary beam and
+        ``N_TAYLOR_TERMS``. Changed in place: ``SKY_RESTORED_FLAT_NOISE`` and
+        ``SKY_RESTORED_FLAT_SKY`` ``(time, taylor_term, polarization, l, m)`` as
+        ``restoration_output`` asks for, ``ALPHA``, ``ALPHA_ERROR`` and ``BETA`` ``(time,
+        polarization, l, m)``, which are NaN for all but Stokes I,
         ``BEAM_FIT_PARAMS_SKY_RESTORED`` and their data group are added.
     setup_products : dict
         ``taylor_normalization_xds`` from
@@ -63,7 +98,8 @@ def restore_taylor_sky(
         numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
         thread.
     primary_beam_limit : float, optional
-        ``SKY_RESTORED_FLAT_SKY`` is NaN where the primary beam is smaller.
+        ``SKY_RESTORED_FLAT_SKY`` is NaN where the primary beam is smaller. Term ``t`` is
+        also NaN where ``N_TAYLOR_TERMS`` is at most ``t``.
     restoration_output : {"apparent", "primary_beam_corrected", "both"}, optional
         Restored products to compute: ``"apparent"``, ``"primary_beam_corrected"``,
         or ``"both"``. Cube outputs are ``SKY_RESTORED`` and
@@ -104,8 +140,9 @@ def restore_taylor_sky(
     Returns
     -------
     pandas.DataFrame
-        ``T_restore`` and, with ``SKY_RESTORED_FLAT_SKY``,
-        ``T_correct_sky_by_primary_beam``.
+        ``T_restore``, with ``SKY_RESTORED_FLAT_SKY``
+        ``T_correct_sky_by_primary_beam``, and with two Taylor terms or more
+        ``T_spectral_index``.
 
     Raises
     ------
@@ -115,15 +152,20 @@ def restore_taylor_sky(
     residual_name, model_name = resolve_continuum_restoration_products(
         img_xds, image_data_group_in_residual_name, image_data_group_in_model_name
     )
-    beam_name, primary_beam_name = (
+    beam_name, primary_beam_name, count_name = (
         resolve_restoration_product(img_xds, image_data_group_in_residual_name, role)
-        for role in ("beam_fit_params_point_spread_function", "primary_beam")
+        for role in (
+            "beam_fit_params_point_spread_function",
+            "primary_beam",
+            "n_taylor_terms",
+        )
     )
     if "taylor_normalization_xds" not in (setup_products or {}):
         raise KeyError(
             "setup_products must have the taylor_normalization_xds of the image, got "
             f"{list(setup_products or {})}."
         )
+    taylor_normalization_xds = setup_products["taylor_normalization_xds"]
     image_dims = ("time", "taylor_term", "polarization", "l", "m")
     residual, model = (
         img_xds[name].transpose(*image_dims) for name in (residual_name, model_name)
@@ -131,30 +173,35 @@ def restore_taylor_sky(
     # The restored images take all but the values from this view, and not the attributes of
     # the residual. drop_attrs would copy both images and take the attributes of the axes.
     residual.attrs = {}
+    l, m = img_xds.l.values, img_xds.m.values  # noqa: E741
     n_terms = residual.sizes["taylor_term"]
     one_plane = {"frequency": 0, "taylor_term": 0, "psf_taylor_order": 0}
     beam = img_xds[beam_name].isel(one_plane, missing_dims="ignore")
     beam = beam.isel(time=0, polarization=0).values
     primary_beam = img_xds[primary_beam_name].isel(time=0, frequency=0, polarization=0)
     primary_beam = primary_beam.transpose("l", "m").values
+    n_good_terms = img_xds[count_name].isel(time=0, polarization=0)
+    n_good_terms = n_good_terms.transpose("l", "m").values
 
-    products = {}
-    timing = {"apparent": 0.0, "primary_beam_corrected": 0.0}
-    for parameter in range(residual.sizes["polarization"]):
+    products, index_images = {}, None
+    timing = {"apparent": 0.0, "primary_beam_corrected": 0.0, "spectral_index": 0.0}
+    for parameter, stokes in enumerate(img_xds.polarization.values.tolist()):
         plane = slice(parameter, parameter + 1)
+        start = time.time()
         terms = principal_taylor_residual(
             residual.values[0, :, parameter],
-            img_xds.l.values,
-            img_xds.m.values,
-            setup_products["taylor_normalization_xds"],
+            l,
+            m,
+            taylor_normalization_xds,
             processing_function_threads,
             from_moments=residual_name != "SKY_RESIDUAL_ORTHONORMAL",
         )
+        timing["apparent"] += time.time() - start
         restored, seconds = restore_image_arrays(
             terms[None, :, None],
             model.values[:, :, plane],
             np.broadcast_to(beam, (1, n_terms, 1, 3)),
-            abs(float(img_xds.l.values[1] - img_xds.l.values[0])),
+            abs(float(l[1] - l[0])),
             processing_function_threads=processing_function_threads,
             primary_beam=np.broadcast_to(
                 primary_beam, (1, n_terms, 1, *primary_beam.shape)
@@ -164,12 +211,32 @@ def restore_taylor_sky(
             restoring_beam=restoring_beam,
             fft_backend=fft_backend,
         )
+        del terms
+        flat_sky = restored.get("primary_beam_corrected")
+        start = time.time()
+        if stokes == "I" and n_terms > 1:
+            has_flat_sky = flat_sky is not None
+            index_images = make_spectral_index(
+                (flat_sky if has_flat_sky else restored["apparent"])[0, :, 0],
+                n_good_terms,
+                l,
+                m,
+                taylor_normalization_xds,
+                primary_beam if has_flat_sky else None,
+                1.0 if restoring_beam is None else noise_growth(beam, restoring_beam),
+                processing_function_threads,
+            )
+        timing["spectral_index"] += time.time() - start
+        if flat_sky is not None:
+            for term in range(n_terms):
+                flat_sky[0, term, 0][n_good_terms <= term] = np.nan
         for name, image in restored.items():
             if name not in products:
                 products[name] = np.empty(residual.shape, image.dtype)
             products[name][:, :, plane] = image
             timing[name] += seconds[name]
-    return write_continuum_restoration(
+        del restored, flat_sky
+    timing_df = write_continuum_restoration(
         img_xds,
         {
             "residual_da": residual,
@@ -185,7 +252,51 @@ def restore_taylor_sky(
         image_data_group_out_restore_name,
         restoration_output,
         restoring_beam,
-        # The terms of a power law are not in the ratio of its spectral index: the weights
-        # of the image channels change over the image.
-        with_spectral_index=False,
+        _spectral_products(residual, index_images),
     )
+    if n_terms > 1:
+        timing_df["T_spectral_index"] = [timing["spectral_index"]]
+    return timing_df
+
+
+def _spectral_products(residual, images):
+    """The images of the spectral index for all Stokes parameters of an image.
+
+    Parameters
+    ----------
+    residual : xarray.DataArray, (time, taylor_term, polarization, l, m)
+        For the coordinates and the dtype.
+    images : tuple of numpy.ndarray, [n_l, n_m], or None
+        From ``make_spectral_index``; ``None`` for an image without Stokes I.
+
+    Returns
+    -------
+    dict of str to xarray.DataArray
+        ``ALPHA`` and ``ALPHA_ERROR`` with two Taylor terms or more, and ``BETA`` with
+        three or more. The other Stokes parameters have NaN.
+    """
+    plane = residual.isel(taylor_term=0, drop=True)
+    stokes = residual.polarization.values.tolist()
+    products = {}
+    for index, (role, (least_terms, kind, description)) in enumerate(
+        _SPECTRAL_PRODUCTS.items()
+    ):
+        if residual.sizes["taylor_term"] < least_terms:
+            continue
+        # Without Stokes I this is one value in the memory.
+        values = np.broadcast_to(np.array(np.nan, plane.dtype), plane.shape)
+        if images is not None:
+            values = values.copy()
+            values[0, stokes.index("I")] = images[index]
+        products[role.upper()] = xr.DataArray(
+            values,
+            plane.coords,
+            plane.dims,
+            attrs={
+                "type": kind,
+                "units": "dimensionless",
+                "description": description,
+                "spectral_product_threshold": SPECTRAL_INDEX_RULE,
+            },
+        )
+    return products

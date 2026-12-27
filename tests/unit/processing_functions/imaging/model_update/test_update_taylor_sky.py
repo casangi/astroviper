@@ -220,6 +220,8 @@ def test_components_of_a_model_update(
     expected = np.einsum("poq,qt->pto", [components[pixel] for pixel in where], factor)
     np.testing.assert_allclose(step[:, :, [I, Q]], expected, atol=3 * level)
     assert not step[:, :, [U, V]].any()
+    assert sky_xds.PREVIOUS_SKY.shape == step.shape
+    assert not sky_xds.PREVIOUS_SKY.values.any()
 
     # The sky has the terms that belong to the weights and the beam at each place.
     axes = img_xds.l.values[sky_xds.L_INDEX], img_xds.m.values[sky_xds.M_INDEX]
@@ -284,14 +286,16 @@ def test_two_levels_and_the_model_of_before():
     assert largest(terms, I, known) <= 0.05 * peak
     # The model of before is still there, in the pixels of the new one.
     is_old = [tuple(pixel) in bright for pixel in pixels]
+    previous = second_xds.PREVIOUS_SKY.values
+    np.testing.assert_array_equal(previous[is_old], first_xds.SKY.values)
+    assert not previous[np.logical_not(is_old)].any()
     axes = img_xds.l.values[second_xds.L_INDEX], img_xds.m.values[second_xds.M_INDEX]
     factor, _ = taylor_factor(normalization, *axes)
     added = np.linalg.solve(
         np.swapaxes(factor, 1, 2), second_xds.ORTHONORMAL_STEP.values
     )
     added /= np.linspace(0.0, 1.0, SHAPE[0])[second_xds.L_INDEX.values, None, None]
-    added[is_old] += first_xds.SKY.values
-    np.testing.assert_allclose(second_xds.SKY.values, added, atol=1e-14)
+    np.testing.assert_allclose(second_xds.SKY.values, previous + added, atol=1e-14)
     record = imaging_dict[Key(0, I, 0)]
     np.testing.assert_allclose(
         record["start_model_flux"][0], first_xds.SKY.values[:, :, I].sum(axis=0)

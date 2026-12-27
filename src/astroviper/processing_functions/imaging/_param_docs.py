@@ -1191,7 +1191,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
             ":data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)\n"
             'whose methods run the stage: ``"continuum_mvc_wide_field"``.'
         )
-        for function in (*_WIDE_FIELD_CONTINUUM, "model_update_continuum_wide_field")
+        for function in (
+            *_WIDE_FIELD_CONTINUUM,
+            "model_update_continuum_wide_field",
+            "imaging_conclude_continuum_wide_field",
+        )
     },
     **{
         f"{function}.setup_products": _TAYLOR_SETUP_PRODUCTS_DOC
@@ -1199,6 +1203,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
             "ImagerContinuum.residual_update",
             "residual_update_continuum_wide_field",
             "model_update_continuum_wide_field",
+            "imaging_conclude_continuum_wide_field",
         )
     },
     "sky_xds": (
@@ -2050,6 +2055,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "restore_taylor_terms.restoring_beam": _RESTORE_ARRAYS_TARGET_BEAM_DOC,
     "correcting_covariance.restoring_beam": _COMMON_BEAM_TARGET_BEAM_DOC,
     "growth_factor.restoring_beam": _COMMON_BEAM_TARGET_BEAM_DOC,
+    "noise_growth.restoring_beam": _COMMON_BEAM_TARGET_BEAM_DOC,
     "restore_taylor_terms.restoration_output": (
         'Products to compute: ``"apparent"``, ``"primary_beam_corrected"`` or\n'
         '``"both"``.'
@@ -2112,6 +2118,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "MVC cannot publish channel UV grids. Kept UV grids and normalizations\n"
         "are written and returned in the Stokes basis of the image. Unavailable\n"
         "products are rejected before input reads or graph construction."
+    ),
+    "imaging_conclude_continuum_wide_field.restore": (
+        "``True`` (default): the restored Taylor terms, and with two terms or more the\n"
+        "images of the spectral index. ``False``: only the images of the model and of\n"
+        "the residual."
     ),
     "image_continuum_single_field.restore": (
         "If ``True`` restore every Taylor coefficient after deconvolution and\n"

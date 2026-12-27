@@ -694,6 +694,17 @@ def image(measurement_sets, *args, **kwargs):
     return arguments[1], timing_df, record
 
 
+def clean_beam(img_xds, pixel, beam):
+    """The Gaussian ``beam``, ``[major, minor, position angle]`` (rad) or images of them, with
+    its peak at a pixel."""
+    major, minor, angle = beam
+    l = (img_xds.l.values - img_xds.l.values[pixel[0]])[:, None]  # noqa: E741
+    m = img_xds.m.values - img_xds.m.values[pixel[1]]
+    along = (l * np.sin(angle) + m * np.cos(angle)) / major
+    across = (l * np.cos(angle) - m * np.sin(angle)) / minor
+    return np.exp(-4.0 * np.log(2.0) * (along**2 + across**2))
+
+
 def errors(img_xds, sources=SOURCES):
     """Errors of an image where the primary beam is above 0.1, over the brightest source.
 
@@ -707,7 +718,6 @@ def errors(img_xds, sources=SOURCES):
     model = np.zeros(planes.SKY_MODEL.shape)
     restored = np.zeros(planes.SKY_MODEL.shape)
     beam = planes.BEAM_FIT_PARAMS_SKY_RESTORED.values[..., None, None]
-    major, minor, angle = np.moveaxis(beam, 2, 0)
     axis_m = angle_of_axis_m(
         tuple(planes.coordinate_system_info["reference_direction"]["data"]),
         planes.SKY_MODEL.shape[2:],
@@ -718,11 +728,7 @@ def errors(img_xds, sources=SOURCES):
         flux = np.stack(
             np.broadcast_arrays(flux[0], turned.real, turned.imag, flux[3])
         )[stokes]
-        l = (planes.l.values - planes.l.values[i_l])[:, None]  # noqa: E741
-        m = planes.m.values - planes.m.values[i_m]
-        along = (l * np.sin(angle) + m * np.cos(angle)) / major
-        across = (l * np.cos(angle) - m * np.sin(angle)) / minor
-        restored += flux * np.exp(-4.0 * np.log(2.0) * (along**2 + across**2))
+        restored += flux * clean_beam(planes, (i_l, i_m), np.moveaxis(beam, 2, 0))
     strong = planes.PRIMARY_BEAM.values > 0.1
     primary_beam = np.where(strong, planes.PRIMARY_BEAM.values, 1.0)
     found = {

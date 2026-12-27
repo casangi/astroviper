@@ -136,6 +136,7 @@ def _target_files():
         "processing_functions/imaging/residual_update_continuum_single_field.py",
         "processing_functions/imaging/residual_update_continuum_wide_field.py",
         "processing_functions/imaging/model_update_continuum_wide_field.py",
+        "processing_functions/imaging/imaging_conclude_continuum_wide_field.py",
         "processing_functions/imaging/weight_statistics.py",
         "processing_functions/imaging/imaging_conclude/restore.py",
         "processing_functions/imaging/imaging_conclude/restore_taylor_sky.py",

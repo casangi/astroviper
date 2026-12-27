@@ -15,6 +15,7 @@ from astroviper.processing_functions.image_analysis.common_beam import (
     common_beam,
     correcting_beam,
     correcting_covariance,
+    noise_growth,
 )
 
 # The module itself (the package re-exports the function under its name).
@@ -689,3 +690,28 @@ def test_beam_from_covariance_inverts_beam_covariance():
     result = _beam_from_covariance(_beam_covariance(beams))
     np.testing.assert_allclose(result[:, :2], beams[:, :2], rtol=1e-10)
     np.testing.assert_allclose(result[:, 2], beams[:, 2], rtol=0.0, atol=1e-12)
+
+
+def test_noise_growth_is_that_of_noise_with_the_correlation_of_the_beam():
+    """The variance of the convolved noise is sum_ab K(a) S(a - b) K(b), with the correcting
+    Gaussian K and the correlation S of the noise, here on a grid."""
+    beam, target = [14.0, 6.0, 0.4], [19.0, 11.0, 0.7]
+    offsets = np.stack(np.meshgrid(*[np.arange(129) - 64] * 2, indexing="ij"), axis=-1)
+
+    def gaussian(covariance):
+        inverse = np.linalg.inv(covariance)
+        exponent = np.einsum("...a,ab,...b->...", offsets, inverse, offsets)
+        return np.exp(-0.5 * exponent)
+
+    of_beam = _beam_covariance(beam)
+    correcting = gaussian(_beam_covariance(target) - of_beam)
+    correcting *= (19.0 * 11.0) / (14.0 * 6.0) / correcting.sum()
+    spectrum = np.abs(np.fft.fft2(gaussian(of_beam)))
+    power = np.abs(np.fft.fft2(correcting)) ** 2
+    expected = np.sqrt(np.sum(power * spectrum) / spectrum.sum())
+    # The beam itself, one that the target does not contain, and one without a fit.
+    others = [target, [30.0, 6.0, 0.4], [np.nan, 6.0, 0.4]]
+    np.testing.assert_allclose(
+        noise_growth([[beam, *others]], target), [[expected, 1.0, 1.0, 1.0]], rtol=1e-6
+    )
+    assert expected > 1.2

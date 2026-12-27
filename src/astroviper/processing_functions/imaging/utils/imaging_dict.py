@@ -70,7 +70,8 @@ MODEL_FLUX_SIGN_FIELDS = ("model_flux_positive", "model_flux_negative")
 # How well the sky model fits the visibilities of the channel after a residual update
 # (beam_models), the same for its polarization planes: the sum of WEIGHT times the squared
 # residual visibility, the number of samples in this sum, and the sum for the sky model
-# that take_model_step has kept.
+# that take_model_step has kept. A continuum image has the first two for each of its image
+# channels, and the last one for all of them together.
 CHI_SQUARED_FIELDS = ("chi_squared", "n_valid", "chi_squared_kept")
 
 # Seconds of the residual update a cycle starts with and of its model update.

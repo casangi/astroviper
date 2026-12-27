@@ -14,7 +14,8 @@ from astroviper.processing_functions.imaging.utils.imaging_dict import Key
 def test_the_size_of_all_terms(with_regions):
     """The peaks are those of the root of the sum of the squares, inside the mask and in the
     whole plane. The largest value of each term can be at another place. The sidelobe is that
-    of the regions, if the image has some."""
+    of the regions, if the image has some. Chi squared of each image channel belongs to all
+    planes."""
     rng = np.random.default_rng(1)
     residual = rng.uniform(-0.1, 0.1, (1, 3, 2, 8, 9)).astype(np.float32)
     residual[0, :, 0, 2, 3] = [3.0, -4.0, 12.0]
@@ -26,12 +27,17 @@ def test_the_size_of_all_terms(with_regions):
         "sky": "RESIDUAL",
         "mask": "MASK",
         "max_sidelobe_point_spread_function": "SIDELOBE",
+        "chi_squared": "CHI_SQUARED",
+        "n_valid": "N_VALID",
     }
+    channels = ("time", "image_channel")
     img_xds = xr.Dataset(
         {
             "RESIDUAL": (("time", "taylor_term", "polarization", "l", "m"), residual),
             "MASK": (("time", "polarization", "l", "m"), mask),
             "SIDELOBE": (("time", "polarization"), [[0.1, 0.2]]),
+            "CHI_SQUARED": (channels, [[5.0, 7.0, 6.0]]),
+            "N_VALID": (channels, [[30.0, 0.0, 40.0]]),
         },
         attrs={"data_groups": {"residual": group}},
     )
@@ -55,4 +61,7 @@ def test_the_size_of_all_terms(with_regions):
         pytest.approx(size[1].max(where=mask[0, 1], initial=0))
     ]
     assert fields["max_psf_sidelobe"] == (0.4 if with_regions else 0.2)
+    for fields in statistics.values():
+        assert [list(values) for values in fields["chi_squared"]] == [[5.0, 7.0, 6.0]]
+        assert [list(values) for values in fields["n_valid"]] == [[30.0, 0.0, 40.0]]
     xr.testing.assert_identical(img_xds, before)

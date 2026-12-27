@@ -2097,17 +2097,15 @@ def prepare_continuum_restoration(
     }
 
 
-def _write_spectral_products(
-    img_xds,
-    continuum_restored_group,
+def _spectral_products_of_ratios(
     restoration_residual_da,
     apparent_da,
     corrected_da,
     corrected_spectral_residual,
     correction_primary_beam,
 ):
-    """Write the spectral index and what belongs to it into the image and its data group,
-    from the restored terms of :func:`write_continuum_restoration`."""
+    """The spectral index and what belongs to it, from the ratios of the restored terms of
+    :func:`write_continuum_restoration`."""
     spectral_restored_da = apparent_da
     spectral_residual_da = restoration_residual_da
     if corrected_da is not None:
@@ -2130,7 +2128,7 @@ def _write_spectral_products(
             flat_noise_restored_zero_da = (
                 corrected_da.isel(taylor_term=0, drop=True) * correction_beam_zero
             )
-    spectral_products = (
+    return (
         _restored_spectral_products(
             spectral_restored_da,
             spectral_residual_da,
@@ -2140,13 +2138,6 @@ def _write_spectral_products(
         if spectral_restored_da is not None
         else {}
     )
-    for product_name, product in spectral_products.items():
-        img_xds[product_name] = product
-    if "ALPHA" in spectral_products:
-        continuum_restored_group["alpha"] = "ALPHA"
-        continuum_restored_group["alpha_error"] = "ALPHA_ERROR"
-    if "BETA" in spectral_products:
-        continuum_restored_group["beta"] = "BETA"
 
 
 def write_continuum_restoration(
@@ -2160,7 +2151,7 @@ def write_continuum_restoration(
     image_data_group_out_restore_name,
     restoration_output,
     restoring_beam,
-    with_spectral_index=True,
+    spectral_products=None,
 ):
     """Write the products of a continuum restore into the image, in place.
 
@@ -2188,9 +2179,9 @@ def write_continuum_restoration(
         The restored images.
     restoring_beam : sequence of float or None
         The target beam, or ``None``.
-    with_spectral_index : bool, optional
-        Whether ``ALPHA``, ``ALPHA_ERROR`` and ``BETA`` are made from the ratios of the
-        restored terms (default).
+    spectral_products : dict of str to xarray.DataArray, optional
+        ``ALPHA``, ``ALPHA_ERROR`` and ``BETA`` of an imager that makes them itself.
+        ``None`` (default): they are made here from the ratios of the restored terms.
 
     Returns
     -------
@@ -2266,16 +2257,21 @@ def write_continuum_restoration(
         if restoration_output == "both":
             continuum_restored_group["sky_flat_sky"] = corrected_name
 
-    if with_spectral_index:
-        _write_spectral_products(
-            img_xds,
-            continuum_restored_group,
+    if spectral_products is None:
+        spectral_products = _spectral_products_of_ratios(
             restoration_residual_da,
             apparent_da,
             corrected_da,
             corrected_spectral_residual,
             correction_primary_beam,
         )
+    for product_name, product in spectral_products.items():
+        img_xds[product_name] = product
+    if "ALPHA" in spectral_products:
+        continuum_restored_group["alpha"] = "ALPHA"
+        continuum_restored_group["alpha_error"] = "ALPHA_ERROR"
+    if "BETA" in spectral_products:
+        continuum_restored_group["beta"] = "BETA"
 
     description = (
         "Continuum Taylor images restored with the shared clean-beam and "

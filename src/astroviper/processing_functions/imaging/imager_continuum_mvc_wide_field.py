@@ -26,7 +26,9 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
     keeps only sums over them
     (:mod:`~astroviper.processing_functions.imaging.normalization.taylor_normalization`).
     The setup and the residual update take one image channel for each call. Q and U refer to
-    the axis ``m`` of the image.
+    the axis ``m`` of the image, until
+    :func:`~astroviper.processing_functions.imaging.imaging_conclude_continuum_wide_field.imaging_conclude_continuum_wide_field`
+    turns the finished images to north.
     """
 
     name = "continuum_mvc_wide_field"
@@ -564,7 +566,7 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         *,
         setup_products=None,
     ):
-        """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_conclude` with :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore_taylor_sky.restore_taylor_sky`."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_conclude` with :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore_taylor_sky.restore_taylor_sky`. Q and U still refer to the axis ``m``: :func:`~astroviper.processing_functions.imaging.imaging_conclude_continuum_wide_field.imaging_conclude_continuum_wide_field` calls this method and then turns all images to north."""
         from astroviper.processing_functions.imaging.imaging_conclude.restore import (
             check_continuum_restore_configuration,
         )

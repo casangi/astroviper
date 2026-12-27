@@ -3,6 +3,7 @@
 import numpy as np
 
 from astroviper.processing_functions.imaging.config_check.common import (
+    configured_imager,
     makes_channel_images,
     require_mapping,
 )
@@ -66,7 +67,7 @@ def check_kept_variables(
         cube_restored = {"sky_restored", "sky_restored_primary_beam_corrected"}
         requested = set(kept)
         if mode.imaging_kind == "cube":
-            unsupported = requested & continuum_products
+            unsupported = requested & {*continuum_products, "n_taylor_terms"}
             if unsupported:
                 raise ValueError(
                     f"Cube imaging cannot produce continuum-only variables {sorted(unsupported)}."
@@ -76,6 +77,16 @@ def check_kept_variables(
                 f"Continuum imaging does not produce {sorted(requested & cube_restored)}; "
                 "use 'sky_restored_flat_noise' or 'sky_restored_flat_sky'."
             )
+
+        # --- Number of the Taylor terms ---
+        # Only with the beam of each antenna does it change over the image.
+        if "n_taylor_terms" in requested:
+            imager = configured_imager(config, mode=mode)
+            if imager is not None and not imager.uses_beam_models:
+                raise ValueError(
+                    "image_data_variables_keep can have 'n_taylor_terms' only with "
+                    "beam_models."
+                )
 
         # --- Published UV grids ---
         # MFS retains Taylor grids. MVC discards channel grids after forming
