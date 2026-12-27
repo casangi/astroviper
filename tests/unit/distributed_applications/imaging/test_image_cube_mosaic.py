@@ -141,14 +141,16 @@ def test_the_answer_tells_how_the_image_was_made(run):
         atol=1e-12,
     )
     assert {
-        name: image.attrs["sky_convention"]
+        name: [image.attrs.get(key) for key in ("type", "units", "sky_convention")]
         for name, image in img_xds.data_vars.items()
-        if "sky_convention" in image.attrs
+        if {"l", "m"} <= set(image.dims)
     } == {
-        "SKY_RESIDUAL": "flat_noise",
-        "SKY_MODEL": "flat_noise",
-        "SKY_RESTORED": "flat_noise",
-        "SKY_RESTORED_PRIMARY_BEAM_CORRECTED": "flat_sky",
+        "SKY_RESIDUAL": ["sky", "Jy/beam", "flat_noise"],
+        "SKY_MODEL": ["sky", "Jy/pixel", "flat_noise"],
+        "SKY_RESTORED": ["sky", "Jy/beam", "flat_noise"],
+        "SKY_RESTORED_PRIMARY_BEAM_CORRECTED": ["sky", "Jy/beam", "flat_sky"],
+        "POINT_SPREAD_FUNCTION": ["point_spread_function", None, None],
+        "PRIMARY_BEAM": ["primary_beam", None, None],
     }
 
 

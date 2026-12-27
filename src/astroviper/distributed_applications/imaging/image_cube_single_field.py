@@ -2163,7 +2163,7 @@ def run_cube_imaging(
             data_variable_definitions=(
                 "imaging"
                 if beam_models is None
-                else _definitions_with_sky_conventions(single_precision_image)
+                else _definitions_of_wide_field_images(single_precision_image)
             ),
             image_chunking=image_chunking,
             image_sharding=image_sharding,
@@ -2828,9 +2828,12 @@ def _give_sky_components_to_tasks(
         )
 
 
-def _definitions_with_sky_conventions(single_precision_image):
-    """The definitions of the stored image variables, in which each image of the sky has
-    the attribute ``sky_convention`` that the imager gives it with beam models."""
+def _definitions_of_wide_field_images(single_precision_image):
+    """The definitions of the stored image variables of a run with beam models.
+
+    The images have the attributes ``type`` and ``units`` of XRADIO's image schema. Each
+    image of the sky also has the attribute ``sky_convention`` that the imager gives it.
+    """
     from astroviper.utils.io.image_store import (
         SKY_CONVENTIONS,
         imaging_data_variables_and_dims_double_precision,
@@ -2842,9 +2845,19 @@ def _definitions_with_sky_conventions(single_precision_image):
         if single_precision_image
         else imaging_data_variables_and_dims_double_precision
     )
-    return definitions | {
-        key: {**definitions[key], "attrs": {"sky_convention": convention}}
+    attributes = {
+        key: {
+            "type": "sky",
+            "units": "Jy/pixel" if key == "sky_model" else "Jy/beam",
+            "sky_convention": convention,
+        }
         for key, convention in SKY_CONVENTIONS.items()
+    }
+    for key in ("point_spread_function", "primary_beam", "mask"):
+        attributes[key] = {"type": key}
+    return definitions | {
+        key: {**definitions[key], "attrs": {**definitions[key].get("attrs", {}), **new}}
+        for key, new in attributes.items()
     }
 
 
