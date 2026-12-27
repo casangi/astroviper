@@ -6,6 +6,7 @@ import numpy as np
 import xarray as xr
 
 from astroviper.utils.data_tree import move_into_tree
+from astroviper.utils.index_slices import as_slice
 
 # What the imaging reads from the attributes of the channels: the observer of their
 # frequencies, their width, and the image channel that each one belongs to.
@@ -134,7 +135,7 @@ def _join(parts):
     place = np.empty(time.size, int)
     place[np.argsort(time, kind="stable")] = np.arange(time.size)
     first_of_part = np.cumsum([ms_xdt.sizes["time"] for ms_xdt in parts])[:-1]
-    places = [_as_slice(of_part) for of_part in np.split(place, first_of_part)]
+    places = [as_slice(of_part) for of_part in np.split(place, first_of_part)]
 
     def join(nodes):
         # What has no axis of the time comes from the first part, without a comparison:
@@ -158,14 +159,6 @@ def _join(parts):
         [part["observation_geometry_xds"] for part in parts]
     )
     return ms_xdt
-
-
-def _as_slice(places):
-    """Ascending places without a gap as a slice, which is copied faster."""
-    is_run = places.size > 0 and np.array_equal(
-        places, places[0] + np.arange(places.size)
-    )
-    return slice(places[0], places[-1] + 1) if is_run else places
 
 
 def _join_variable(of_parts, places):

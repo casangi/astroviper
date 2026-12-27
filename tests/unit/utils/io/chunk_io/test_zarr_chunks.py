@@ -2292,7 +2292,8 @@ def test_read_chunk_mask_skips_units_and_counts_exactly(
     """Units the mask skips hold the fill value; the others are byte-identical
     to xarray. The counters equal the stored bytes, units and shards read, and
     accumulate; a read opens only the shards holding a unit it reads, each
-    once, and reads nothing else from them than their index and those units."""
+    once, and reads nothing else from them than their index and those units.
+    Nothing is read from a unit between the channels of a list."""
     array_path = _written_image_store(tmp_path, polarization_chunk, sharded)
     sel = SELECTIONS[selection]
     unit_shape = (1, 1, polarization_chunk, 8, 8)
@@ -2309,6 +2310,8 @@ def test_read_chunk_mask_skips_units_and_counts_exactly(
     assert dims == list(IMAGE_DIMS)
     np.testing.assert_array_equal(unmasked.view(np.uint32), expected.view(np.uint32))
 
+    is_selected = np.zeros(grid, dtype=bool)  # units with a selected value
+    is_selected[np.ix_(*units)] = True
     random_mask = np.random.default_rng(32).random(grid) < 0.5
     channel = first[1] + np.arange(grid[1]).reshape(1, -1, 1, 1, 1)
     for chunk_mask in (random_mask, random_mask & (channel >= 4)):
@@ -2324,15 +2327,17 @@ def test_read_chunk_mask_skips_units_and_counts_exactly(
         assert np.isnan(got[~read]).all()
 
         shards = (
-            sorted({(first[1] + f) // 4 for f in np.nonzero(chunk_mask)[1]})
+            sorted(
+                {(first[1] + f) // 4 for f in np.nonzero(chunk_mask & is_selected)[1]}
+            )
             if sharded
             else []
         )
         exact = {
-            "bytes": int(unit_bytes[chunk_mask].sum()),
+            "bytes": int(unit_bytes[chunk_mask & is_selected].sum()),
             "index_bytes": index_nbytes * len(shards),
-            "units_read": int(chunk_mask.sum()),
-            "units_skipped": int((~chunk_mask).sum()),
+            "units_read": int((chunk_mask & is_selected).sum()),
+            "units_skipped": int((~chunk_mask & is_selected).sum()),
             "shard_opens": len(shards),
         }
         assert counters == exact

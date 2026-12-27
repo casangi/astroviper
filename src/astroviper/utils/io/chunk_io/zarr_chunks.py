@@ -49,6 +49,7 @@ import numcodecs.blosc
 import numpy as np
 from xarray.backends import BackendArray
 
+from astroviper.utils.index_slices import as_slice
 from astroviper.utils.param_docs import shares_param_docs
 
 # Zarr v3 ``data_type`` -> little-endian NumPy dtype string.
@@ -339,17 +340,40 @@ def _read_inner_chunk(fd, offsets, flat, inner_shape, sharding_cfg, dtype, path=
 def _axis_overlaps(start, stop, csize):
     """Chunks along one axis overlapping ``[start, stop)``.
 
-    Yields ``(chunk_index, local_lo, local_hi, out_lo, out_hi)`` where
-    ``[local_lo:local_hi]`` indexes inside the chunk and ``[out_lo:out_hi]``
-    indexes inside the output (relative to ``start``).
+    Returns ``(chunk_index, places in the chunk, places in the output)`` for each of them,
+    with slices.
     """
     out = []
     for ci in range(start // csize, (stop - 1) // csize + 1):
         cstart = ci * csize
         lo = max(start, cstart)
         hi = min(stop, cstart + csize)
-        out.append((ci, lo - cstart, hi - cstart, lo - start, hi - start))
+        out.append((ci, slice(lo - cstart, hi - cstart), slice(lo - start, hi - start)))
     return out
+
+
+def _axis_places(indices, csize):
+    """As :func:`_axis_overlaps` for some ``indices`` of the axis in any order, for each
+    chunk from the first to the last that holds one of them. ``None`` for a chunk between
+    them that holds none."""
+    chunks = indices // csize
+    # The places in the output, one chunk after the other.
+    places = np.argsort(chunks, kind="stable")
+    present, first = np.unique(chunks[places], return_index=True)
+    out = [None] * (int(present[-1]) - int(present[0]) + 1)
+    for ci, of_chunk in zip(present.tolist(), np.split(places, first[1:]), strict=True):
+        in_chunk = indices[of_chunk] - ci * csize
+        out[ci - int(present[0])] = (ci, as_slice(in_chunk), as_slice(of_chunk))
+    return out
+
+
+def _outer_index(places, shape):
+    """The index of an array of ``shape`` for all combinations of the places of its axes."""
+    if sum(isinstance(of_axis, np.ndarray) for of_axis in places) < 2:
+        return places
+    return np.ix_(
+        *(np.arange(n)[of_axis] for of_axis, n in zip(places, shape, strict=True))
+    )
 
 
 def read_array_region(
@@ -375,17 +399,18 @@ def read_array_region(
         Path of the Zarr array.
     sel : dict
         Maps dimension names to slices or one-dimensional integer arrays;
-        missing dims select the full axis. Integer arrays are read through
-        their contiguous bounding range and reordered in memory.
+        missing dims select the full axis. Only the units that hold a selected
+        value are read.
     chunk_mask : numpy.ndarray of bool, optional
         Broadcast against the grid of the read units that the bounding range
         of ``sel`` overlaps, one axis per dimension. Units where it is False
         are not read and hold the array's fill value. None reads every unit.
     counters : dict, optional
-        Accumulates ``bytes`` (stored bytes of the units read),
-        ``index_bytes``, ``units_read`` (units not skipped, absent or empty
-        ones included), ``units_skipped`` and ``shard_opens``. Concurrent
-        calls need separate dicts.
+        Accumulates, for the units that hold a selected value, ``bytes``
+        (stored bytes of the units read), ``index_bytes``, ``units_read``
+        (units not skipped, absent or empty ones included),
+        ``units_skipped`` and ``shard_opens``. Concurrent calls need separate
+        dicts.
     out : numpy.ndarray, optional
         Array of the selection's shape and the dtype of the values (boolean
         for an array stored with xarray's encoding of booleans); it receives
@@ -419,18 +444,20 @@ def read_array_region(
     oc = meta["outer_chunks"]
     nd = len(shape)
 
-    ranges = []
-    relative_indices = {}
+    sharding = meta["sharding"]
+    unit_shape = tuple(sharding["chunk_shape"]) if sharding else oc
+    # Of each axis the units from the first to the last one of the selection.
+    per_axis = []
+    selection_shape = []
     for ax, dim in enumerate(dims):
         selection = sel.get(dim, slice(None))
         if isinstance(selection, slice):
             a, b, step = selection.indices(shape[ax])
-            if step != 1:
-                indices = np.arange(a, b, step, dtype=np.int64)
-                if indices.size == 0:
-                    raise ValueError(f"Empty selection for dimension {dim!r}.")
-                a, b = int(indices.min()), int(indices.max()) + 1
-                relative_indices[ax] = indices - a
+            if step == 1:
+                per_axis.append(_axis_overlaps(a, b, unit_shape[ax]))
+                selection_shape.append(b - a)
+                continue
+            indices = np.arange(a, b, step, dtype=np.int64)
         else:
             indices = np.asarray(selection)
             if indices.ndim != 1 or indices.dtype.kind not in "iu":
@@ -440,40 +467,26 @@ def read_array_region(
                 )
             indices = indices.astype(np.int64, copy=True)
             indices[indices < 0] += shape[ax]
-            if indices.size == 0:
-                raise ValueError(f"Empty selection for dimension {dim!r}.")
-            if np.any((indices < 0) | (indices >= shape[ax])):
-                raise IndexError(f"Selection for dimension {dim!r} is out of bounds.")
-            a, b = int(indices.min()), int(indices.max()) + 1
-            relative_indices[ax] = indices - a
-        ranges.append((a, b))
-    bounds = tuple(b - a for a, b in ranges)
+        if indices.size == 0:
+            raise ValueError(f"Empty selection for dimension {dim!r}.")
+        if np.any((indices < 0) | (indices >= shape[ax])):
+            raise IndexError(f"Selection for dimension {dim!r} is out of bounds.")
+        per_axis.append(_axis_places(indices, unit_shape[ax]))
+        selection_shape.append(indices.size)
+    selection_shape = tuple(selection_shape)
     # An array stored as integers with the attribute dtype "bool" (xarray's
     # encoding of booleans) is read as booleans, as xarray decodes it.
     values_dtype = np.dtype(bool) if meta["bool_encoded"] else dtype
-    if out is not None:
-        selection_shape = tuple(
-            relative_indices[ax].size if ax in relative_indices else n
-            for ax, n in enumerate(bounds)
+    if out is None:
+        out = np.empty(selection_shape, dtype=values_dtype)
+    elif out.shape != selection_shape or out.dtype != values_dtype:
+        raise ValueError(
+            f"out has shape {out.shape} and dtype {out.dtype}; the selection "
+            f"of {array_path} has shape {selection_shape} and dtype "
+            f"{values_dtype}."
         )
-        if out.shape != selection_shape or out.dtype != values_dtype:
-            raise ValueError(
-                f"out has shape {out.shape} and dtype {out.dtype}; the selection "
-                f"of {array_path} has shape {selection_shape} and dtype "
-                f"{values_dtype}."
-            )
-    buffer = (
-        out
-        if out is not None and not relative_indices
-        else np.empty(bounds, dtype=values_dtype)
-    )
     fill = _fill_value(meta)
 
-    sharding = meta["sharding"]
-    unit_shape = tuple(sharding["chunk_shape"]) if sharding else oc
-    per_axis = [
-        _axis_overlaps(ranges[ax][0], ranges[ax][1], unit_shape[ax]) for ax in range(nd)
-    ]
     grid = tuple(len(overlaps) for overlaps in per_axis)
     if chunk_mask is not None:
         chunk_mask = np.asarray(chunk_mask)
@@ -484,12 +497,14 @@ def read_array_region(
     n_skipped = 0
     for position in np.ndindex(grid):
         combo = [per_axis[ax][i] for ax, i in enumerate(position)]
-        out_sl = tuple(slice(c[3], c[4]) for c in combo)
+        if None in combo:
+            continue
+        chunk_index, in_sl, out_sl = zip(*combo, strict=True)
+        out_sl = _outer_index(out_sl, selection_shape)
         if chunk_mask is None or chunk_mask[position]:
-            in_sl = tuple(slice(c[1], c[2]) for c in combo)
-            units.append((tuple(c[0] for c in combo), out_sl, in_sl))
+            units.append((chunk_index, out_sl, _outer_index(in_sl, unit_shape)))
         else:
-            buffer[out_sl] = fill
+            out[out_sl] = fill
             n_skipped += 1
     tally = {
         "bytes": 0,
@@ -503,12 +518,6 @@ def read_array_region(
         if counters is not None:
             for key, value in tally.items():
                 counters[key] = counters.get(key, 0) + value
-        values = buffer
-        for axis, indices in relative_indices.items():
-            values = np.take(values, indices, axis=axis)
-        if out is None or values is out:
-            return values, dims
-        out[...] = values
         return out, dims
 
     if sharding is not None:
@@ -546,7 +555,7 @@ def read_array_region(
                     fd = os.open(path, os.O_RDONLY)
                 except FileNotFoundError:
                     for _within, out_sl, _in_sl in items:
-                        buffer[out_sl] = fill
+                        out[out_sl] = fill
                     return None
                 try:
                     offsets, index_nbytes = _read_shard_index(
@@ -561,9 +570,9 @@ def read_array_region(
                             fd, offsets, flat, unit_shape, sharding, dtype, path
                         )
                         if arr is None:
-                            buffer[out_sl] = fill
+                            out[out_sl] = fill
                             return 0
-                        buffer[out_sl] = arr[in_sl]
+                        out[out_sl] = arr[in_sl]
                         return offsets[2 * flat + 1]
 
                     if executor is None or len(items) == 1:
@@ -614,9 +623,9 @@ def read_array_region(
 
         read = retry_transient_io(f"chunk {path}", _read_chunk)
         if read is None:
-            buffer[out_sl] = fill
+            out[out_sl] = fill
             continue
-        buffer[out_sl] = read[0][in_sl]
+        out[out_sl] = read[0][in_sl]
         tally["bytes"] += read[1]
         # Freed before the next chunk is read and decoded.
         read = None
@@ -861,13 +870,8 @@ def load_processing_set(
     nodes = {}
     for ms_name, ms_sel in sel_parms.items():
         ms_path = os.path.join(input_data_store, ms_name)
-        # Each array takes the selectors of its own dimensions. The correlations
-        # are selected after the reads.
-        selection = {
-            dimension: selector
-            for dimension, selector in (ms_sel or {}).items()
-            if dimension != "polarization"
-        }
+        # Each array takes the selectors of its own dimensions.
+        selection = ms_sel or {}
 
         # Collect every array this MS needs -- the four data-group variables and
         # the two tiny antenna-name coordinates (needed to drop auto-correlations
@@ -950,13 +954,6 @@ def load_processing_set(
                 f"frequencies: {exc}"
             ) from exc
 
-        # Select the requested correlations even when cached-grid cycles omit
-        # observed visibilities. Weights and flags are always loaded.
-        pol_sel = (ms_sel or {}).get("polarization")
-        if pol_sel is not None:
-            weight = np.take(weight, pol_sel, axis=w_dims.index("polarization"))
-            flag = np.take(flag, pol_sel, axis=f_dims.index("polarization"))
-
         npol = weight.shape[w_dims.index("polarization")]
         pol_labels = _POL_LABELS[instrument_polarization_basis].get(
             npol, [f"P{i}" for i in range(npol)]
@@ -969,8 +966,6 @@ def load_processing_set(
         }
         if load_correlated_data:
             vis, vis_dims = results["correlated_data"]
-            if pol_sel is not None:
-                vis = np.take(vis, pol_sel, axis=vis_dims.index("polarization"))
             data_vars[data_group["correlated_data"]] = (vis_dims, vis)
         coords = {
             "frequency": ("frequency", child_frequency_values),
@@ -1194,9 +1189,10 @@ def _task_chunk_grid(dims, shape, chunk_shape, task_coords, array_path):
         else:
             start, stop = 0, shape[ax]
         overlaps = _axis_overlaps(start, stop, chunk_shape[ax])
-        for ci, lo, hi, _out_lo, _out_hi in overlaps:
-            if lo != 0 or (
-                hi != chunk_shape[ax] and ci * chunk_shape[ax] + hi != shape[ax]
+        for ci, in_chunk, _ in overlaps:
+            end = ci * chunk_shape[ax] + in_chunk.stop
+            if in_chunk.start != 0 or (
+                in_chunk.stop != chunk_shape[ax] and end != shape[ax]
             ):
                 raise ValueError(
                     f"{array_path}: task region [{start}, {stop}) on dimension "
@@ -1231,12 +1227,12 @@ def _task_chunks(dv, image_store, task_coords, img_xds, sharded):
     per_axis = _task_chunk_grid(dims, meta["shape"], shape, task_coords, array_path)
     values = np.asarray(img_xds[name].values)
     for combo in product(*per_axis):
-        chunk = values[tuple(slice(c[3], c[4]) for c in combo)]
+        chunk = values[tuple(of_task for _, _, of_task in combo)]
         if chunk.shape != shape:
             piece = chunk
             chunk = np.full(shape, _fill_value(meta), dtype=meta["dtype"])
             chunk[tuple(slice(0, s) for s in piece.shape)] = piece
-        yield tuple(c[0] for c in combo), chunk, array_path, meta
+        yield tuple(ci for ci, _, _ in combo), chunk, array_path, meta
 
 
 class _ChunkFile:
