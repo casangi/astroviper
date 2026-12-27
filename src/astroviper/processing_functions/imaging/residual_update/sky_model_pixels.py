@@ -6,6 +6,9 @@ before the last model update
 (:mod:`~astroviper.processing_functions.imaging.residual_update.chi_squared`). Most pixels of a
 sky model of points are zero. The arrays of :class:`PixelsWithFlux` never change, so the sky
 models share the planes that are the same.
+
+Where the planes are needed, they are zeros of ``numpy.zeros``: the system gives memory only
+for the pages of 4 kB that somebody writes.
 """
 
 from typing import NamedTuple
@@ -90,7 +93,20 @@ def without_pixels(model):
 
 
 def with_pixels(model, model_pixels):
-    """The sky model of :func:`without_pixels` with the pixels of :func:`find_model_pixels`."""
+    """A sky model with its planes.
+
+    Parameters
+    ----------
+    model : xarray.DataArray
+        From :func:`without_pixels`, or another image with the dimensions, coordinates and
+        attributes. Its pixels are not read.
+    model_pixels : dict
+        From :func:`find_model_pixels`. The other planes have no flux.
+
+    Returns
+    -------
+    xarray.DataArray
+    """
     model = model.copy(deep=False, data=np.zeros(model.shape, model.dtype))
     planes = model.transpose(*PLANE_DIMS).values
     for plane, pixels in model_pixels.items():

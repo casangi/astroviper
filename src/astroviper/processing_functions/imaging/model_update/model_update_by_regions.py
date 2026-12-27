@@ -303,7 +303,7 @@ def _clean_plane(
         # What the window has of the square.
         here, end = np.clip([first[square], last[square]], start, stop)
         components = components[slices(here - start + border, end - start + border)]
-        model[slices(here, end)] += components
+        _add_components(model[slices(here, end)], components)
         subtract_response(
             residual[None],
             components[None],
@@ -337,6 +337,13 @@ def _clean_plane(
         is_same = len(set(of_squares)) == 1
         total["stop_code"] = of_squares[0] if is_same else MODEL_UPDATE_ALGORITHM
     return total
+
+
+def _add_components(model, components):
+    """Add the components of a square to its sky model. The other pixels are not written, so
+    that the sky model takes memory only where it has flux."""
+    pixels = np.nonzero(components)
+    model[pixels] += components[pixels]
 
 
 def _box_of_mask(mask, start, stop):

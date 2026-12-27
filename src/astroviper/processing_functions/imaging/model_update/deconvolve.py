@@ -17,6 +17,9 @@ from astroviper.processing_functions.imaging.model_update.deconvolvers import (
 from astroviper.processing_functions.imaging.model_update.fit_point_sources import (
     fit_point_sources,
 )
+from astroviper.processing_functions.imaging.residual_update.sky_model_pixels import (
+    with_pixels,
+)
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     record_cycle_time,
 )
@@ -918,7 +921,7 @@ def deconvolve(
             )
 
     if model_name not in img_xds.data_vars:
-        img_xds[model_name] = xr.zeros_like(img_xds[residual_name])
+        img_xds[model_name] = with_pixels(img_xds[residual_name], {})
         zero_model = True
         modify_data_groups_xds(
             img_xds,

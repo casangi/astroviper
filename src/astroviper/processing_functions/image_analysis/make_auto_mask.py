@@ -343,7 +343,7 @@ def prune(mask, min_pixels):
         n_pixels += np.bincount(labels[some].ravel(), minlength=n_regions + 1)
     keep = n_pixels >= min_pixels
     keep[0] = False
-    pruned = np.zeros_like(mask)
+    pruned = np.zeros(mask.shape, dtype=bool)
     pruned[box] = keep[labels]
     return pruned
 
@@ -461,7 +461,7 @@ def _smooth_and_cut(
         processing_function_threads,
     )
     level = cut_threshold * max(peaks)
-    cut = np.zeros_like(mask)
+    cut = np.zeros(mask.shape, dtype=bool)
     in_reach = cut[reach]
 
     def cut_at_level(some):

@@ -425,10 +425,11 @@ class ImagerCubeSingleField(ImagerCube):
             # variables: a zero model, as continuum imaging writes, with an
             # empty list of point sources if it can have one, and, when a
             # model update could run, the mask it would have made.
-            import xarray as xr
-
             from astroviper.processing_functions.image_analysis.make_mask import (
                 make_mask,
+            )
+            from astroviper.processing_functions.imaging.residual_update.sky_model_pixels import (
+                with_pixels,
             )
             from astroviper.processing_functions.visibility_prediction.point_source_list import (
                 make_point_source_list,
@@ -460,7 +461,9 @@ class ImagerCubeSingleField(ImagerCube):
                 data_group_out_modified={"sky": "SKY_MODEL"},
                 overwrite=True,
             )
-            img_xds[model_group["sky"]] = xr.zeros_like(img_xds[residual_group["sky"]])
+            img_xds[model_group["sky"]] = with_pixels(
+                img_xds[residual_group["sky"]], {}
+            )
             modify_data_groups_xds(
                 img_xds, "model", model_group, description="Created model."
             )

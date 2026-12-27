@@ -397,7 +397,7 @@ def _clean(
         mask[(0, 0, -1, *pixel)] = False
     for pixel, flux in sky.items():
         residual[(..., *pixel)] = flux
-    model = np.zeros_like(residual)
+    model = np.full_like(residual, -0.0)  # it becomes 0.0 where 0.0 is added
     results = model_update_by_regions(
         deconvolver,
         _region_psfs(psf, squares),
@@ -446,6 +446,8 @@ def test_the_iterations_and_stop_codes_of_a_plane():
             of_model[pixel] = flux - of_residual[pixel]
         np.testing.assert_allclose(model[plane], of_model, rtol=0, atol=1e-6)
         np.testing.assert_allclose(residual[plane], of_residual, rtol=0, atol=1e-6)
+    # A page of a sky model takes memory as soon as something is written.
+    assert np.signbit(model[model == 0.0]).all()
 
 
 @pytest.mark.parametrize("flip", [1, -1])
