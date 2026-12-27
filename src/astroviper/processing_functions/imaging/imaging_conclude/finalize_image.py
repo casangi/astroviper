@@ -407,18 +407,20 @@ def restore_finalized_image(
     sky_groups = _restored_sky_groups(
         restoration_output, image_data_group_out_restore_name
     )
+    if restoration_output in ("primary_beam_corrected", "both"):
+        from astroviper.processing_functions.imaging.config_check.predicates import (
+            check_primary_beam_limit,
+        )
+
+        check_primary_beam_limit(
+            img_xds.attrs["primary_beam_limit"], corrected_restore=True
+        )
     if restoring_beam is not None:
         from astroviper.processing_functions.imaging.config_check.predicates import (
             check_restoring_beam,
             check_restoring_beam_within_image,
         )
 
-        if restoration_output in ("primary_beam_corrected", "both"):
-            from astroviper.processing_functions.imaging.config_check.predicates import (
-                check_restoring_beam_primary_beam_limit,
-            )
-
-            check_restoring_beam_primary_beam_limit(img_xds.attrs["primary_beam_limit"])
         check_restoring_beam(restoring_beam)
         check_restoring_beam_within_image(
             restoring_beam,

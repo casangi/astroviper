@@ -191,6 +191,21 @@ def test_clean_and_finalized_pixels_use_the_absolute_beam_cutoff(mode, dtype):
         )
 
 
+@pytest.mark.parametrize("mode", [None, "mfs", "mvc"], ids=["cube", "mfs", "mvc"])
+def test_corrected_restoration_checks_the_finalized_image_cutoff(mode):
+    image, _, _ = image_case(mode)
+    public = finalize_image_products(
+        image,
+        prepare_sky=PREPARE_SKY[mode],
+        primary_beam_limit=0,
+        deconvolver="mtmfs" if mode else "hogbom",
+    )
+    before = public.copy(deep=True)
+    with pytest.raises(ValueError, match="below 1e-3"):
+        restore_finalized_image(public)
+    xr.testing.assert_identical(public, before)
+
+
 @pytest.mark.parametrize("mode", [None, "mfs", "mvc"])
 @pytest.mark.parametrize("target", [None, [6.0e-5, 5.0e-5, 0.0]])
 def test_restored_flat_sky_identity_uses_the_reported_residual(mode, target):
@@ -619,6 +634,28 @@ def test_deferred_fallback_preserves_missing_beams_without_changing_pixels(
     for name in ("SKY_RESTORED", "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"):
         xr.testing.assert_identical(deferred[name], standalone[name])
     xr.testing.assert_identical(finalized, original)
+
+
+def test_cube_refuses_zero_cutoff_before_creating_a_model():
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    image, _, _ = image_case(None)
+    del image["SKY_MODEL"]
+    del image.attrs["data_groups"]["model"]
+    before = image.copy(deep=True)
+    with pytest.raises(ValueError, match="below 1e-3"):
+        IMAGERS["cube_single_field"].imaging_conclude(
+            image,
+            {"primary_beam_limit": 0, "max_iter": 0},
+            model_exists=False,
+            restore=True,
+            restoration_output="both",
+            restoring_beam=None,
+            image_data_variables_keep=None,
+            processing_function_threads=1,
+            fft_backend="numpy",
+        )
+    xr.testing.assert_identical(image, before)
 
 
 @pytest.mark.parametrize(

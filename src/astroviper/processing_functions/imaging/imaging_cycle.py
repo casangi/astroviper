@@ -178,7 +178,8 @@ def imaging_cycle(
         - ``primary_beam_limit`` [CASA ``pblimit`` / ``pbmask``] : Primary beam
           gain must be finite and strictly above this absolute cutoff in ``[0, 1]``
           for cleaning and flat-sky output in cube, MFS and MVC imaging. The default
-          is 0.2. Zero admits every finite, positive response.
+          is 0.2. A corrected restore requires at least 1e-3. With restoration
+          disabled or apparent-only, zero admits every finite, positive response.
         - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the
           selected peak flux subtracted from the residual image at each
           deconvolution iteration (``0 < gain <= 1``).
@@ -404,10 +405,9 @@ def imaging_cycle(
         or a target that cannot contain it raises ValueError. Imaging checks
         this immediately after the PSF fit, before any model update; standalone
         restoration checks the supplied metadata before convolution. With
-        primary-beam correction a restore cutoff below 1e-3 is
-        refused (``primary_beam_limit``): in the transform to
-        the target, the float32 rounding of the residual divided by the primary
-        beam, large near its nulls, would spread over the corrected image. The
+        primary-beam correction, both native and target beams require a cutoff
+        of at least 1e-3. Near a primary-beam null, division can amplify noise
+        enough for float32 convolution errors to spread across the image. The
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
         ``tclean``'s ``restoringbeam='common'``, see
         :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.

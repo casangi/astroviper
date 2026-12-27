@@ -101,13 +101,14 @@ requires `restore=True`, and its major axis must be smaller than the image,
 `min(image_size) * min(|cell_size|)`: a larger one is arcseconds or degrees
 given as radians, or a common beam inflated by a failed PSF fit. The drivers
 check it against `image_params`, and direct calls of `restore_image` and
-`restore_continuum_image` against the image they restore. With primary-beam
-correction a target needs a restore cutoff of at least `1e-3`: the restore
-divides the residual by the primary beam before taking it to the target, and
-below that cutoff the float32 rounding of the large quotients near the nulls
-of the primary beam spreads over the corrected image. The cutoff is
-`cycle_control_params["primary_beam_limit"]` in cube, MFS and MVC imaging.
-It defaults to 0.2 and applies to both CLEAN and flat-sky output. An explicit zero keeps every finite positive response.
+`restore_continuum_image` against the image they restore. A corrected restore
+requires an absolute cutoff of at least `1e-3`, with either the fitted PSF beam
+or a target beam. Near a primary-beam null, dividing the model by the beam
+can amplify noise enough for float32 convolution errors to spread across the
+image. A target beam also requires convolution of the corrected residual.
+Cube, MFS and MVC use `cycle_control_params["primary_beam_limit"]` (default
+0.2) for CLEAN and flat-sky output. With restoration disabled or apparent-only
+restoration, zero keeps every finite positive response.
 `beam_fit_params_sky_restored` can be kept only with `restore=True`. Whether
 the target contains a plane's PSF beam, and whether that plane has a PSF fit,
 is known only after the PSF fit. Cube planes with zero UV sampling weight

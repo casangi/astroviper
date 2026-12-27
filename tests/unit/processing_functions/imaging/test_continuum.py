@@ -1035,11 +1035,10 @@ def test_continuum_restoring_beam_in_arcseconds_is_refused_on_a_direct_call():
 
 @pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
 @pytest.mark.parametrize("output", ["primary_beam_corrected", "both"])
-def test_continuum_corrected_restore_to_a_target_refuses_a_cutoff_below_1e_3(
-    continuum_mode, output
+@pytest.mark.parametrize("beam", [None, TARGET_BEAM], ids=["native", "target"])
+def test_continuum_corrected_restore_refuses_a_cutoff_below_1e_3(
+    continuum_mode, output, beam
 ):
-    """Accepted: the cutoff 1e-3, the apparent image alone and no target."""
-
     def restore(**kwargs):
         return restore_continuum_image(
             _continuum_target_image(np.float64, continuum_mode),
@@ -1051,18 +1050,15 @@ def test_continuum_corrected_restore_to_a_target_refuses_a_cutoff_below_1e_3(
         with pytest.raises(ValueError, match="below 1e-3"):
             restore(
                 restoration_output=output,
-                restoring_beam=TARGET_BEAM,
+                restoring_beam=beam,
                 primary_beam_limit=limit,
             )
         restore(
             restoration_output="apparent",
-            restoring_beam=TARGET_BEAM,
+            restoring_beam=beam,
             primary_beam_limit=limit,
         )
-        restore(restoration_output=output, primary_beam_limit=limit)
-    restore(
-        restoration_output=output, restoring_beam=TARGET_BEAM, primary_beam_limit=1e-3
-    )
+    restore(restoration_output=output, restoring_beam=beam, primary_beam_limit=1e-3)
 
 
 def _restore_memory_image(n, n_polarizations):

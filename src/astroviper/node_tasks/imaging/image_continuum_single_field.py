@@ -1371,7 +1371,8 @@ def residual_update_continuum_single_field(
         - ``primary_beam_limit`` [CASA ``pblimit`` / ``pbmask``] : Primary beam
           gain must be finite and strictly above this absolute cutoff in ``[0, 1]``
           for cleaning and flat-sky output in cube, MFS and MVC imaging. The default
-          is 0.2. Zero admits every finite, positive response.
+          is 0.2. A corrected restore requires at least 1e-3. With restoration
+          disabled or apparent-only, zero admits every finite, positive response.
         - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the
           selected peak flux subtracted from the residual image at each
           deconvolution iteration (``0 < gain <= 1``).

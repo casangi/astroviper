@@ -390,6 +390,18 @@ class ImagerCubeSingleField(ImagerCube):
         primary_beam_limit = cycle_control_params.get(
             "primary_beam_limit", DEFAULT_PRIMARY_BEAM_LIMIT
         )
+        if not input_checked and restore:
+            from astroviper.processing_functions.imaging.config_check.predicates import (
+                check_primary_beam_limit,
+                check_restoration_output,
+            )
+
+            check_restoration_output(restoration_output)
+            check_primary_beam_limit(
+                primary_beam_limit,
+                corrected_restore=restoration_output
+                in ("primary_beam_corrected", "both"),
+            )
         if not model_exists:
             # No model update ran. Make what one without components would have
             # left, so that every channel of a node task holds the same
@@ -426,12 +438,6 @@ class ImagerCubeSingleField(ImagerCube):
             conclude_image,
         )
 
-        if not input_checked and restore:
-            from astroviper.processing_functions.imaging.config_check.predicates import (
-                check_restoration_output,
-            )
-
-            check_restoration_output(restoration_output)
         return conclude_image(
             img_xds,
             restore=restore,

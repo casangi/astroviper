@@ -47,9 +47,8 @@ def correct_sky_by_primary_beam(
         sky variable is added and registered on the output data group under
         the ``sky`` role.
     primary_beam_limit : float, optional
-        Primary beam (power) cutoff at or below which the corrected image is blanked
-        with NaN, as a fraction of the beam peak.  Default ``0.2`` (the CASA
-        ``pblimit`` default).
+        Absolute primary-beam power cutoff (default 0.2). Corrected restoration
+        requires at least 1e-3 and blanks pixels at or below the cutoff.
     image_data_group_in_name : str, optional
         Data group supplying the primary beam (``primary_beam`` role).
         Default ``"restored"`` (the restored group inherits ``primary_beam``
@@ -98,6 +97,9 @@ def correct_sky_by_primary_beam(
     import pandas as pd
     import xarray as xr
 
+    from astroviper.processing_functions.imaging.config_check.predicates import (
+        check_primary_beam_limit,
+    )
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
         clean_beam_kernel_ft,
         primary_beam_corrected_plane,
@@ -107,6 +109,7 @@ def correct_sky_by_primary_beam(
         modify_data_groups_xds,
     )
 
+    check_primary_beam_limit(primary_beam_limit, corrected_restore=True)
     start = time.time()
 
     image_data_group_in, image_data_group_out = create_data_groups_in_and_out(

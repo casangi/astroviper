@@ -371,7 +371,7 @@ def _cube(inputs, threads, directory, weighting=NATURAL, **kwargs):
             image_store=store,
             image_params=_image_params(inputs["ps"]),
             imaging_weights_params=weighting,
-            cycle_control_params={**CONTROLS, "primary_beam_limit": 0.0},
+            cycle_control_params={**CONTROLS, "primary_beam_limit": 1e-3},
             image_data_variables_keep=[
                 "sky_residual",
                 "sky_model",
@@ -410,7 +410,7 @@ def _continuum(
             image_store=store,
             image_params=_image_params(inputs["ps"], n_taylor_terms),
             imaging_weights_params=weighting,
-            cycle_control_params={**CONTROLS, "primary_beam_limit": 0.0},
+            cycle_control_params={**CONTROLS, "primary_beam_limit": 1e-3},
             image_data_variables_keep=[
                 "sky_residual",
                 "sky_model",

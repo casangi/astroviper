@@ -149,11 +149,9 @@ def test_the_major_axis_must_be_smaller_than_the_image(mode):
 
 @pytest.mark.parametrize("output", ["primary_beam_corrected", "both"])
 @pytest.mark.parametrize("mode", MODES)
-def test_a_corrected_restore_to_a_target_needs_a_cutoff_of_at_least_1e_3(mode, output):
-    """Below it the float32 rounding of the residual divided by the primary
-    beam spreads over the corrected image. Neither the apparent image alone
-    nor a restore without a target transforms that quotient."""
-    target = {"restore": True, "restoring_beam": BEAM, "restoration_output": output}
+@pytest.mark.parametrize("beam", [None, BEAM], ids=["native", "target"])
+def test_a_corrected_restore_needs_a_cutoff_of_at_least_1e_3(mode, output, beam):
+    target = {"restore": True, "restoring_beam": beam, "restoration_output": output}
     check_driver_workflow(target, mode=mode)
     check_driver_workflow(
         {**target, "cycle_control_params": {"primary_beam_limit": 1e-3}}, mode=mode
@@ -165,7 +163,9 @@ def test_a_corrected_restore_to_a_target_needs_a_cutoff_of_at_least_1e_3(mode, o
         ):
             check_driver_workflow(config, mode=mode)
         check_driver_workflow({**config, "restoration_output": "apparent"}, mode=mode)
-        check_driver_workflow({**config, "restoring_beam": None}, mode=mode)
+        check_driver_workflow(
+            {**config, "restore": False, "restoring_beam": None}, mode=mode
+        )
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -273,20 +273,27 @@ def test_the_drivers_refuse_before_reading_input(
     assert not output.exists()
 
 
-@pytest.mark.parametrize("kind", ["cube", "continuum"])
-def test_the_drivers_refuse_a_corrected_cutoff_below_1e_3_before_reading_input(
-    unopened_input, tmp_path, kind
+@pytest.mark.parametrize("kind", ["cube", "mfs", "mvc"])
+@pytest.mark.parametrize("beam", [None, BEAM], ids=["native", "target"])
+@pytest.mark.parametrize(
+    "output_params", [{}, {"restoration_output": "both"}], ids=["default", "both"]
+)
+def test_the_drivers_refuse_zero_cutoff_before_reading_input(
+    unopened_input, tmp_path, kind, output_params, beam
 ):
-    config = _configuration(kind)
-    config["cycle_control_params"]["primary_beam_limit"] = 1e-4
+    driver = "cube" if kind == "cube" else "continuum"
+    config = _configuration(driver)
+    if driver == "continuum":
+        config["continuum_mode"] = kind
+    config["cycle_control_params"]["primary_beam_limit"] = 0.0
     output = tmp_path / "refused.img.zarr"
     with pytest.raises(ValueError, match="below 1e-3"):
-        DRIVERS[kind](
+        DRIVERS[driver](
             ps_store="unopened.ps.zarr",
             image_store=str(output),
             restore=True,
-            restoration_output="both",
-            restoring_beam=BEAM,
+            restoring_beam=beam,
+            **output_params,
             **config,
         )
     assert not output.exists()

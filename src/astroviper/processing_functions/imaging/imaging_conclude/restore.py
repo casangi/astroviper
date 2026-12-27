@@ -377,7 +377,7 @@ def primary_beam_corrected_plane(
     ``I * B``, exactly. Pixels where the primary beam is at or below
     ``primary_beam_limit`` are blanked with NaN, and the model is taken as
     zero there before the convolution. Non-finite and non-positive beam
-    values are always blanked, including when ``primary_beam_limit`` is zero.
+    values are always blanked.
 
     CASA's ``pbcor`` divides the restored image instead, ``(M * B + R) / P``,
     which differs from this wherever the primary beam changes across the
@@ -388,7 +388,7 @@ def primary_beam_corrected_plane(
     primary_beam_plane : numpy.ndarray
         The primary beam power of the plane.
     primary_beam_limit : float
-        Cutoff of the primary beam power at or below which the plane is blanked.
+        Absolute primary-beam power cutoff in [1e-3, 1].
     model_plane, residual_plane : numpy.ndarray
         Model and residual of the plane.
     kernel_ft : numpy.ndarray, optional
@@ -411,6 +411,11 @@ def primary_beam_corrected_plane(
         The corrected plane, at the dtype of the residual plane (``out`` when
         given).
     """
+    from astroviper.processing_functions.imaging.config_check.predicates import (
+        check_primary_beam_limit,
+    )
+
+    check_primary_beam_limit(primary_beam_limit, corrected_restore=True)
     inside = primary_beam_support(primary_beam_plane, primary_beam_limit)
     if out is None:
         out = np.empty(residual_plane.shape, dtype=residual_plane.dtype)
@@ -915,7 +920,8 @@ def restore_image_arrays(
         time, plane, ``l`` and ``m`` sizes, and one polarization or as many.
         Required for a primary-beam-corrected output.
     primary_beam_limit : float, optional
-        Beam cutoff at or below which corrected pixels are set to NaN.
+        Absolute beam cutoff at or below which corrected pixels are set to NaN.
+        Corrected restoration requires a cutoff of at least 1e-3.
     output : {"apparent", "primary_beam_corrected", "both"}, optional
         Restored products to calculate.
     consume_model : bool, optional
@@ -974,6 +980,11 @@ def restore_image_arrays(
     make_apparent = output in {"apparent", "both"}
     make_corrected = output in {"primary_beam_corrected", "both"}
     if make_corrected:
+        from astroviper.processing_functions.imaging.config_check.predicates import (
+            check_primary_beam_limit,
+        )
+
+        check_primary_beam_limit(primary_beam_limit, corrected_restore=True)
         if primary_beam is None:
             raise ValueError(
                 "primary_beam is required for a primary-beam-corrected output."
@@ -1321,17 +1332,15 @@ def restore_image(
         or a target that cannot contain it raises ValueError. Imaging checks
         this immediately after the PSF fit, before any model update; standalone
         restoration checks the supplied metadata before convolution. With
-        primary-beam correction a restore cutoff below 1e-3 is
-        refused (``primary_beam_limit``): in the transform to
-        the target, the float32 rounding of the residual divided by the primary
-        beam, large near its nulls, would spread over the corrected image. The
+        primary-beam correction, both native and target beams require a cutoff
+        of at least 1e-3. Near a primary-beam null, division can amplify noise
+        enough for float32 convolution errors to spread across the image. The
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
         ``tclean``'s ``restoringbeam='common'``, see
         :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
     primary_beam_limit : float, optional
-        Primary beam (power) cutoff at or below which the corrected image is blanked
-        with NaN, as a fraction of the beam peak.  Default ``0.2`` (the CASA
-        ``pblimit`` default).
+        Absolute primary-beam power cutoff (default 0.2). Corrected restoration
+        requires at least 1e-3 and blanks pixels at or below the cutoff.
     primary_beam_key : str, optional
         Role key of the primary beam in the residual data group.  Default
         ``"primary_beam"``.
@@ -1434,17 +1443,17 @@ def restore_image(
             check_primary_beam_limit,
             check_restoration_output,
             check_restoring_beam,
-            check_restoring_beam_primary_beam_limit,
             check_restoring_beam_within_image,
         )
 
         check_restoration_output(restoration_output)
         fft.check_fft_backend(fft_backend)
-        check_primary_beam_limit(primary_beam_limit)
+        check_primary_beam_limit(
+            primary_beam_limit,
+            corrected_restore=restoration_output in ("primary_beam_corrected", "both"),
+        )
         if restoring_beam is not None:
             check_restoring_beam(restoring_beam)
-            if restoration_output in ("primary_beam_corrected", "both"):
-                check_restoring_beam_primary_beam_limit(primary_beam_limit)
             check_restoring_beam_within_image(
                 restoring_beam,
                 [img_xds.sizes["l"], img_xds.sizes["m"]],
@@ -1750,7 +1759,8 @@ def restore_continuum_image(
         (default 1). The SciPy and pyFFTW backends use this count. The
         NumPy backend runs these transforms with one thread.
     primary_beam_limit : float, optional
-        Valid-sky primary-beam cutoff.
+        Absolute primary-beam power cutoff (default 0.2). Corrected restoration
+        requires at least 1e-3 and blanks pixels at or below the cutoff.
     primary_beam_key : str, optional
         Primary-beam role. The public contract uses primary_beam.
     deconvolver : str, optional
@@ -1786,10 +1796,9 @@ def restore_continuum_image(
         or a target that cannot contain it raises ValueError. Imaging checks
         this immediately after the PSF fit, before any model update; standalone
         restoration checks the supplied metadata before convolution. With
-        primary-beam correction a restore cutoff below 1e-3 is
-        refused (``primary_beam_limit``): in the transform to
-        the target, the float32 rounding of the residual divided by the primary
-        beam, large near its nulls, would spread over the corrected image. The
+        primary-beam correction, both native and target beams require a cutoff
+        of at least 1e-3. Near a primary-beam null, division can amplify noise
+        enough for float32 convolution errors to spread across the image. The
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
         ``tclean``'s ``restoringbeam='common'``, see
         :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.

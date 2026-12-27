@@ -173,3 +173,11 @@ def test_correction_cannot_replace_the_apparent_group():
     with pytest.raises(ValueError, match="reserved for apparent images"):
         correct_sky_by_primary_beam(image, image_data_group_out_name="restored")
     xr.testing.assert_identical(image, original)
+
+
+def test_small_cutoff_is_rejected_before_creating_a_corrected_group():
+    image = _add_model_and_residual(_make_restored_image(dtype=np.float32))
+    original = image.copy(deep=True)
+    with pytest.raises(ValueError, match="below 1e-3"):
+        correct_sky_by_primary_beam(image, primary_beam_limit=0)
+    xr.testing.assert_identical(image, original)
