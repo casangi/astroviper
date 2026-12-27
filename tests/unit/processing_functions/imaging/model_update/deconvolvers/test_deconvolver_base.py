@@ -29,6 +29,8 @@ def test_the_bases_declare_no_deconvolver(base, model_basis):
         (Deconvolver, "prepare_restoration"),
         (DeconvolverPixels, "deconvolve"),
         (DeconvolverTaylorTerms, "deconvolve"),
+        (DeconvolverTaylorTerms, "clean_plane"),
+        (DeconvolverTaylorTerms, "window_size"),
     ],
 )
 def test_the_methods_of_the_bases_are_static_and_abstract(base, method):

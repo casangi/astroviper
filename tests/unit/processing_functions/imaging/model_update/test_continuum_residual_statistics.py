@@ -1,0 +1,58 @@
+"""The statistics of a residual image whose Taylor terms are taken together."""
+
+import numpy as np
+import pytest
+import xarray as xr
+
+from astroviper.processing_functions.imaging.model_update.continuum_residual_statistics import (
+    build_continuum_residual_imaging_dict,
+)
+from astroviper.processing_functions.imaging.utils.imaging_dict import Key
+
+
+@pytest.mark.parametrize("with_regions", [False, True])
+def test_the_size_of_all_terms(with_regions):
+    """The peaks are those of the root of the sum of the squares, inside the mask and in the
+    whole plane. The largest value of each term can be at another place. The sidelobe is that
+    of the regions, if the image has some."""
+    rng = np.random.default_rng(1)
+    residual = rng.uniform(-0.1, 0.1, (1, 3, 2, 8, 9)).astype(np.float32)
+    residual[0, :, 0, 2, 3] = [3.0, -4.0, 12.0]
+    residual[0, 0, 0, 5, 6] = -5.0
+    residual[0, :, 0, 7, 7] = 100.0  # outside of the mask
+    mask = np.ones((1, 2, 8, 9), dtype=bool)
+    mask[..., 7, 7] = False
+    group = {
+        "sky": "RESIDUAL",
+        "mask": "MASK",
+        "max_sidelobe_point_spread_function": "SIDELOBE",
+    }
+    img_xds = xr.Dataset(
+        {
+            "RESIDUAL": (("time", "taylor_term", "polarization", "l", "m"), residual),
+            "MASK": (("time", "polarization", "l", "m"), mask),
+            "SIDELOBE": (("time", "polarization"), [[0.1, 0.2]]),
+        },
+        attrs={"data_groups": {"residual": group}},
+    )
+    if with_regions:
+        group["max_sidelobe_all_regions"] = "SIDELOBE_OF_REGIONS"
+        img_xds["SIDELOBE_OF_REGIONS"] = 2.0 * img_xds.SIDELOBE
+    before = img_xds.copy(deep=True)
+    statistics = build_continuum_residual_imaging_dict(
+        img_xds, "residual", {"gain": 0.1}, all_terms=True
+    )
+    size = np.sqrt((residual[0].astype(np.float64) ** 2).sum(axis=0))
+    fields = statistics[Key(0, 0, 0)]
+    assert fields["peakres"] == [pytest.approx(13.0)]
+    assert fields["peakres_nomask"] == [pytest.approx(100.0 * np.sqrt(3.0))]
+    np.testing.assert_allclose(fields["peakres_taylor_terms"][0], [5.0, 4.0, 12.0])
+    assert fields["rms_in_mask"] == [
+        pytest.approx(np.sqrt(np.mean(size[0][mask[0, 0]] ** 2)), rel=1e-6)
+    ]
+    fields = statistics[Key(0, 1, 0)]
+    assert fields["peakres"] == [
+        pytest.approx(size[1].max(where=mask[0, 1], initial=0))
+    ]
+    assert fields["max_psf_sidelobe"] == (0.4 if with_regions else 0.2)
+    xr.testing.assert_identical(img_xds, before)

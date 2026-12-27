@@ -2538,7 +2538,7 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
 
     def fake_setup(*args, **kwargs):
         received["setup"].append(kwargs["gridding_kernel_params"])
-        return pd.DataFrame({"T_setup": [1.0]})
+        return pd.DataFrame({"T_setup": [1.0]}), {}
 
     def fake_cycle(*args, **kwargs):
         received["cycle"].append(kwargs["gridding_kernel_params"])
@@ -2549,6 +2549,7 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
         for imager in IMAGERS.values()
         if imager.imaging_kind == "continuum"
         and imager.continuum_mode == continuum_mode
+        and not imager.uses_beam_models
     )
 
     class StageSpy(imager):

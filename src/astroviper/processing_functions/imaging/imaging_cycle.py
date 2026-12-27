@@ -134,7 +134,7 @@ def imaging_cycle(
           only the dirty image (no deconvolution). *Differs from CASA*: CASA's
           ``niter`` is one budget for the whole image; here every plane gets
           the full value, and no budget is shared or split between planes. The
-          regions of a mosaic (``psf_region_size``) also spend iterations on
+          regions of an image (``psf_region_size``) also spend iterations on
           sources beside them, which are cleaned again in their own region.
         - ``max_cycles`` [CASA ``nmajor``] : Maximum number of cycles.
           ``max_cycles = N`` performs at most ``N`` model updates and
@@ -158,6 +158,7 @@ def imaging_cycle(
           threshold and ``3 * n`` against the sensitivity (``EXTRA_CYCLES``
           and ``NOISY_CYCLE_SAFETY`` of
           :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
+          Continuum imaging with ``beam_models`` takes ``n + 3`` for both.
           With a ``polarization_threshold_fraction`` ``F`` above 0.1 a plane that
           has waited for a brighter one needs about
           ``w = ceil(ln(F / 0.1) / ln(1 / f))`` cycles more: the limits are then
@@ -186,7 +187,10 @@ def imaging_cycle(
           ``1 + threshold_tolerance``; the threshold is
           also a hard floor on ``threshold_per_cycle``. ``0`` disables the
           absolute stop. *Differs from CASA*: floats in Jy only, no ``'1mJy'``
-          strings.
+          strings. Continuum imaging with ``beam_models`` compares it with the
+          size of all Taylor terms of a pixel, whose noise peaks are higher:
+          where one image needs 5 times the noise, two, three and four terms
+          need 5.4, 5.6 and 5.9 times.
         - ``threshold_tolerance`` : Relative tolerance of the threshold stop,
           a finite number ``>= 0``: a plane whose threshold is above 0 stops
           with imaging stop code 2, and gets no iterations while other planes of
@@ -256,7 +260,7 @@ def imaging_cycle(
           point spread function there, and a model update that cleans below the
           difference adds false components, which can stay in the model although
           the residual becomes small: with 0.5 they had 10 % of the brightest
-          source in a test without noise. The regions of a mosaic
+          source in a test without noise. The regions of an image
           (``psf_region_size``) leave a smaller difference, but 2 gives a better
           model there as well, and with 726 instead of 100,000 iterations in a
           test with point sources.
@@ -265,7 +269,7 @@ def imaging_cycle(
           before the next residual update is triggered. ``max_iter_per_cycle =
           -1`` lets the adaptive ``threshold_per_cycle`` govern the depth
           instead; otherwise the count is clamped to never exceed the plane's
-          remaining ``max_iter``. The regions of a mosaic (``psf_region_size``)
+          remaining ``max_iter``. The regions of an image (``psf_region_size``)
           share it: none gets more than an equal part of what is left for them,
           but at least 100. With ``refinement_fraction`` up to half of them go
           to the sources that are known. A small limit, as 100 for a field with
@@ -308,9 +312,10 @@ def imaging_cycle(
           (few antennas in a short observation), and for a ``threshold`` below
           three times the noise, because two levels clean noise about 8 times
           faster. A small ``max_iter_per_cycle`` takes the gain away.
-          Hogbom deconvolvers of cube imaging only. Default ``None``. With
-          ``beam_models`` it is 0.1, if every ``threshold`` is above 0. No CASA
-          equivalent.
+          Only for the Hogbom deconvolvers of cube imaging, and for continuum
+          imaging with ``beam_models`` and Hogbom or MT-MFS. Default ``None``.
+          With ``beam_models`` it is 0.1, if every ``threshold`` is above 0. No
+          CASA equivalent.
         - ``max_iter_divergence`` : Divergence test of the model update.
           Number of consecutive deconvolution iterations the RMS of
           a plane's residual, taken over the clean mask, may be above
@@ -322,7 +327,7 @@ def imaging_cycle(
           allows ``(1 + gain)`` times the lowest RMS instead. An infinite peak
           always stops the model update. The next residual update then
           recomputes the true residual, the stop test is made on it, and the
-          cycles go on (see ``max_cycles_divergence``). In a mosaic with regions
+          cycles go on (see ``max_cycles_divergence``). In an image with regions
           (``psf_region_size``) the test is made for each of them, a region that
           diverges keeps only the components up to its lowest RMS, and the
           others are cleaned as before. Default 1, the first such iteration, and
@@ -338,7 +343,7 @@ def imaging_cycle(
           residual update (unless a stop that takes precedence applies there:
           an empty mask, ``max_iter`` spent, the threshold or the entropy
           stop, codes 7, 1, 2 and 10), while the other planes of its channel
-          carry on. In a mosaic with regions (``psf_region_size``) one region can
+          carry on. In an image with regions (``psf_region_size``) one region can
           diverge while the others are cleaned: there a model update counts only
           if the largest residual of the plane, inside its clean mask, did not
           get smaller. Default ``-1``, off.
@@ -383,8 +388,10 @@ def imaging_cycle(
           same to the bit with and without it, and the RMS comes from the sum
           of squares the peak search makes anyway, so it costs no extra pass
           over the image per component. Default ``False``. No CASA equivalent.
-        - ``psf_region_size`` : Mosaics only, in rad. Other pointings see each
-          source of a mosaic, so each has its own point spread function (PSF).
+        - ``psf_region_size`` : For a mosaic, and for continuum imaging with
+          ``beam_models``, in rad. Each source of such an image has its own point
+          spread function (PSF): other pointings see each source of a mosaic, and
+          the beam of each channel gives the channels other weights at each place.
           The image is divided into squares with at most this side, rounded to
           pixels, and the PSF of a square is the image of a point source in
           it. A model update cleans the squares one after the other, down to one
@@ -393,10 +400,16 @@ def imaging_cycle(
           time for the PSFs. A PSF is three squares wide, so that all take
           about the memory of nine image planes. If the whole PSFs, twice as
           long as the image, have at most 2**23 pixels (32 MB) in a channel,
-          they are not cut. Without this key the side is half the width (FWHM)
-          of the beam at the highest frequency of the image. ``None``: one PSF
-          for the whole image, which ``clean_box`` and
-          ``record_iteration_history`` need. No CASA equivalent.
+          they are not cut. A continuum image has them for each of its
+          ``2 n_taylor_terms - 1`` orders, but only those of one square are in
+          memory. Without this key the side is half the width (FWHM) of the
+          beam at the highest frequency of the image, and there are no squares
+          for ``continuum_wide_field_setup``. ``None``: one PSF for the whole
+          image, which ``clean_box`` and ``record_iteration_history`` need. For
+          a continuum image it is that of a source at the centre. In tests with
+          20 sources without noise this left up to 4e-4 of the brightest source
+          in the residual after 16 cycles, and false components in the model.
+          With the squares it was less than 1e-7. No CASA equivalent.
         - ``exact_psf_subtraction`` : If ``True``, a Hogbom model update
           subtracts the PSF of every component it finds from the whole residual
           image, with a PSF of twice the image size made once per channel from
@@ -690,7 +703,9 @@ def imaging_cycle(
         iteration gets stop code 4 when its mask grows onto pixels above the
         threshold, and is cleaned again only if another plane keeps the imaging
         cycles going. Continuum imaging makes the mask from Taylor term zero
-        and applies it to every term. *Differs from CASA*: the clean beam and
+        and applies it to every term. With ``beam_models`` it makes a mask of
+        each term in Q, U and V, whose mean over the band can be 0, and takes
+        them together. *Differs from CASA*: the clean beam and
         the largest PSF sidelobe are those of each plane, not of the whole
         cube; a plane stops updating on its own, from its own
         ``threshold_per_cycle``, not with its channel or the peak of the cube;
@@ -701,9 +716,9 @@ def imaging_cycle(
         - ``sidelobe_threshold`` (3.0) [``sidelobethreshold``] : The mask starts
           from the pixels above this times the largest PSF sidelobe times the
           peak residual (the sidelobe level) or, when larger,
-          ``noise_threshold`` times the noise. In a mosaic this is the sidelobe of
-          the PSF of the image, also with regions (``psf_region_size``). ``None``
-          is the default of the cube applications with ``beam_models``, and
+          ``noise_threshold`` times the noise. This is the sidelobe of the PSF of
+          the image, also with regions (``psf_region_size``). ``None``
+          is the default of the applications with ``beam_models``, and
           possible only there. The sidelobe level is then 2 times the largest
           sidelobe times the peak, because a model update does not look for new
           sources deeper (``psf_sidelobe_factor``), but at most
@@ -721,7 +736,7 @@ def imaging_cycle(
         - ``negative_threshold`` (0.0) [``negativethreshold``] : Above 0, the
           mask takes the pixels below minus this times the noise or, when
           lower, minus the sidelobe level, and smooths them. With ``None``, the
-          default of the cube applications with ``beam_models``, it takes none
+          default of the applications with ``beam_models``, it takes none
           in I. In Q, U and V, whose sources have both signs, it treats the
           negative features as the positive ones: the same thresholds, pruning,
           smoothing and growth.
@@ -759,9 +774,11 @@ def imaging_cycle(
         threads that are left go to the FFTs of these planes. With ``asp=gpu`` in
         ``kernels`` it is also the largest number of planes on the device.
         ``hogbom`` has no such arrays, and fewer planes at once only take longer.
-        ``hogbom_many_threads`` cleans all planes together, and ``mtmfs`` and a
-        mosaic with the PSFs of its regions (``psf_region_size``) one after the
-        other; they do not use it.
+        ``hogbom_many_threads`` cleans all planes together, and a mosaic with the
+        PSFs of its regions (``psf_region_size``) one after the other; they do not
+        use it. In a continuum image with regions these are the Stokes planes that
+        are cleaned at the same time in one region; without regions ``mtmfs`` cleans
+        them one after the other.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -1093,7 +1110,7 @@ def imaging_cycle(
         for this; a processing function needs data after this call. The attribute
         ``measurement_equation`` of the image names the effects.
     log_warnings : bool, optional
-        Whether a cube with ``beam_models`` logs its warnings on the data and on the
+        Whether an image with ``beam_models`` logs its warnings on the data and on the
         images. Default ``True``. ``False`` is for a caller with a part of the
         channels: it gets their record, from which the warnings of the whole run
         come

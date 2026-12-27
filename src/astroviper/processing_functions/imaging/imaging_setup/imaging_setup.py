@@ -2,6 +2,9 @@ import time
 
 import numpy as np
 
+from astroviper.processing_functions.imaging.utils.taylor_planes import (
+    taylor_variable,
+)
 from astroviper.utils.data_group_tools import set_data_group_roles_xds
 from astroviper.utils.param_docs import shares_param_docs
 
@@ -252,9 +255,7 @@ def convert_primary_beam_to_reference_frequency(
                 "MFS channel imaging-weight sums must be finite and non-negative."
             )
 
-        x_frequency = (channel_frequencies - reference_frequency) / (
-            reference_frequency
-        )
+        x_frequency = taylor_variable(channel_frequencies, reference_frequency)
         n_moments = 2 * n_taylor_terms - 1
 
         # Accumulate directly into Taylor images. Stream each channel's
@@ -469,6 +470,12 @@ def prepare_continuum_setup(
         Seconds of the imaging weights.
     weights_were_calculated : bool
         Whether the imaging weights were calculated here.
+
+    Raises
+    ------
+    ValueError
+        For one density across all channels (``weighting_scope="global"``), if the data do
+        not have imaging weights yet.
     """
     import toolviper.utils.logger as logger
 
@@ -512,9 +519,20 @@ def prepare_continuum_setup(
 
     # if weights are not available, we compute them locally
     if not weights_available:
+        from astroviper.processing_functions.imaging.config_check.common import (
+            imaging_weighting_scope,
+        )
         from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
             calculate_imaging_weights,
         )
+
+        if imaging_weighting_scope(imaging_weights_params) == "global":
+            raise ValueError(
+                "With weighting_scope='global' the data must have imaging weights before "
+                "the setup, which sees only its own part of the data. Make them with "
+                "grid_imaging_weight_density_continuum, calculate_briggs_params and "
+                "degrid_imaging_weights_continuum."
+            )
 
         # calculate weights per channel
         calculate_imaging_weights(
@@ -1053,11 +1071,7 @@ def imaging_setup_single_field(
 
     import numpy as np
     import toolviper.utils.logger as logger
-    import xarray as xr
 
-    from astroviper.processing_functions.coordinates.observation_geometry import (
-        baselines_with_direction,
-    )
     from astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit import (
         point_spread_function_gaussian_fit,
     )
@@ -1081,8 +1095,8 @@ def imaging_setup_single_field(
         make_primary_beam_single_field,
         resolve_primary_beam_model,
     )
+    from astroviper.processing_functions.imaging.utils import leave_out_unusable_samples
     from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
-        samples_on_uv_grid,
         uv_grid_of_image,
     )
 
@@ -1105,35 +1119,9 @@ def imaging_setup_single_field(
         logger.debug("img_xds size " + str(img_xds.nbytes / 1e9) + " GB")
 
     if beam_models is not None:
-        # The images and the weight matrix are sums over the same samples. One without a
-        # positive and finite weight, a finite visibility or a finite uvw counts as
-        # flagged, in all correlations: the gridders look at the visibility, at uvw and at
-        # the imaging weight, which comes from the parallel hands alone, and the weight
-        # matrix looks at the weights. So does a sample beyond the uv grid: the PSF does
-        # not have it. And one of an antenna without a direction: its beam is not known.
         uv_grid = uv_grid_of_image(image_params, gridder, gridding_kernel_params)
         for ms_xdt in ps_xdt.values():
-            data_group = ms_xdt.attrs["data_groups"][ps_data_group_name]
-            visibility, weight, uvw = (
-                ms_xdt[data_group[role]]
-                for role in ("correlated_data", "weight", "uvw")
-            )
-            sample = ("time", "baseline_id")
-            is_used = (
-                (weight > 0)
-                & np.isfinite(weight)
-                & np.isfinite(visibility)
-                & np.isfinite(uvw).all("uvw_label")
-                & xr.DataArray(baselines_with_direction(ms_xdt), dims=sample)
-            )
-            if uv_grid is not None:
-                on_grid = samples_on_uv_grid(
-                    uvw.transpose(*sample, "uvw_label").values,
-                    ms_xdt.frequency.values,
-                    **uv_grid,
-                )
-                is_used = is_used & xr.DataArray(on_grid, dims=(*sample, "frequency"))
-            ms_xdt[data_group["weight"]] = weight.where(is_used)
+            leave_out_unusable_samples(ms_xdt, ps_data_group_name, uv_grid)
 
     # Imaging weights are computed once, on the unmasked data (the auto-
     # correlations are only dropped while gridding the UV-sampling grid below).

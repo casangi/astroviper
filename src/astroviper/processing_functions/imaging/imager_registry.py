@@ -4,6 +4,9 @@ from astroviper.processing_functions.imaging.config_check.common import ImagingM
 from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
     ImagerContinuumMvcSingleField,
 )
+from astroviper.processing_functions.imaging.imager_continuum_mvc_wide_field import (
+    ImagerContinuumMvcWideField,
+)
 from astroviper.processing_functions.imaging.imager_continuum_single_field import (
     ImagerContinuumSingleField,
 )
@@ -20,6 +23,7 @@ IMAGERS = make_registry(
     ImagerCubeMosaic,
     ImagerContinuumSingleField,
     ImagerContinuumMvcSingleField,
+    ImagerContinuumMvcWideField,
 )
 
 
@@ -39,7 +43,7 @@ def imaging_mode(imager):
     return ImagingMode(IMAGERS[imager].imaging_kind, IMAGERS[imager].field_layout)
 
 
-def imager_name(mode, continuum_mode=None):
+def imager_name(mode, continuum_mode=None, beam_models=False):
     """The name of the registered imager of an imaging mode.
 
     Parameters
@@ -49,6 +53,9 @@ def imager_name(mode, continuum_mode=None):
         (:class:`~astroviper.processing_functions.imaging.config_check.common.ImagingMode`).
     continuum_mode : str or None, optional
         The ``continuum_mode`` of a continuum imager; ``None`` for a cube.
+    beam_models : bool, optional
+        Whether the image is made with beam models of the antennas. Only the
+        imagers count whose constant ``uses_beam_models`` fits.
 
     Returns
     -------
@@ -64,10 +71,12 @@ def imager_name(mode, continuum_mode=None):
         IMAGERS[name].continuum_mode: name
         for name in IMAGERS
         if imaging_mode(name) == mode
+        and IMAGERS[name].uses_beam_models in (None, bool(beam_models))
     }
     if continuum_mode not in names:
         raise ValueError(
-            f"continuum_mode must be one of {tuple(names)}; "
+            f"continuum_mode must be one of {tuple(names)}"
+            f"{' with beam_models' if beam_models else ''}; "
             f"received {continuum_mode!r}."
         )
     return names[continuum_mode]

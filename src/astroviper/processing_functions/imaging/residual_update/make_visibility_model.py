@@ -374,6 +374,9 @@ def make_visibility_model_continuum_single_field(
         get_polarization_map,
         get_time_map,
     )
+    from astroviper.processing_functions.imaging.utils.taylor_planes import (
+        taylor_variable,
+    )
 
     # ------------------------------------------------------------
     # Load grids from memory and perform sanity checks
@@ -420,7 +423,7 @@ def make_visibility_model_continuum_single_field(
                 "The measurement-set frequency coordinate must be one-dimensional "
                 "and finite."
             )
-        offset = (frequency - reference_frequency) / reference_frequency
+        offset = taylor_variable(frequency, reference_frequency)
         taylor_factor[name] = np.stack([offset**t for t in range(n_taylor_terms)])
         time_map[name] = get_time_map(model_xds, ms_xdt)
         # The image has one frequency.

@@ -30,6 +30,14 @@ class Imager(metaclass=Interface):
     uses_refinement_fraction : bool
         Whether its model updates clean the point sources that they know deeper than the
         rest (``cycle_control_params["refinement_fraction"]``).
+    uses_beam_models : bool or None
+        Whether the imager takes the beam model of each antenna
+        (``beam_models``): ``True`` needs them, ``False`` has one round primary
+        beam for all antennas, ``None`` takes both, as a cube.
+    noise_is_threshold : bool
+        Whether ``max_cycles="auto"`` takes the noise of a plane like a threshold: a few
+        cycles more than it predicts, not several times as many
+        (:func:`~astroviper.processing_functions.imaging.utils.cycle_control.resolve_max_cycles`).
     images_channels : bool or None
         Whether the imager forms one image per channel (a cube and an MVC
         continuum image, whose map tasks drop the channel-sized variables
@@ -64,6 +72,8 @@ class Imager(metaclass=Interface):
     field_layout = None
     continuum_mode = None
     uses_refinement_fraction = False
+    uses_beam_models = None
+    noise_is_threshold = False
     images_channels = None
     own_params = ()
     gridded_data_group_name = None

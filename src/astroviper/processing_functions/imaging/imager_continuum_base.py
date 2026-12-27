@@ -34,7 +34,8 @@ class ImagerContinuum(Imager):
         The model that the map tasks of a later imaging cycle predict from, by
         its name in their parameters: ``"model_uv_xds"``, the Fourier-domain
         model that the append node prepares; ``"model_xds"``, the image
-        model.
+        model; ``"sky_xds"``, the pixels of the model that are not 0, without
+        the primary beam, which :meth:`model_update` returns.
     static_variables : tuple of str
         The variables of the map tasks that the reducer
         :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.combine_continuum_chunks`
@@ -55,6 +56,7 @@ class ImagerContinuum(Imager):
     """
 
     imaging_kind = "continuum"
+    uses_beam_models = False
     map_task_model = None
     static_variables = ()
     model_state_variables = ()
@@ -81,6 +83,10 @@ class ImagerContinuum(Imager):
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
+        beam_models=None,
+        beam_params=None,
+        taylor_setup_sums_xds=None,
+        psf_region_size=None,
     ):
         """Prepare the static products of one continuum partition.
 
@@ -93,6 +99,10 @@ class ImagerContinuum(Imager):
         reference frequency, MVC frequency planes for the map task's FFT and
         Taylor conversion and the channel beams. Residual calculation and
         global beam fitting follow in later stages.
+
+        For an imager with :attr:`uses_beam_models`
+        :func:`~astroviper.processing_functions.imaging.residual_update_continuum_wide_field.continuum_wide_field_setup`
+        calls it once for each image channel, before the first imaging cycle.
 
         Parameters
         ----------
@@ -128,7 +138,11 @@ class ImagerContinuum(Imager):
             Continuum imaging also requires
             ``n_taylor_terms`` (CASA ``nterms``) and ``reference_frequency`` in Hz.
             ``spectral_reference``
-            sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
+            sets the spectral frame (default ``"lsrk"``). ``taylor_variable`` is the
+            variable ``x`` of the Taylor terms: ``"frequency"`` (default), ``nu /
+            reference_frequency - 1``, or, only for the imager with beam models of the
+            antennas, ``"log_frequency"``, ``ln(nu / reference_frequency)``. That imager
+            refuses the keys that follow, of a round beam. ``primary_beam_model``
             selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
             ``list_blockage_diameters`` are arrays in metres,
             ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
@@ -324,10 +338,53 @@ class ImagerContinuum(Imager):
             ``"w_projection"`` and a low ``primary_beam_limit``. Their normalization is
             the sum of the imaging weights.
 
+        beam_models : list of dict or xarray.Dataset, optional
+            Beams of the antennas
+            (:mod:`~astroviper.processing_functions.antenna_beams.beam_models`): analytic
+            dicts, and beam polynomials and aperture (Zernike) models as open datasets. As in
+            a cube, each antenna has its own beam with its own pointing and parallactic angle,
+            every pixel of the sky model is a point source, and its visibilities are the exact
+            sum, here with the beams and the flux of each channel of the data.
+            ``PRIMARY_BEAM`` is the effective primary beam of the whole band, one for all
+            Stokes planes and Taylor terms
+            (:mod:`~astroviper.processing_functions.imaging.normalization.taylor_normalization`).
+            ``None`` (default) for an imager without beam models, which refuses them.
+        beam_params : dict, optional
+            Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
+            of the elements of the 4x4 Mueller matrix of a baseline to apply, the others
+            being zero (default all 16; it needs 0, 5, 10 and 15, or 0 and 15 for an
+            image from two correlations); ``frequency_interpolation``, how an aperture
+            model is taken between its frequencies: ``"linear"`` (default) or
+            ``"nearest"``; and ``beyond_valid_radius``, the beam of an aperture model
+            beyond its valid radius: ``"extrapolate"`` (default), the far field of the
+            fitted aperture field, with sidelobes at the right places, but not measured
+            there (the attribute ``measurement_equation`` of the image tells how far it
+            was used), or ``"zero"``, the default of ``simulate_processing_set``. Analytic
+            models and beam polynomials always end at their own radius.
+            Where a beam model ends inside the image above about 2 per cent of its power,
+            the spectrum of a source is not reliable.
+        taylor_setup_sums_xds : xarray.Dataset, optional
+            For an imager with beam models: the sums of the setup over other image channels
+            of the same task, as the setup returns them
+            (:mod:`~astroviper.processing_functions.imaging.imaging_setup.taylor_setup_sums`).
+            Changed in place: the image channel of the call is added. ``None`` (default):
+            new sums are made.
+        psf_region_size : float or None, optional
+            For an imager with beam models: the largest side of the regions of the image
+            that have point spread functions of their own, in rad. The point spread
+            function of the image then has only order 0. ``None`` (default) for no regions.
+
         Returns
         -------
-        return_df : pandas.DataFrame
+        timing_df : pandas.DataFrame
             One-row timing dataframe summarizing the setup stage.
+        setup_products : dict
+            What the later stages take from the setup beside ``img_xds``. It is
+            empty without ``beam_models``; else ``"antenna_responses"`` from
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_antenna_responses`,
+            ``"taylor_setup_sums_xds"`` and ``"region_weights"`` from
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions.make_region_weights`,
+            ``None`` without regions.
         """
 
     @staticmethod
@@ -356,6 +413,8 @@ class ImagerContinuum(Imager):
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
+        sky_xds=None,
+        setup_products=None,
     ):
         """Grid residual products for one continuum visibility partition.
 
@@ -427,7 +486,11 @@ class ImagerContinuum(Imager):
             Continuum imaging also requires
             ``n_taylor_terms`` (CASA ``nterms``) and ``reference_frequency`` in Hz.
             ``spectral_reference``
-            sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
+            sets the spectral frame (default ``"lsrk"``). ``taylor_variable`` is the
+            variable ``x`` of the Taylor terms: ``"frequency"`` (default), ``nu /
+            reference_frequency - 1``, or, only for the imager with beam models of the
+            antennas, ``"log_frequency"``, ``ln(nu / reference_frequency)``. That imager
+            refuses the keys that follow, of a round beam. ``primary_beam_model``
             selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
             ``list_blockage_diameters`` are arrays in metres,
             ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
@@ -634,6 +697,31 @@ class ImagerContinuum(Imager):
             ``"w_projection"`` and a low ``primary_beam_limit``. Their normalization is
             the sum of the imaging weights.
 
+        sky_xds : xarray.Dataset, optional
+            For an imager with beam models: the sky model, as its model update returns it.
+            It is a list of the pixels with a component: ``SKY`` ``(pixel, taylor_term,
+            polarization)`` has the Taylor terms of the sky without the primary beam, in
+            Jy, with Q and U relative to the axis ``m`` of the image, and ``L_INDEX`` and
+            ``M_INDEX`` ``(pixel)`` have the numbers of the pixel. ``None``: there is no
+            model yet. The other imagers have their model in an image.
+        setup_products : dict, optional
+            For an imager with beam models: what stays the same in all imaging cycles.
+            ``"antenna_responses"``, which only the residual update reads, has the beams of
+            the antennas for the data of the call. It is in the second return value of the
+            setup of the same data, or, for a part of their channels, from
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_antenna_responses`.
+            ``"taylor_normalization_xds"`` is for the whole band. It is from
+            :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`,
+            which makes it of the sums of all setups.
+            ``"regions_xds"`` and ``"read_region"``, which only the model update reads, are for an
+            image with regions (``psf_region_size``): the regions, from
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions.make_regions`,
+            and a function ``read_region(region)`` that returns what
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions.make_taylor_region_functions`
+            makes for a region. The model update asks for one region after the other, for some of
+            them more than once. Without these two entries the whole image has the point spread
+            functions of its centre.
+
         Returns
         -------
         return_df : pandas.DataFrame
@@ -657,6 +745,8 @@ class ImagerContinuum(Imager):
         gridder,
         *,
         kernels: str | dict | None = None,
+        taylor_sums_xds=None,
+        setup_products=None,
     ):
         """Prepare the products of a continuum map task for their reduction.
 
@@ -673,6 +763,12 @@ class ImagerContinuum(Imager):
         kernels : str, dict or None, optional
             Implementations of the compute kernels, as the distributed applications
             take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+        taylor_sums_xds : xarray.Dataset, optional
+            As for
+            :func:`~astroviper.processing_functions.imaging.residual_update_continuum_wide_field.residual_update_continuum_wide_field`:
+            the products that the reduction combines.
+        setup_products : dict, optional
+            As for :meth:`residual_update`.
 
         Returns
         -------
@@ -696,7 +792,9 @@ class ImagerContinuum(Imager):
             As for
             :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.image_continuum_single_field`.
         is_first_cycle : bool
-            Whether the map tasks are those of the first imaging cycle.
+            Whether the map tasks are those of the first imaging cycle. For an imager with
+            :attr:`uses_beam_models`: whether they are those of the setup, which has a graph
+            of its own. The residual update of every imaging cycle then has ``False``.
         imager_params : dict or None
             The options of :attr:`own_params`.
 
@@ -718,17 +816,21 @@ class ImagerContinuum(Imager):
         ----------
         img_xds : xarray.Dataset
             The reduced products. Changed in place: the residual Taylor images
-            ``SKY_RESIDUAL`` and, with ``initialize_static_products``, the
-            Taylor PSFs are added.
+            ``SKY_RESIDUAL``, if the products have a residual, and, with
+            ``initialize_static_products``, the Taylor PSFs are added.
         config : dict
             The configuration of the append node
             (:func:`~astroviper.node_tasks.imaging.image_continuum_single_field._resolve_continuum_append_configuration`).
+            For an imager with :attr:`uses_beam_models` also ``primary_beam_limit``
+            and ``setup_products`` with the ``"taylor_normalization_xds"`` of all
+            image channels.
         static_xds : xarray.Dataset or None
             The static products of the first imaging cycle; not used with
             ``initialize_static_products``.
         initialize_static_products : bool
             Whether this is the first imaging cycle, which makes the static
-            products.
+            products. For an imager with :attr:`uses_beam_models`: whether the products are
+            those of the setup, as ``is_first_cycle`` of :meth:`additive_variables`.
         """
 
     @staticmethod
@@ -790,16 +892,17 @@ class ImagerContinuum(Imager):
         image_data_group_out_name="residual",
         fft_backend="scipy",
         *,
+        planes_without_model=None,
         input_checked: bool = False,
     ):
-        """Update the automatic clean mask from Taylor term zero of the residual.
+        """Update the automatic clean mask from the residual, by default its Taylor term zero.
 
         :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.continuum_cycle_append_node`
         calls it with ``auto_mask_params``, before the model update.
 
         Parameters
         ----------
-        img_xds, auto_mask_params, auto_mask_state, primary_beam_limit, threshold_reached, processing_function_threads, image_data_group_in_name, image_data_group_out_name, fft_backend, input_checked
+        img_xds, auto_mask_params, auto_mask_state, primary_beam_limit, threshold_reached, processing_function_threads, image_data_group_in_name, image_data_group_out_name, fft_backend, planes_without_model, input_checked
             As for
             :func:`~astroviper.processing_functions.imaging.model_update.continuum_clean_mask.make_auto_mask_continuum`.
 
@@ -807,8 +910,9 @@ class ImagerContinuum(Imager):
         -------
         dict
             The ``auto_mask_state`` of the next call: ``"mask"``, ``(time, 1,
-            polarization, l, m)`` bool, and ``"planes_stopped"``, ``(time, 1,
-            polarization)`` bool.
+            polarization, l, m)`` bool, or with a mask for each Taylor term in the
+            place of the 1, and ``"planes_stopped"``, ``(time, 1, polarization)``
+            bool.
         """
         return make_auto_mask_continuum(
             img_xds,
@@ -820,6 +924,7 @@ class ImagerContinuum(Imager):
             image_data_group_in_name=image_data_group_in_name,
             image_data_group_out_name=image_data_group_out_name,
             fft_backend=fft_backend,
+            planes_without_model=planes_without_model,
             input_checked=input_checked,
         )
 
@@ -839,7 +944,8 @@ class ImagerContinuum(Imager):
         Returns
         -------
         dict
-            The statistics of Taylor term zero, as one frequency plane.
+            The statistics of Taylor term zero, or of all terms together, as one
+            frequency plane.
         """
         return build_continuum_residual_imaging_dict(
             img_xds, image_data_group_in_name, cycle_control_params
@@ -859,6 +965,8 @@ class ImagerContinuum(Imager):
         input_checked: bool = False,
         product_config=None,
         hessian_cache=None,
+        setup_products=None,
+        sky_xds=None,
     ):
         """Update the Taylor model from the residual.
 
@@ -873,6 +981,8 @@ class ImagerContinuum(Imager):
         kernels : str, dict or None, optional
             Implementations of the compute kernels, as the distributed applications
             take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+        setup_products, sky_xds : optional
+            As for :meth:`residual_update`.
 
         Returns
         -------
@@ -880,12 +990,18 @@ class ImagerContinuum(Imager):
             The statistics of the model update.
         return_df : pandas.DataFrame
             Timing frame of the model update.
+        sky_xds : xarray.Dataset or None
+            The sky model with the new components with ``uses_beam_models``, else
+            ``None``: the model is ``SKY_MODEL`` of ``img_xds``.
         """
         from astroviper.processing_functions.imaging.model_update.model_update import (
             model_update_continuum_single_field,
         )
 
-        return model_update_continuum_single_field(
+        refuse_beam_model_products(
+            ImagerContinuum, setup_products=setup_products, sky_xds=sky_xds
+        )
+        deconvolve_dict, return_df = model_update_continuum_single_field(
             img_xds,
             deconvolver,
             deconvolve_params,
@@ -898,6 +1014,7 @@ class ImagerContinuum(Imager):
             product_config=product_config,
             hessian_cache=hessian_cache,
         )
+        return deconvolve_dict, return_df, None
 
     @staticmethod
     def accumulate_model(
@@ -936,7 +1053,9 @@ class ImagerContinuum(Imager):
         """Prepare the model for the visibility prediction of the next residual update.
 
         :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_post_update_continuum_model_state`
-        calls it after accumulating the model.
+        calls it after accumulating the model. An imager with :attr:`uses_beam_models` does
+        not need this step: the ``sky_xds`` that its model update returns goes into the
+        residual update as it is.
 
         Parameters
         ----------
@@ -953,7 +1072,7 @@ class ImagerContinuum(Imager):
         xarray.Dataset or None
             The model that the visibility prediction of the next residual
             update reads; ``None`` when that prediction starts from the
-            image-domain model.
+            image-domain model or from ``sky_xds``.
         """
 
     @staticmethod
@@ -970,7 +1089,9 @@ class ImagerContinuum(Imager):
         img_xds, model_xds
             As for
             :func:`~astroviper.processing_functions.imaging.model_update.continuum_model.install_continuum_model`.
-            ``img_xds`` is changed in place: the model is installed.
+            ``img_xds`` is changed in place: the model is installed. For an imager with
+            :attr:`uses_beam_models` ``model_xds`` is the ``sky_xds`` of its last model
+            update.
 
         Returns
         -------
@@ -993,6 +1114,8 @@ class ImagerContinuum(Imager):
         restoring_beam=None,
         input_checked=False,
         fft_backend="scipy",
+        *,
+        setup_products=None,
     ):
         """Restore the continuum image of this imager.
 
@@ -1010,6 +1133,8 @@ class ImagerContinuum(Imager):
             As for
             :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_continuum_image`.
             ``img_xds`` is changed in place: its restored products are added.
+        setup_products : dict, optional
+            As for :meth:`residual_update`.
 
         Returns
         -------
@@ -1017,3 +1142,26 @@ class ImagerContinuum(Imager):
             ``T_restore`` and, with a primary-beam corrected product,
             ``T_correct_sky_by_primary_beam``.
         """
+
+
+def refuse_beam_model_products(imager, **products):
+    """Refuse the arguments that only an imager with ``uses_beam_models`` takes.
+
+    Parameters
+    ----------
+    imager : type
+        An imager without beam models.
+    **products
+        The arguments that it got.
+
+    Raises
+    ------
+    ValueError
+        If one of them is not ``None``.
+    """
+    given = [name for name, product in products.items() if product is not None]
+    if given:
+        name = "" if imager.name is None else f" {imager.name!r}"
+        raise ValueError(
+            f"The imager{name} has no beam models: {', '.join(given)} must be None."
+        )

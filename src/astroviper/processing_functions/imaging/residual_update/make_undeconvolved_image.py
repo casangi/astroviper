@@ -255,7 +255,11 @@ def make_undeconvolved_image_continuum_single_field(
         Continuum imaging also requires
         ``n_taylor_terms`` (CASA ``nterms``) and ``reference_frequency`` in Hz.
         ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
+        sets the spectral frame (default ``"lsrk"``). ``taylor_variable`` is the
+        variable ``x`` of the Taylor terms: ``"frequency"`` (default), ``nu /
+        reference_frequency - 1``, or, only for the imager with beam models of the
+        antennas, ``"log_frequency"``, ``ln(nu / reference_frequency)``. That imager
+        refuses the keys that follow, of a round beam. ``primary_beam_model``
         selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and

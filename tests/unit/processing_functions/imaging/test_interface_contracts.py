@@ -437,16 +437,41 @@ def test_every_deconvolver_returns_the_structures_of_its_family(name):
         assert restoration.dims == residual_da.dims
         assert restoration.shape == residual_da.shape
 
+        psf = np.zeros((3, 16, 16))
+        psf[0, 8, 8], psf[2, 8, 8] = 1.0, 0.1
+        residual = np.zeros((2, 16, 16))
+        residual[1, 5, 6] = 0.1
+        model = np.zeros_like(residual)
+        result = deconvolver.clean_plane(
+            residual, psf, model, np.ones((16, 16)), 5, 0.05, params, all_terms=True
+        )
+        assert isinstance(result, dict)
+        assert {"iterations_performed", "stop_code", "peak_residual"} <= set(result)
+        assert 0 < model[1, 5, 6] < 1
+        np.testing.assert_allclose(residual[1, 5, 6], 0.1 * (1 - model[1, 5, 6]))
+        before = residual.copy()
+        args = (residual, psf, model, np.ones((16, 16)), 5, 0.0, params)
+        result = deconvolver.clean_plane(*args, all_terms=True, update_residual=False)
+        assert result["iterations_performed"] == 5
+        np.testing.assert_array_equal(residual, before)
+
 
 # --------------------------------------------------------------------------
 # The imagers: forwarding and return structures, the stage functions recorded
 # --------------------------------------------------------------------------
 
+# What only an imager with the beam model of each antenna takes.
+BEAMS_OF_THE_SETUP = {
+    "beam_models": "refused",
+    "beam_params": "refused",
+    "taylor_setup_sums_xds": "refused",
+    "psf_region_size": "refused",
+}
 # The arguments of each imager method that do not reach a stage function
-# under their own names: "unused"; "read", the method uses the value itself
-# (to decide, to derive what it passes on, or to return it); or "as <name>",
-# passed on unchanged under another name. A method not listed forwards every
-# argument under its own name.
+# under their own names: "unused"; "refused", every value but ``None`` is an
+# error; "read", the method uses the value itself (to decide, to derive what it
+# passes on, or to return it); or "as <name>", passed on unchanged under another
+# name. A method not listed forwards every argument under its own name.
 NOT_FORWARDED = {
     "cube_single_field": {
         "imaging_setup": {"cycle_control_params": "read"},
@@ -485,7 +510,7 @@ NOT_FORWARDED = {
         },
     },
     "continuum_single_field": {
-        "imaging_setup": {"single_precision_image": "read"},
+        "imaging_setup": {"single_precision_image": "read", **BEAMS_OF_THE_SETUP},
         "residual_update": {
             "model_uv_xds": "as model_xds",
             "model_xds": "unused",
@@ -494,6 +519,8 @@ NOT_FORWARDED = {
             "instrument_polarization_basis": "unused",
             "image_data_variables_keep": "unused",
             "observed_visibility_grid_xds": "unused",
+            "sky_xds": "refused",
+            "setup_products": "refused",
         },
         "prepare_combine": {
             "img_xds": "read",
@@ -509,6 +536,8 @@ NOT_FORWARDED = {
             "gridder": "unused",
             "gridding_kernel_params": "unused",
             "kernels": "unused",
+            "taylor_sums_xds": "refused",
+            "setup_products": "refused",
         },
         "additive_variables": {
             "gridder": "read",
@@ -527,7 +556,12 @@ NOT_FORWARDED = {
         },
         "fit_primary_beam_taylor": {"input_data": "read", "input_params": "read"},
         "prepare_model_uv": {"input_params": "read"},
-        "imaging_conclude": {"primary_beam_key": "unused", "input_checked": "read"},
+        "imaging_conclude": {
+            "primary_beam_key": "unused",
+            "input_checked": "read",
+            "setup_products": "refused",
+        },
+        "model_update": {"setup_products": "refused", "sky_xds": "refused"},
     },
     "continuum_mvc_single_field": {
         "imaging_setup": {
@@ -535,12 +569,15 @@ NOT_FORWARDED = {
             "image_data_variables_keep": "unused",
             "make_primary_beam_taylor": "unused",
             "input_checked": "read",
+            **BEAMS_OF_THE_SETUP,
         },
         "residual_update": {
             "model_uv_xds": "unused",
             "processing_set_data_group_name": "as ms_data_group_in_name",
             "image_data_variables_keep": "unused",
             "observed_visibility_grid_xds": "as observed_grid_xds",
+            "sky_xds": "refused",
+            "setup_products": "refused",
         },
         "prepare_combine": {
             "gridder": "read",
@@ -549,6 +586,8 @@ NOT_FORWARDED = {
             "visibility_memory_mode": "read",
             "is_first_cycle": "read",
             "imager_params": "read",
+            "taylor_sums_xds": "refused",
+            "setup_products": "refused",
         },
         "additive_variables": {
             "gridder": "unused",
@@ -573,7 +612,73 @@ NOT_FORWARDED = {
             "input_params": "unused",
             "input_checked": "unused",
         },
-        "imaging_conclude": {"input_checked": "read"},
+        "imaging_conclude": {"input_checked": "read", "setup_products": "refused"},
+        "model_update": {"setup_products": "refused", "sky_xds": "refused"},
+    },
+    "continuum_mvc_wide_field": {
+        "imaging_setup": {
+            "single_precision_image": "read",
+            "image_data_variables_keep": "unused",
+            "make_primary_beam_taylor": "unused",
+            "input_checked": "read",
+        },
+        "residual_update": {
+            "model_uv_xds": "unused",
+            "model_xds": "unused",
+            "primary_beam_xds": "unused",
+            "processing_set_data_group_name": "as ms_data_group_in_name",
+            "instrument_polarization_basis": "unused",
+            "image_data_variables_keep": "unused",
+            "visibility_memory_mode": "unused",
+            "observed_visibility_grid_xds": "unused",
+            "image_data_group_in_name": "unused",
+            "input_checked": "read",
+        },
+        "prepare_combine": {
+            "gridder": "read",
+            "primary_beam_xds": "unused",
+            "single_precision_image": "read",
+            "visibility_memory_mode": "unused",
+            "is_first_cycle": "unused",
+            "primary_beam_limit": "unused",
+            "imager_params": "unused",
+            "setup_products": "read",
+        },
+        "additive_variables": {
+            "gridder": "unused",
+            "is_first_cycle": "read",
+            "restore": "unused",
+            "imager_params": "unused",
+        },
+        "combine": {
+            "config": "read",
+            "static_xds": "unused",
+            "initialize_static_products": "read",
+        },
+        "static_products": {
+            "img_xds": "unused",
+            "config": "unused",
+            "static_image_variable_names": "read",
+        },
+        "fit_primary_beam_taylor": {"input_data": "unused", "input_params": "unused"},
+        "prepare_model_uv": {
+            "model_xds": "unused",
+            "input_params": "unused",
+            "input_checked": "unused",
+        },
+        "imaging_conclude": {
+            "primary_beam_key": "unused",
+            "deconvolver": "unused",
+            "input_checked": "read",
+        },
+        "model_update": {
+            "image_data_group_out_name": "unused",
+            "input_checked": "read",
+            "product_config": "unused",
+            "hessian_cache": "unused",
+            "setup_products": "read",
+        },
+        "install_model": {"model_xds": "as sky_xds"},
     },
 }
 
@@ -618,13 +723,24 @@ UNDECONVOLVED = f"{IMAGING}.residual_update.make_undeconvolved_image"
 RESIDUAL_GRID = f"{IMAGING}.residual_update.make_residual_visibility_grid"
 RESIDUAL_UPDATE = f"{IMAGING}.residual_update.residual_update"
 MODEL_UPDATE = f"{IMAGING}.model_update.model_update"
+UPDATE_TAYLOR_SKY = f"{IMAGING}.model_update.update_taylor_sky"
 RESTORE = f"{IMAGING}.imaging_conclude.restore"
 POLARIZATION_TO_NORTH = f"{IMAGING}.imaging_conclude.polarization_to_north"
 UTILS = f"{IMAGING}.utils"
 CONTINUUM_BASE = f"{IMAGING}.imager_continuum_base"
 TAYLOR_PLANES = f"{IMAGING}.utils.taylor_planes"
+UV_GRID = f"{IMAGING}.utils.uv_grid_coverage"
 MFS = f"{IMAGING}.imager_continuum_single_field"
 MVC = f"{IMAGING}.imager_continuum_mvc_single_field"
+WIDE_FIELD = f"{IMAGING}.imager_continuum_mvc_wide_field"
+TAYLOR_SETUP = f"{IMAGING}.imaging_setup.taylor_setup_sums"
+TAYLOR_REGIONS = f"{IMAGING}.imaging_setup.taylor_region_functions"
+WIDE_FIELD_PRODUCTS = f"{IMAGING}.imaging_setup.wide_field_products"
+TAYLOR_PREDICTION = f"{IMAGING}.residual_update.predict_taylor_sky"
+TAYLOR_SUMS = f"{IMAGING}.residual_update.taylor_sky_sums"
+TAYLOR_NORMALIZATION = f"{IMAGING}.normalization.taylor_normalization"
+RESTORE_TAYLOR_SKY = f"{IMAGING}.imaging_conclude.restore_taylor_sky"
+RESIDUAL_CHECKS = f"{IMAGING}.config_check.param_check_residual_update"
 CONTINUUM_PRIMARY_BEAM = f"{IMAGING}.primary_beam.continuum_primary_beam"
 AUTO_MASK = "astroviper.processing_functions.image_analysis.make_auto_mask"
 POLARIZATION = (
@@ -988,7 +1104,9 @@ def _continuum_setup(stages):
 
 
 def _continuum_setup_check(psf_df):
-    def check(timing):
+    def check(result):
+        timing, setup_products = _tuple(result, 2)
+        assert setup_products == {}
         T_weights, T_psf, T_primary_beam, n_terms, frequency, calculated, df = timing
         assert (T_weights, n_terms, frequency, calculated) == (0.5, 2, 1.4e9, True)
         assert df is psf_df
@@ -1189,9 +1307,9 @@ def _mvc_imaging_setup(stages):
 
     setup_check = _continuum_setup_check(psf_df)
 
-    def check(timing):
-        setup_check(timing)
-        assert timing[2] == 0.25
+    def check(result):
+        setup_check(result)
+        assert result[0][2] == 0.25
         assert img_xds.BEAM.attrs["continuum_mode"] == "mvc"
 
     overrides = {"img_xds": img_xds, "image_params": image_params}
@@ -1313,6 +1431,168 @@ def _mvc_imaging_conclude(stages):
     )
 
 
+def _wide_field_imaging_setup(stages):
+    psf_df = pd.DataFrame({"T_psf": [0.0]})
+    timing_df = pd.DataFrame({"T_setup": [0.0]})
+    responses = _Token("antenna responses")
+    sums_xds = _Token("sums of the setup")
+    stages.replace(UV_GRID, "uv_grid_of_image", _Token("uv grid"))
+    stages.replace(SETUP, "prepare_continuum_setup", (0.5, True))
+    stages.replace(SETUP, "continuum_setup_timing", timing_df)
+    stages.replace(PSF, "first_correlation", _Token("first correlation"))
+    stages.replace(PSF, "make_point_spread_function_single_field", psf_df)
+    stages.replace(WIDE_FIELD_PRODUCTS, "make_antenna_responses", responses)
+    stages.replace(WEIGHT_MATRIX, "make_weight_sums", _Token("sums of weights"))
+    stages.replace(TAYLOR_SETUP, "add_taylor_setup_sums", None)
+    region_weights = _Token("weights of the regions")
+    stages.replace(TAYLOR_REGIONS, "make_region_weights", region_weights)
+
+    def check(result):
+        returned_df, setup_products = _tuple(result, 2)
+        assert returned_df is timing_df
+        assert list(timing_df) == ["T_setup", "T_wide_field_products"]
+        assert setup_products == {
+            "antenna_responses": responses,
+            "taylor_setup_sums_xds": sums_xds,
+            "region_weights": region_weights,
+        }
+
+    overrides = {
+        "ps_xdt": {},
+        "img_xds": xr.Dataset(
+            coords={"polarization": ["XX", "YY"], "frequency": FREQUENCIES[:1]}
+        ),
+        "image_params": {"n_taylor_terms": 2, "reference_frequency": 1.4e9},
+        "taylor_setup_sums_xds": sums_xds,
+    }
+    return Case(check, overrides, {})
+
+
+def _wide_field_residual_update(stages):
+    _continuum_residual_update(stages)
+    grid_df = pd.DataFrame()
+    stages.replace(UV_GRID, "uv_grid_of_image", _Token("uv grid"))
+    stages.replace(TAYLOR_PREDICTION, "predict_taylor_sky", 0.4)
+    stages.replace(RESIDUAL_VISIBILITIES, "residual_visibilities_to_grid", ("ps", 0.5))
+    stages.replace(CHI_SQUARED, "add_chi_squared", None)
+    stages.replace(TAYLOR_SUMS, "add_sum_of_weights", None)
+    stages.replace(UNDECONVOLVED, "make_undeconvolved_image_single_field", grid_df)
+    normalization = xr.Dataset(
+        coords={"frequency": [1.4e9]}, attrs={"taylor_variable": "frequency"}
+    )
+    overrides = {
+        "ps_xdt": {},
+        "setup_products": {"taylor_normalization_xds": normalization},
+    }
+    return Case(_continuum_residual_update_check(grid_df), overrides, {})
+
+
+def _wide_field_prepare_combine(stages):
+    gridder = SimpleNamespace(
+        make_gcf_xds=stages.recorder(Gridder.make_gcf_xds, _Token("gcf_xds")),
+        uv_to_image=stages.recorder(Gridder.uv_to_image, None),
+    )
+    stages.monkeypatch.setitem(GRIDDERS, DISTINCT["gridder"], gridder)
+    stages.replace(TAYLOR_SUMS, "add_taylor_sky_sums", None)
+
+    def check(T_local_ifft):
+        assert isinstance(T_local_ifft, float)
+
+    products = {"taylor_normalization_xds": _Token("normalization")}
+    overrides = {"image_params": {"fft_padding": 1.3}, "setup_products": products}
+    entries = {"setup_products": ("taylor_normalization_xds",)}
+    return Case(check, overrides, entries)
+
+
+def _continuum_model_update(stages):
+    """The imagers without beam models have their model in the image."""
+    result = _Token("statistics"), _Token("timing")
+    stages.replace(MODEL_UPDATE, "model_update_continuum_single_field", result)
+
+    def check(returned):
+        assert _tuple(returned, 3) == (*result, None)
+
+    return Case(check, {}, {})
+
+
+def _wide_field_model_update(stages):
+    sky_xds, statistics, timing_df = map(_Token, ("sky", "statistics", "timing"))
+    stages.replace(
+        UPDATE_TAYLOR_SKY, "update_taylor_sky", (sky_xds, statistics, timing_df)
+    )
+
+    def check(returned):
+        assert _tuple(returned, 3) == (statistics, timing_df, sky_xds)
+
+    names = ("taylor_normalization_xds", "regions_xds", "read_region")
+    products = {name: _Token(name) for name in names}
+    return Case(check, {"setup_products": products}, {"setup_products": names})
+
+
+def _wide_field_combine(stages, initialize_static_products=True):
+    """The images of the setup, or the residual image of an imaging cycle."""
+    keys = ("primary_beam_limit", "processing_function_threads")
+    config = {
+        "setup_products": {
+            "taylor_normalization_xds": xr.Dataset(
+                {"MEAN_FREQUENCY": ("image_channel", FREQUENCIES)},
+                coords={"frequency": [1.4e9], "taylor_term": [0, 1]},
+            )
+        },
+        "image_data_group_in_name": _Token("image_data_group_name"),
+        "gridder": DISTINCT["gridder"],
+        **{key: DISTINCT[key] for key in keys},
+    }
+    if initialize_static_products:
+        img_xds = xr.Dataset(
+            {
+                "SUM_OF_WEIGHTS": (
+                    ("time", "frequency", "correlation"),
+                    np.ones((1, 2, 2)),
+                )
+            },
+            coords={"polarization": ["I", "V"]},
+        )
+        record = {"largest_rotation_measure": {"0.01": None}}
+        warnings = ["beam models end"]
+        stages.replace(RESIDUAL_CHECKS, "check_spectral_sampling", None)
+        stages.replace(TAYLOR_SETUP, "make_taylor_setup_images", warnings)
+        stages.replace(TAYLOR_NORMALIZATION, "describe_taylor_terms", record)
+    else:
+        img_xds, keys = xr.Dataset(), keys[1:]
+        stages.replace(TAYLOR_NORMALIZATION, "make_taylor_residual", None)
+
+    def check(result):
+        assert result is None
+        if initialize_static_products:
+            assert img_xds.attrs["taylor_terms"] == {**record, "warnings": warnings}
+
+    overrides = {
+        "img_xds": img_xds,
+        "config": config,
+        "initialize_static_products": initialize_static_products,
+    }
+    return Case(check, overrides, {"config": keys})
+
+
+def _wide_field_combine_of_a_cycle(stages):
+    return _wide_field_combine(stages, initialize_static_products=False)
+
+
+def _wide_field_static_products(stages):
+    names = ("SKY",)
+
+    def check(result):
+        image_names, static_names = _tuple(result, 2)
+        assert image_names is names and static_names == ("SKY", "N_TAYLOR_TERMS")
+
+    return Case(check, {"static_image_variable_names": names}, {})
+
+
+def _wide_field_fit_primary_beam_taylor(stages):
+    return Case(_is(None), {}, {})
+
+
 BUILDERS = {
     ("cube_single_field", "imaging_setup"): _cube_imaging_setup,
     ("cube_single_field", "residual_update"): _cube_residual_update,
@@ -1353,12 +1633,29 @@ BUILDERS = {
     ),
     ("continuum_mvc_single_field", "prepare_model_uv"): _mvc_prepare_model_uv,
     ("continuum_mvc_single_field", "imaging_conclude"): _mvc_imaging_conclude,
+    ("continuum_mvc_wide_field", "imaging_setup"): _wide_field_imaging_setup,
+    ("continuum_mvc_wide_field", "residual_update"): _wide_field_residual_update,
+    ("continuum_mvc_wide_field", "prepare_combine"): _wide_field_prepare_combine,
+    ("continuum_mvc_wide_field", "additive_variables"): _additive_variables,
+    ("continuum_mvc_wide_field", "combine"): _wide_field_combine,
+    ("continuum_mvc_wide_field", "static_products"): _wide_field_static_products,
+    ("continuum_mvc_wide_field", "fit_primary_beam_taylor"): (
+        _wide_field_fit_primary_beam_taylor
+    ),
+    ("continuum_mvc_wide_field", "prepare_model_uv"): _mvc_prepare_model_uv,
+    ("continuum_mvc_wide_field", "imaging_conclude"): _passes_on(
+        RESTORE_TAYLOR_SKY, "restore_taylor_sky"
+    ),
 }
 # The methods that the imager of a mosaic inherits.
 for _name in ("auto_mask", "residual_imaging_dict", "imaging_conclude"):
     BUILDERS["cube_mosaic", _name] = BUILDERS["cube_single_field", _name]
-# The methods that ImagerContinuum implements for every continuum imager.
-for _name in ("continuum_single_field", "continuum_mvc_single_field"):
+# The methods that ImagerContinuum implements for the continuum imagers.
+for _name in (
+    "continuum_single_field",
+    "continuum_mvc_single_field",
+    "continuum_mvc_wide_field",
+):
     BUILDERS.update(
         {
             (_name, "auto_mask"): _passes_on(
@@ -1367,9 +1664,7 @@ for _name in ("continuum_single_field", "continuum_mvc_single_field"):
             (_name, "residual_imaging_dict"): _passes_on(
                 CONTINUUM_BASE, "build_continuum_residual_imaging_dict"
             ),
-            (_name, "model_update"): _passes_on(
-                MODEL_UPDATE, "model_update_continuum_single_field"
-            ),
+            (_name, "model_update"): _continuum_model_update,
             (_name, "accumulate_model"): _passes_on(
                 CONTINUUM_BASE, "accumulate_continuum_model"
             ),
@@ -1378,6 +1673,21 @@ for _name in ("continuum_single_field", "continuum_mvc_single_field"):
             ),
         }
     )
+# The imager with beam models has its own.
+BUILDERS.update(
+    {
+        ("continuum_mvc_wide_field", "auto_mask"): _passes_on(
+            WIDE_FIELD, "make_auto_mask_taylor_terms"
+        ),
+        ("continuum_mvc_wide_field", "residual_imaging_dict"): _passes_on(
+            WIDE_FIELD, "build_continuum_residual_imaging_dict"
+        ),
+        ("continuum_mvc_wide_field", "model_update"): _wide_field_model_update,
+        ("continuum_mvc_wide_field", "install_model"): _changes_in_place(
+            TAYLOR_PREDICTION, "install_taylor_sky"
+        ),
+    }
+)
 
 IMAGER_METHODS = [
     (name, method)
@@ -1403,6 +1713,12 @@ BRANCHES = [
         "imaging_setup",
         _mosaic_imaging_setup_without_regions,
         id="cube_mosaic-imaging_setup-without_regions",
+    ),
+    pytest.param(
+        "continuum_mvc_wide_field",
+        "combine",
+        _wide_field_combine_of_a_cycle,
+        id="continuum_mvc_wide_field-combine-cycle",
     ),
 ]
 
@@ -1439,11 +1755,22 @@ def test_imager_methods_forward_their_arguments_and_return_their_structures(
     for parameter in parameters:
         if not_forwarded.get(parameter) == "unused":
             values[parameter] = _Unused(parameter)
+        elif not_forwarded.get(parameter) == "refused":
+            values[parameter] = None
         elif parameter in case.overrides:
             values[parameter] = case.overrides[parameter]
         else:
             values[parameter] = DISTINCT.get(parameter, _Token(parameter))
 
+    # A method that several imagers inherit does not know which one it is.
+    imager = f"imager '{name}'" if method in vars(IMAGERS[name]) else "imager"
+    for parameter, how in not_forwarded.items():
+        if how == "refused":
+            with pytest.raises(
+                ValueError, match=f"{imager} has no beam models: {parameter} must be"
+            ):
+                function(**{**values, parameter: _Unused(parameter)})
+    assert stages.calls == []
     case.check(function(**values))
 
     assert stages.not_called == []
@@ -1454,6 +1781,8 @@ def test_imager_methods_forward_their_arguments_and_return_their_structures(
 
     for parameter, value in values.items():
         how = not_forwarded.get(parameter, "forwarded")
+        if how == "refused":
+            continue
         if how == "forwarded":
             assert reached(parameter, value), parameter
             continue

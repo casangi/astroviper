@@ -1,6 +1,9 @@
 import numpy as np
 import xarray as xr
 
+from astroviper.processing_functions.imaging.utils.taylor_planes import (
+    taylor_variable,
+)
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
@@ -635,7 +638,7 @@ def add_taylor_grid_single_field(
                 f"polarization) with the {frequency.size} channels of the measurement "
                 f"set; received shape {weights[name].shape}."
             )
-        offset = (frequency - reference_frequency) / reference_frequency
+        offset = taylor_variable(frequency, reference_frequency)
         taylor_factor[name] = np.stack([offset**term for term in range(n_planes)])
         time_map[name] = get_time_map(img_xds, ms_xdt)
         # The image has one frequency.

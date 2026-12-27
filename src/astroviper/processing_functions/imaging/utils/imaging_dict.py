@@ -76,6 +76,14 @@ CHI_SQUARED_FIELDS = ("chi_squared", "n_valid", "chi_squared_kept")
 # Seconds of the residual update a cycle starts with and of its model update.
 CYCLE_TIMING_FIELDS = ("t_residual_update", "t_model_update")
 
+# What a model update of all Taylor terms together adds. The first two have a value for
+# each term, as model_flux and its parts then have.
+TAYLOR_TERM_FIELDS = (
+    "peakres_taylor_terms",  # Largest absolute value of each term in the mask (Jy)
+    "start_peakres_taylor_terms",  # The same at the start of each cycle (Jy)
+    "n_component_pixels",  # Pixels of the model that hold a component
+)
+
 # Fields that accumulate as lists (per-cycle measurements). The residual
 # statistics (RESIDUAL_STATISTICS) are those of the residual each model
 # update leaves and of the residual of the closing stop test, and with the
@@ -103,6 +111,7 @@ FIELD_ACCUM = {
     *MODEL_FLUX_SIGN_FIELDS,
     *CHI_SQUARED_FIELDS,
     *CYCLE_TIMING_FIELDS,
+    *TAYLOR_TERM_FIELDS,
 }
 
 # Fields that remain single values (constant parameters)

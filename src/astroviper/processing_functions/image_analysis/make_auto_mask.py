@@ -345,6 +345,7 @@ def _update_plane_mask(
     params,
     stokes,
     fft_backend="scipy",
+    peak=None,
 ):
     """The mask of one plane after one residual update.
 
@@ -371,6 +372,9 @@ def _update_plane_mask(
         Stokes parameter of the plane.
     fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library of the smoothing.
+    peak : float, optional
+        The peak whose sidelobes the mask has to leave out; ``None`` for that of the
+        plane.
 
     Returns
     -------
@@ -394,11 +398,13 @@ def _update_plane_mask(
     location, noise = _location_and_noise(
         plane, support, previous_mask, params["fast_noise"]
     )
-    mask_level, grow_level, negative_level, noise_sets_level = _plane_levels(
-        max(
+    if peak is None:
+        peak = max(
             float(plane.max(where=support, initial=-np.inf)),
             -float(plane.min(where=support, initial=np.inf)),
-        ),
+        )
+    mask_level, grow_level, negative_level, noise_sets_level = _plane_levels(
+        peak,
         sidelobe,
         noise,
         params,
@@ -480,6 +486,7 @@ def make_auto_mask(
     image_data_group_out_modified=None,
     fft_backend="scipy",
     *,
+    peak=None,
     planes_without_model=None,
     input_checked: bool = False,
 ):
@@ -547,6 +554,11 @@ def make_auto_mask(
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
+    peak : numpy.ndarray, optional
+        ``(time, frequency, polarization)`` the peak residual that the sidelobe level of
+        each plane refers to, in Jy/beam. ``None`` takes the largest absolute value of the
+        plane inside ``primary_beam_limit``. The Taylor terms of a continuum image need one
+        value for all: a source that is strong in one term has sidelobes in the others.
     planes_without_model : numpy.ndarray, optional
         ``(time, frequency, polarization)`` bool, planes that wait with an empty model
         until a brighter polarization plane is cleaned further. The response of the
@@ -647,6 +659,7 @@ def make_auto_mask(
                 params,
                 stokes[index[2]],
                 fft_backend,
+                None if peak is None else float(peak[index]),
             )
             planes_stopped[index] = stop and not planes_without_model[index]
 

@@ -1,0 +1,433 @@
+"""The small field over a wide band, and the continuum imager with beam models step by step.
+
+The sources of :mod:`.exact_small_field` get Taylor terms: ``S(nu) = sum_t S_t x**t`` with
+``x = nu / REFERENCE_FREQUENCY - 1`` or its logarithm. The antennas have beams that shrink with
+the frequency, with squint and leakage, and their own pointing errors.
+
+:func:`prepare` and :func:`update_residual` call the processing functions as a graph does: one
+image channel after the other, in one task or more. :func:`clean` runs whole imaging cycles,
+for which :data:`WIDE_FIELD` has room for sources beside each other out to the edge of the
+beams.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import xarray as xr
+
+from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+from astroviper.processing_functions.imaging.imaging_conclude.restore_taylor_sky import (
+    restore_taylor_sky,
+)
+from astroviper.processing_functions.imaging.imaging_setup.fit_point_spread_function_continuum import (
+    point_spread_function_gaussian_fit_continuum,
+)
+from astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions import (
+    make_regions,
+)
+from astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions import (
+    install_taylor_regions,
+    largest_side_lobe_of_terms,
+    make_taylor_region_functions,
+)
+from astroviper.processing_functions.imaging.model_update_continuum_wide_field import (
+    model_update_continuum_wide_field,
+)
+from astroviper.processing_functions.imaging.normalization.taylor_normalization import (
+    make_taylor_normalization,
+    turn_taylor_residual,
+)
+from astroviper.processing_functions.imaging.residual_update.taylor_sky_sums import (
+    make_taylor_sums,
+)
+from astroviper.processing_functions.imaging.residual_update_continuum_wide_field import (
+    continuum_wide_field_setup,
+    residual_update_continuum_wide_field,
+)
+from astroviper.processing_functions.imaging.utils.clean_mask import install_clean_mask
+from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+    calculate_frequency_boundaries,
+)
+from tests.unit.processing_functions.imaging import exact_small_field as field
+
+REFERENCE_FREQUENCY = 3.0e9
+IMAGER = IMAGERS["continuum_mvc_wide_field"]
+# The data channels of each image channel, which has their mean frequency.
+GROUPS = ((2.1e9, 2.13e9, 2.16e9), (2.95e9, 3.0e9), (3.8e9, 3.9e9))
+DATA_FREQUENCY = tuple(nu for group in GROUPS for nu in group)
+IMAGE_FREQUENCY = tuple(np.mean(group) for group in GROUPS)
+# Pixel, and for each Taylor term Stokes I, Q, U and V in Jy.
+SOURCES = (
+    ((21, 38), ((1.0, 0.1, -0.06, 0.02), (-0.7, 0.05, 0.1, 0.0))),
+    ((31, 15), ((0.5, -0.04, 0.1, -0.03), (0.3, 0.02, -0.05, 0.02))),
+    ((9, 26), ((0.4, 0.0, 0.0, 0.0), (-0.4, 0.03, 0.0, 0.0))),
+)
+
+# The field for whole imaging cycles: 38 x 32 arcmin and 2 to 4 GHz, one data channel in each
+# image channel.
+WIDE_FIELD = {"image_size": (96, 80), "cell": 0.4 * field.ARCMIN}
+WIDE_BAND = tuple(np.linspace(2.05e9, 3.95e9, 8))
+CYCLE_CONTROLS = {
+    "max_iter": 1000000,
+    "max_cycles": 12,
+    "threshold": 0.0,
+    "gain": 0.1,
+    "psf_sidelobe_factor": 1.0,
+    "min_psf_fraction": 0.5,
+    "max_psf_fraction": 0.8,
+    "max_iter_per_cycle": -1,
+    # Without a threshold it is not the default. These data have no noise.
+    "refinement_fraction": 0.1,
+}
+
+
+def scaling_beam_model(seed):
+    """Plain form of an antenna of 25 m, for :data:`WIDE_BAND`, whose beam, squint and leakage
+    scale with the wavelength and are like those of the VLA: its receptors look 0.03 lambda
+    / D to opposite sides of the axis, and the leakage is a few per cent at half power."""
+    model = field.beam_model(seed)
+    # The first terms are 1, the two slopes, and the quadratic ones.
+    assert model["index"][:6].tolist() == [0, 1, 2, 3, 4, 5]
+    coefficients = np.zeros_like(model["coefficients"])
+    turn = np.exp(1j * seed)
+    for receptor, sign in enumerate((1, -1)):
+        own = coefficients[:, :, receptor, receptor]
+        own[..., 0] = 1.0
+        own[..., 1:3] = -0.047j * sign * np.array([turn.imag, turn.real])
+        leakage = coefficients[:, :, receptor, 1 - receptor]
+        leakage[..., [1, 2, 3, 5]] = turn * np.array(
+            [0.04j, 0.03 * sign, -0.05, 0.05j * sign]
+        )
+    return {
+        **model,
+        "frequency": np.array([2.0e9, 3.0e9, 4.0e9]),
+        "coefficients": coefficients,
+        "radius": np.full_like(model["radius"], 12.5),
+        "axis_ratio": np.ones_like(model["axis_ratio"]),
+    }
+
+
+SCALING_BEAM_MODELS = [scaling_beam_model(1), scaling_beam_model(2)]
+
+
+def taylor_variable(frequency, name="frequency"):
+    """The variable ``x`` of the Taylor terms."""
+    ratio = np.asarray(frequency) / REFERENCE_FREQUENCY
+    return np.log(ratio) if name == "log_frequency" else ratio - 1.0
+
+
+def observe(frequency, sources=SOURCES, basis="circular", name="frequency", **options):
+    """A Measurement Set with the exact visibilities of sources with Taylor terms.
+
+    Q and U of ``sources`` are relative to the axis ``m`` of the image, as in the model of
+    the imager. ``options`` are those of :func:`.exact_small_field.observe`.
+    """
+    geometry = {name: options[name] for name in WIDE_FIELD if name in options}
+    axis_m = field.angle_of_axis_m(
+        options.get("center", field.CENTER),
+        pixels=tuple(pixel for pixel, _ in sources),
+        **geometry,
+    )
+
+    def at(x):
+        for pixel, terms in sources:
+            i, q, u, v = np.polynomial.polynomial.polyval(x, np.array(terms))
+            linear = (q + 1j * u) * np.exp(2j * axis_m[pixel])
+            yield pixel, (i, linear.real, linear.imag, v)
+
+    ms_xdt = field.observe(basis, frequency=tuple(frequency), sources=(), **options)
+    for channel, x in enumerate(taylor_variable(frequency, name)):
+        of_channel = field.observe(
+            basis, frequency=(frequency[channel],), sources=tuple(at(x)), **options
+        )
+        ms_xdt.VISIBILITY.values[:, :, channel] = of_channel.VISIBILITY.values[:, :, 0]
+    return ms_xdt
+
+
+def image_params(
+    n_taylor_terms,
+    image_frequency,
+    center=field.CENTER,
+    image_size=tuple(field.IMAGE_SIZE),
+    cell=field.CELL,
+    **options,
+):
+    """The parameters of the continuum image."""
+    return {
+        "image_size": list(image_size),
+        "cell_size": np.array([-cell, cell]),
+        "phase_direction": np.array(center),
+        "polarization_coords": list("IQUV"),
+        "frequency_coords": np.asarray(image_frequency),
+        "time_coords": [0],
+        "fft_padding": 1.2,
+        "n_taylor_terms": n_taylor_terms,
+        "reference_frequency": REFERENCE_FREQUENCY,
+        **options,
+    }
+
+
+def channels_of(measurement_sets, params, image_channel):
+    """``{name: node}`` with the data of an image channel, and its empty image."""
+    frequency = params["frequency_coords"]
+    boundaries = calculate_frequency_boundaries(frequency)
+    ps_xdt = {}
+    for number, ms_xdt in enumerate(measurement_sets):
+        nearest = np.abs(ms_xdt.frequency.values[:, None] - frequency).argmin(axis=1)
+        if np.any(nearest == image_channel):
+            ps_xdt[f"ms_{number}"] = ms_xdt.isel(frequency=nearest == image_channel)
+    img_xds = field.empty_image(
+        measurement_sets[0].polarization.values,
+        tuple(params["phase_direction"]),
+        (frequency[image_channel],),
+        image_size=params["image_size"],
+        cell=params["cell_size"][1],
+    )
+    img_xds.frequency.attrs["frequency_boundaries"] = boundaries
+    return ps_xdt, img_xds
+
+
+def prepare(
+    measurement_sets,
+    params,
+    basis="circular",
+    n_tasks=1,
+    beam_models=None,
+    beam_params=None,
+    weighting=None,
+    single_precision_image=False,
+    primary_beam_limit=0.05,
+    gridder="direct_fourier_transform",
+    psf_region_size=None,
+    **options,
+):
+    """The setup of all image channels, and the products of the whole band.
+
+    Returns the image with its products that do not change, and what
+    :func:`update_residual` takes. With ``psf_region_size`` each region of the image has its
+    own point spread functions.
+    """
+    if beam_models is None:
+        beam_models = [
+            field.beam_dataset(model, basis, np.inf) for model in field.BEAM_MODELS
+        ]
+    tasks = np.array_split(np.arange(len(params["frequency_coords"])), n_tasks)
+    sums, channels, region_weights = [], [], {}
+    for task in tasks:
+        sums_xds = None
+        for image_channel in task:
+            ps_xdt, img_xds = channels_of(measurement_sets, params, image_channel)
+            _, products = continuum_wide_field_setup(
+                ps_xdt,
+                img_xds,
+                params,
+                weighting or {"weighting": "natural"},
+                beam_models,
+                beam_params,
+                taylor_setup_sums_xds=sums_xds,
+                cycle_control_params={
+                    "primary_beam_limit": primary_beam_limit,
+                    "psf_region_size": psf_region_size,
+                },
+                processing_set_data_group_name="base",
+                single_precision_image=single_precision_image,
+                gridder=gridder,
+                **options,
+            )
+            sums_xds = products["taylor_setup_sums_xds"]
+            channels.append((ps_xdt, products["antenna_responses"]))
+            for name, of_data in (products["region_weights"] or {}).items():
+                region_weights[image_channel, name] = of_data
+        sums.append(sums_xds)
+    img_xds = add_up(sums, IMAGER.additive_variables(gridder, True, False, {}))
+    taylor_normalization_xds = make_taylor_normalization(img_xds)
+    config = {
+        "setup_products": {"taylor_normalization_xds": taylor_normalization_xds},
+        "image_data_group_in_name": "residual",
+        "processing_function_threads": 1,
+        "primary_beam_limit": primary_beam_limit,
+        "gridder": gridder,
+    }
+    IMAGER.combine(img_xds, config, {}, initialize_static_products=True)
+    if psf_region_size is not None:
+        config["setup_products"] |= make_functions_of_regions(
+            img_xds,
+            taylor_normalization_xds,
+            region_weights,
+            psf_region_size,
+            primary_beam_limit,
+        )
+    return img_xds, {
+        "config": config,
+        "channels": channels,
+        "tasks": tasks,
+        "params": params,
+        "options": {
+            "single_precision_image": single_precision_image,
+            "gridder": gridder,
+            **options,
+        },
+    }
+
+
+def make_functions_of_regions(
+    img_xds,
+    taylor_normalization_xds,
+    region_weights,
+    psf_region_size,
+    primary_beam_limit,
+):
+    """The regions of an image and their functions, as a model update takes them. Also fits
+    the clean beam."""
+    point_spread_function_gaussian_fit_continuum(img_xds)
+    regions_xds = make_regions(
+        img_xds, psf_region_size, primary_beam_limit, taylor_normalization_xds
+    )
+    functions = [
+        make_taylor_region_functions(
+            region_weights, regions_xds, region, taylor_normalization_xds, img_xds
+        )
+        for region in range(regions_xds.sizes["region"])
+    ]
+    cell = [np.diff(img_xds[axis].values[:2]).item() for axis in ("l", "m")]
+    install_taylor_regions(
+        img_xds,
+        regions_xds,
+        psf_region_size,
+        [len(factor) for _, factor in functions],
+        [largest_side_lobe_of_terms(*of_region, cell) for of_region in functions],
+    )
+    return {"regions_xds": regions_xds, "read_region": functions.__getitem__}
+
+
+def add_up(sums, names):
+    """The sums of the tasks, added as the reduction of a graph adds them."""
+    total = sums[0]
+    for other in sums[1:]:
+        for name in names:
+            total[name].values[...] += other[name].values
+    return total
+
+
+def update_residual(prepared, sky_xds=None):
+    """The sums of a residual update over all image channels."""
+    params, config = prepared["params"], prepared["config"]
+    normalization = config["setup_products"]["taylor_normalization_xds"]
+    single = prepared["options"]["single_precision_image"]
+    sums = []
+    for task in prepared["tasks"]:
+        sums_xds = None
+        for image_channel in task:
+            ps_xdt, antenna_responses = prepared["channels"][image_channel]
+            _, img_xds = channels_of(list(ps_xdt.values()), params, image_channel)
+            if sums_xds is None:
+                sums_xds = make_taylor_sums(img_xds, normalization, single)
+            residual_update_continuum_wide_field(
+                ps_xdt,
+                img_xds,
+                sums_xds,
+                params,
+                {
+                    "antenna_responses": antenna_responses,
+                    "taylor_normalization_xds": normalization,
+                },
+                sky_xds,
+                processing_set_data_group_name="base",
+                **prepared["options"],
+            )
+        sums.append(sums_xds)
+    names = IMAGER.additive_variables(prepared["options"]["gridder"], False, False, {})
+    return add_up(sums, names)
+
+
+def add_residual(img_xds, prepared, sky_xds=None):
+    """The residual update of a sky model, up to ``SKY_RESIDUAL`` in ``img_xds``."""
+    sums_xds = update_residual(prepared, sky_xds)
+    for name in sums_xds.data_vars:
+        img_xds[name] = sums_xds[name]
+    IMAGER.combine(img_xds, prepared["config"], {}, initialize_static_products=False)
+
+
+def clean(img_xds, prepared, cycle_controls=None, clean_mask=None, **options):
+    """Whole imaging cycles, in the order of the graph of the application.
+
+    ``img_xds`` and ``prepared`` are those of :func:`prepare` with the fit of the beam
+    (``point_spread_function_gaussian_fit_continuum``), and ``options`` are arguments of
+    ``model_update_continuum_wide_field``. Returns the last sky model, which belongs to the
+    residual in ``img_xds``, and what the last model update has returned.
+    """
+    setup_products = prepared["config"]["setup_products"]
+    normalization = setup_products["taylor_normalization_xds"]
+    result = dict.fromkeys(
+        ["sky_xds", "cycle_control_state", "imaging_dict", "auto_mask_state"]
+    )
+    while True:
+        add_residual(img_xds, prepared, result["sky_xds"])
+        if clean_mask is not None:
+            install_clean_mask(img_xds, clean_mask)
+        turn_taylor_residual(img_xds, normalization, True)
+        result = model_update_continuum_wide_field(
+            img_xds,
+            setup_products,
+            result["sky_xds"],
+            {**CYCLE_CONTROLS, **(cycle_controls or {})},
+            result["cycle_control_state"],
+            result["imaging_dict"],
+            auto_mask_state=result["auto_mask_state"],
+            **options,
+        )
+        if result["stopcode"].imaging != 0:
+            break
+    turn_taylor_residual(img_xds, normalization, False)
+    return result["sky_xds"], result
+
+
+def restored_terms(img_xds, prepared, sky_xds):
+    """The restored Taylor terms ``[taylor_term, polarization, l, m]``, in Jy/beam before the
+    correction for the primary beam."""
+    img_xds = img_xds.copy()
+    img_xds.attrs = {**img_xds.attrs}
+    IMAGER.install_model(img_xds, sky_xds)
+    restore_taylor_sky(img_xds, prepared["config"]["setup_products"])
+    return img_xds[img_xds.attrs["data_groups"]["restored"]["sky"]].values[0]
+
+
+def errors_of_terms(img_xds, prepared, sky_xds, sources):
+    """The largest error of the restored terms where the primary beam is above 0.1.
+
+    ``[taylor_term, polarization]``, as a part of the brightest apparent source. The truth is
+    the sky of ``sources`` with the same clean beam.
+    """
+    primary_beam = img_xds.PRIMARY_BEAM.values[0, 0, 0]
+    found = restored_terms(img_xds, prepared, sky_xds)
+    without_residual = img_xds.copy()
+    residual = img_xds.SKY_RESIDUAL
+    without_residual["SKY_RESIDUAL"] = residual.copy(data=np.zeros_like(residual))
+    truth = restored_terms(without_residual, prepared, sky(img_xds, sources))
+    error = np.abs(found - truth)[..., primary_beam > 0.1].max(axis=-1)
+    return error / brightest_source(primary_beam, sources)
+
+
+def brightest_source(primary_beam, sources):
+    """The largest flux density at the reference frequency times the primary beam (Jy)."""
+    return max(primary_beam[pixel] * terms[0][0] for pixel, terms in sources)
+
+
+def sky(img_xds, sources=SOURCES):
+    """The sky of :func:`observe` in the pixels of an image."""
+    terms = np.array([terms for _, terms in sources], dtype=np.float64)
+    i_l, i_m = np.array([pixel for pixel, _ in sources], dtype=np.int32).T
+    return xr.Dataset(
+        {
+            "L_INDEX": ("pixel", i_l),
+            "M_INDEX": ("pixel", i_m),
+            "SKY": (("pixel", "taylor_term", "polarization"), terms),
+        },
+        coords={
+            "l": img_xds.l,
+            "m": img_xds.m,
+            "taylor_term": np.arange(terms.shape[1]),
+            "polarization": list("IQUV"),
+        },
+        attrs={"coordinate_system_info": img_xds.attrs["coordinate_system_info"]},
+    )

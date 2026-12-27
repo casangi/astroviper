@@ -145,16 +145,53 @@ def test_which_sources_are_point_sources(width, is_point_source):
 )
 def test_a_component_beside_its_source(offset, is_at_centre, flux_of_component, n_term):
     """The source is 0.4 pixels away at most. What the component has taken of its flux
-    already does not change this."""
+    already does not change this, nor how wide a point source is."""
     pixel = (20, 25)
-    residual = _source(np.add(pixel, offset)) - flux_of_component * _source(pixel)
     model = np.zeros(SHAPE)
     model[pixel] = flux_of_component
     of_term = np.array([0.8, -0.6])[:n_term, None, None]
-    found = module.point_source_pixels(
-        of_term * residual, of_term * model, None, 0.1, module.make_ring(BEAM, CELL)
-    )
-    assert found.tolist() == (_flat(pixel) if is_at_centre else [])
+    for width in (1.0, 1.4):
+        beam = BEAM * [width, width, 1.0]
+        residual = _source(np.add(pixel, offset), beam=beam)
+        residual -= flux_of_component * _source(pixel, beam=beam)
+        ring = module.make_ring(BEAM, CELL, width)
+        found = module.point_source_pixels(
+            of_term * residual, of_term * model, None, 0.1, ring
+        )
+        assert found.tolist() == (_flat(pixel) if is_at_centre else [])
+
+
+def test_each_component_is_judged_with_the_width_of_its_source():
+    """In the second half of the image a point source is 1.4 times as wide as the clean beam.
+    Beside a point each half has a source that is as wide as a point is there. The measure
+    takes the width of the residual, and the distance that of the source with its
+    component."""
+    points, wide_sources = ((8, 12), (30, 12)), ((8, 40), (30, 40))
+    residual, model, width = np.zeros((3, *SHAPE))
+    for rows, factor, point, wide_source in zip(
+        (slice(20), slice(20, 40)), (1.0, 1.4), points, wide_sources, strict=True
+    ):
+        beam = BEAM * [factor, factor, 1.0]
+        both = _source(point, beam=beam) + _source(wide_source, (1.0, 1.0), beam=beam)
+        residual[rows] = both[rows]
+        width[rows] = factor
+        model[point] = model[wide_source] = 1.0
+    asked = []
+
+    def ring_of(pixels, sources):
+        asked.append((pixels, sources))
+        return module.make_ring(BEAM, CELL, width.flat[pixels])
+
+    for ring, expected in (
+        (ring_of, points),
+        (module.make_ring(BEAM, CELL), points[:1]),
+    ):
+        found = module.point_source_pixels(residual[None], model[None], None, 0.1, ring)
+        assert sorted(found) == _flat(*expected)
+    for (pixels, sources), image in zip(
+        asked[1:], (residual, residual + model), strict=True
+    ):
+        np.testing.assert_array_equal(sources, [image.flat[pixels]])
 
 
 @pytest.mark.parametrize(
@@ -189,7 +226,8 @@ def test_a_component_at_the_edge(pixel, other_end, monkeypatch):
 
 
 def test_which_components_are_cleaned(monkeypatch):
-    """All in the mask, if one of them is above the level, and none without a clean beam."""
+    """All in the mask, if one of them is above the level, and none without a clean beam. The
+    model is an image, or a list, in which a pixel can have no flux."""
     monkeypatch.setattr(module, "SCAN_BLOCK_ELEMENTS", 3 * SHAPE[1])
     pixels = [(20, 25), (12, 43), (30, 8)]
     residual, model = np.zeros((2, 1, *SHAPE))
@@ -199,11 +237,16 @@ def test_which_components_are_cleaned(monkeypatch):
     mask = np.ones(SHAPE, bool)
     mask[pixels[0]] = False
     ring = module.make_ring(BEAM, CELL)
+    places = np.array(_flat(*pixels, (20, 26)))
+    as_list = places, model.reshape(1, -1)[:, places]
 
     def found(threshold, ring=ring, mask=mask):
-        return sorted(
-            module.point_source_pixels(residual, model, mask, threshold, ring)
+        of_image, of_list = (
+            module.point_source_pixels(residual, components, mask, threshold, ring)
+            for components in (model, as_list)
         )
+        np.testing.assert_array_equal(of_image, of_list)
+        return sorted(of_image)
 
     assert found(0.5) == _flat(*pixels[1:])
     assert found(0.8) == []
@@ -479,18 +522,17 @@ def _hogbom(residual, psf, model, codes=None):
 
 
 def _in_levels(clean, residual, model, max_iter=1000):
-    """A model update down to 0.5 and 0.1 Jy, with one beam for all polarizations."""
+    """A model update down to 0.5 and 0.1 Jy, with one beam for all planes."""
     planes = residual.shape[:3]
     return module.model_update_in_levels(
         clean,
-        residual,
-        model,
+        residual[:, :, :, None],
+        model[:, :, :, None],
         None,
         np.full(planes, max_iter),
         np.full(planes, 0.5),
         np.full(planes, 0.1),
-        np.broadcast_to(BEAM, (*planes[:2], 1, 3)),
-        CELL,
+        lambda *plane: module.make_ring(BEAM, CELL),
     )
 
 

@@ -71,6 +71,13 @@ def check_model_update(config, *, mode, require_complete=False):
     deconvolver = config.get("deconvolver")
     image_params = require_mapping("image_params", config.get("image_params", {}))
 
+    # --- Beam models ---
+    # A function behind the application gets the name of the imager instead of them.
+    imager = configured_imager(config, mode=mode)
+    has_beam_models = config.get("beam_models") is not None or (
+        imager is not None and imager.uses_beam_models is True
+    )
+
     # --- Automatic mask ---
     # The two sources of a mask exclude each other, and a misspelled key must not
     # leave a requested setting unused. Keys left out take make_auto_mask's defaults.
@@ -80,7 +87,7 @@ def check_model_update(config, *, mode, require_complete=False):
             raise ValueError("clean_mask and auto_mask_params exclude each other.")
         if (
             config["auto_mask_params"].get("sidelobe_threshold", 0.0) is None
-            and config.get("beam_models") is None
+            and not has_beam_models
         ):
             raise ValueError(
                 "sidelobe_threshold of auto_mask_params can only be None with "
@@ -189,9 +196,7 @@ def check_model_update(config, *, mode, require_complete=False):
     # --- Defaults with beam models ---
     # The imagers fill them in after this check; the configuration does not change.
     controls = complete_cycle_control_params(
-        controls,
-        wide_field=config.get("beam_models") is not None,
-        deconvolver=deconvolver,
+        controls, wide_field=has_beam_models, deconvolver=deconvolver
     )
 
     for name in ("threshold", "threshold_per_cycle"):
@@ -335,7 +340,6 @@ def check_model_update(config, *, mode, require_complete=False):
         raise ValueError("min_psf_fraction must not exceed max_psf_fraction.")
     if controls.get("refinement_fraction") is not None:
         check_refinement_fraction(controls["refinement_fraction"])
-        imager = configured_imager(config, mode=mode)
         if imager is not None and not imager.uses_refinement_fraction:
             raise ValueError(
                 f"refinement_fraction={controls['refinement_fraction']!r} is not used by "
@@ -423,7 +427,7 @@ def check_model_update(config, *, mode, require_complete=False):
         if name in controls:
             check_deconvolver_capability(deconvolver, name, controls[name], mode=mode)
 
-    # --- Regions of a mosaic ---
+    # --- Regions with point spread functions of their own ---
     # The regions follow each other in windows of their own, which have neither the pixels
     # of the image nor one history.
     if controls.get("psf_region_size") is not None:
@@ -436,19 +440,26 @@ def check_model_update(config, *, mode, require_complete=False):
             )
         if "cell_size" in image_params:
             check_region_size(size, float(np.max(np.abs(image_params["cell_size"]))))
-        if mode.field_layout != "mosaic":
+        # The beams of the channels give each place of a continuum image other weights.
+        is_continuum_with_beams = mode.imaging_kind == "continuum" and has_beam_models
+        if mode.field_layout != "mosaic" and not is_continuum_with_beams:
             raise ValueError(
-                f"psf_region_size = {size} rad is only for a mosaic: all sources of one "
-                "field have the same PSF."
+                f"psf_region_size = {size} rad is only for a mosaic, or for a continuum "
+                "image with beam_models: all sources of this image have the same PSF."
             )
+    setup_products = config.get("setup_products") or {}
+    has_regions = (
+        controls.get("region_psf_xds") is not None
+        or setup_products.get("regions_xds") is not None
+    )
     if "cycle_control_params" in config:
-        # They are the default of a mosaic.
-        has_regions = (
-            mode.field_layout == "mosaic"
-            and controls.get("psf_region_size", "default") is not None
+        # They are the default of a mosaic, and of an application with beam models for a
+        # continuum image. A function behind it gets the size that is used.
+        is_default = mode.field_layout == "mosaic" or (
+            mode.imaging_kind == "continuum" and config.get("beam_models") is not None
         )
-    else:
-        has_regions = controls.get("region_psf_xds") is not None
+        size = controls.get("psf_region_size", "default" if is_default else None)
+        has_regions = has_regions or size is not None
     if has_regions:
         whole_image = (None, (-1, -1, -1, -1))
         for name, is_used in (
@@ -458,8 +469,8 @@ def check_model_update(config, *, mode, require_complete=False):
         ):
             if is_used:
                 raise ValueError(
-                    f"{name} = {controls[name]} works with one PSF for the image of a "
-                    "mosaic: set psf_region_size=None."
+                    f"{name} = {controls[name]} works with one PSF for the whole image: "
+                    "set psf_region_size=None."
                 )
 
     # --- Asp scale and normalization controls ---
@@ -612,7 +623,7 @@ def _check_control_shapes(controls, image_params, *, mode):
 
 
 def check_region_size(psf_region_size, cell):
-    """Refuse regions of a mosaic that are smaller than a pixel.
+    """Refuse regions of an image that are smaller than a pixel.
 
     Parameters
     ----------

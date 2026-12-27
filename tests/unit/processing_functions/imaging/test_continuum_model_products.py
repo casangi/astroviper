@@ -73,6 +73,16 @@ def test_invalid_runtime_products_precede_backend_and_mutation(
         np.testing.assert_array_equal(value, original_controls[name])
 
 
+def test_the_level_that_only_the_imager_with_beam_models_reads_is_refused():
+    image = make_runaway_taylor_image()
+    original_image = image.copy(deep=True)
+    with pytest.raises(ValueError, match="refinement_threshold_per_cycle.* one level"):
+        model_update.model_update_continuum_single_field(
+            image, "mtmfs", {"refinement_threshold_per_cycle": 0.1}
+        )
+    xr.testing.assert_equal(image, original_image)
+
+
 def test_shared_product_validation_does_not_load_pixels():
     image = make_runaway_taylor_image()
     products = []

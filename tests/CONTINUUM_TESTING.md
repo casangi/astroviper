@@ -56,6 +56,49 @@ Paths below are relative to `tests/`.
   iterations and agree in model, residual and restored image to 1e-12, and
   the errors against the truth stay within margins of their measured values.
 
+- `unit/processing_functions/imaging/residual_update/test_predict_taylor_sky.py`:
+  the visibilities of 20 pixels with three Taylor terms in I, Q, U and V, seen
+  through different beams, against an interferometer that shares no code with
+  AstroVIPER, for two Measurement Sets with different channels, circular and
+  linear receptors, and the pole in the image.
+- `unit/processing_functions/imaging/normalization/test_taylor_normalization.py`:
+  the Taylor terms in I, Q, U and V of a source, from sums over the channels,
+  against the solution of the equations of all terms and Stokes parameters at
+  each node; with beams that have leakage and squint, steps on the exact
+  residual end at the source; the noise of the terms against draws of the noise
+  of the visibilities. One channel with one term is the image of a cube.
+- `unit/processing_functions/imaging/test_residual_update_continuum_wide_field.py` and
+  `.../imaging_setup/test_taylor_setup_sums.py`: a whole residual update and the setup
+  of the imager with beam models, against direct sums of exact residual visibilities
+  (`exact_small_continuum.py`), for flags on one side of an image channel, two tasks,
+  an image channel without data, three gridders. The primary beam of the band is the
+  part of a source that its first residual shows, and that of a cube for one image
+  channel. For the true sky chi squared is the number of the values.
+- `unit/processing_functions/imaging/imaging_conclude/test_restore_taylor_sky.py`: the
+  restored images of a known sky against its convolution with the clean beam.
+- `unit/processing_functions/imaging/model_update/test_update_taylor_sky.py`: one model
+  update of the imager with beam models. The residual that it leaves is that of before
+  without its components through the point spread functions, and the sky model has these
+  components as Taylor terms of the true sky.
+- `unit/processing_functions/imaging/imaging_setup/test_taylor_region_functions.py`: the
+  point spread functions of a region against the image of a source at its place and 2 arcmin
+  beside it, from exact visibilities, for one field and for several pointings.
+- `unit/processing_functions/imaging/model_update/test_clean_terms_by_regions.py`: the turns
+  of the regions. A source gets the functions of its own region, also beside a border. All
+  Stokes planes have one order and one read of a region, and any number of planes at once
+  gives the same bits.
+- `unit/processing_functions/imaging/test_model_update_continuum_wide_field.py`: whole
+  imaging cycles for five sources from the centre down to 0.08 of the primary beam, with
+  spectra of three terms in I, Q, U and V, and for ten sources in regions with point spread
+  functions of their own. The residual ends below 1e-6 of the brightest source, with one
+  component pixel for each source and the restored terms of the known sky.
+
+  These two skies stand for about 50 others that were measured once. With the point spread
+  functions of the regions all of them ended below 1e-6 after at most 16 updates with boxes
+  about the sources and 20 with the automatic mask, without a component beside a source. With
+  those of the centre alone ten skies with 20 sources ended at 1e-8 to 2e-5 and at 2e-10 to
+  3e-5, seven of the ten with false components.
+
 The component comparisons are within each algorithm configuration. They do
 **not** require MFS and MVC, local and global weighting, or native and CASA
 weighting to produce identical images. They protect equivalence of execution

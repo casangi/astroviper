@@ -1,13 +1,19 @@
 """The residual statistics of a continuum image that cycle control reads."""
 
+import numpy as np
+
 from astroviper.processing_functions.imaging.model_update.continuum_clean_mask import (
     continuum_clean_support,
+)
+from astroviper.processing_functions.imaging.normalization.taylor_normalization import (
+    largest_terms,
+    size_of_terms,
 )
 from astroviper.processing_functions.imaging.utils.taylor_planes import plane_zero
 
 
 def build_continuum_residual_imaging_dict(
-    img_xds, image_data_group_in_name, cycle_control_params
+    img_xds, image_data_group_in_name, cycle_control_params, *, all_terms=False
 ):
     """Present Taylor-zero residual statistics as one plane to cycle control.
 
@@ -30,6 +36,12 @@ def build_continuum_residual_imaging_dict(
         Image data group registering the residual products.
     cycle_control_params : dict
         CLEAN gain, mask/PB support, and optional entropy-stop configuration.
+    all_terms : bool, optional
+        The residual has the orthonormal Taylor terms. Its peaks and statistics are then
+        those of their size
+        (:func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.size_of_terms`),
+        and ``peakres_taylor_terms`` has the largest absolute value of each term inside
+        the clean support. The entropy and the SNR stay those of Taylor term zero.
 
     Returns
     -------
@@ -37,7 +49,6 @@ def build_continuum_residual_imaging_dict(
         One synthetic frequency plane of residual statistics for shared
         cycle control.
     """
-    import numpy as np
     import xarray as xr
 
     from astroviper.processing_functions.image_analysis import (
@@ -63,15 +74,21 @@ def build_continuum_residual_imaging_dict(
     )
     if support is None:
         support = np.ones(residual.shape, dtype=bool)
-    absolute = np.abs(residual.values)
-    sidelobe = plane_zero(
-        img_xds[
-            group.get(
-                "max_sidelobe_point_spread_function",
-                "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
-            )
-        ]
+    if all_terms:
+        terms = img_xds[group["sky"]].transpose("taylor_term", *residual.dims).values
+        measured = absolute = size_of_terms(terms)
+    else:
+        measured = residual.values
+        absolute = np.abs(measured)
+    # A model update cleans all regions down to one level, that of the region with the
+    # largest sidelobe.
+    sidelobe_name = group.get(
+        "max_sidelobe_all_regions",
+        group.get(
+            "max_sidelobe_point_spread_function", "MAX_SIDELOBE_POINT_SPREAD_FUNCTION"
+        ),
     )
+    sidelobe = plane_zero(img_xds[sidelobe_name])
     sidelobe = sidelobe.broadcast_like(residual.isel(l=0, m=0, drop=True))
     sidelobe = sidelobe.transpose("time", "polarization").values
     entropy_residual = residual.expand_dims(frequency=[0], axis=1)
@@ -91,7 +108,7 @@ def build_continuum_residual_imaging_dict(
         flux_bins=entropy_flux_bins,
         max_snr=entropy_max_snr,
     )
-    residual_statistics = imgstats.cube_residual_statistics(residual.values, support)
+    residual_statistics = imgstats.cube_residual_statistics(measured, support)
     statistics = {}
     for tt in range(residual.sizes["time"]):
         for pp in range(residual.sizes["polarization"]):
@@ -111,6 +128,10 @@ def build_continuum_residual_imaging_dict(
                     for field, values in residual_statistics.items()
                 },
             }
+            if all_terms:
+                fields["peakres_taylor_terms"] = largest_terms(
+                    terms[:, tt, pp], selected
+                )
             if cycle_control_params.get("record_iteration_history", False):
                 for field in ITERATION_HISTORY_FIELDS:
                     fields[field] = np.empty(0)

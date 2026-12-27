@@ -16,9 +16,10 @@
 // mask are caller-owned. The kernel never copies them. Residual and model are
 // updated in place; PSF and mask are read-only. No caller pointer is retained
 // after return. For n Taylor terms, s scales and images of N pixels of b bytes
-// it allocates at most (n s + n + max(s, 2)) b N + s N bytes and the PSF patches:
-// the search arrays of a scale hold the bounding box of its mask only, and the
-// spectra are made where they are used and freed there (mtmfs_clean.cpp).
+// it allocates at most (n s + n + max(s, 2)) b N + s N bytes, for one term at least
+// 4.5 b N, and the PSF patches: the search arrays of a scale hold the bounding box
+// of its mask only, and the spectra are made where they are used and freed there
+// (mtmfs_clean.cpp).
 //
 // Layout: row-major (ny, nx), pixel (ix, iy) at iy*nx + ix. Taylor stacks
 // are (nterms, ny, nx); the PSF stack is (2*nterms-1, ny, nx). The spatial
@@ -70,7 +71,8 @@ struct CleanResult {
     // The record of every component (record_iteration_history): the signed
     // peak of the Taylor-0 residual in the mask before it (as the threshold
     // test sees it), the RMS of that residual in the mask after it, its pixel
-    // (row, column), its scale in pixels and its Taylor-0 flux.
+    // (row, column), its scale in pixels and its Taylor-0 flux. With all_terms
+    // the peak, the RMS and peak_residual are those of the size.
     std::vector<double> history_peak, history_rms, history_l, history_m, history_scale,
         history_flux;
 };
@@ -103,13 +105,19 @@ int taylor_hessian(const T* psf, int nterms, int nx, int ny, std::vector<float>&
 //   divergence: the divergence test shared with the other deconvolvers
 //   (plane_stop_test.hpp); stops with kStopDiverged
 //   processing_function_threads: the most threads of each FFT (fft.hpp); a count below 1 runs one
+//   all_terms: the threshold and divergence tests take the size sqrt(R^T H^-1 R) of the residual R
+//   of all Taylor terms at a pixel, the root of its score for scale 0, and not the Taylor-0 residual
+//   update_residual: the residual after the call is that after the components: minus their convolution
+//   with the PSF, which is 0 beyond its end. Without it the residual, and peak_residual, stay those of
+//   the start; this saves about half of the FFTs for a caller that subtracts the components itself
 template <typename T>
 CleanResult<T> clean(T* residual, T* model, const T* psf, const deconvolvers::CleanMask<T>& mask, int nterms,
                      int nx, int ny,
                      const std::vector<float>& scales, float small_scale_bias, int max_iter_per_cycle_updated, T gain,
                      T threshold_per_cycle, T mask_threshold,
                      const deconvolvers::DivergenceControl<T>& divergence, TermStrides strides = {},
-                     bool record_iteration_history = false, int processing_function_threads = 1);
+                     bool record_iteration_history = false, int processing_function_threads = 1,
+                     bool all_terms = false, bool update_residual = true);
 
 // residual[t1] = sum_t2 inverse_hessian[t1, t2] * residual[t2] in place
 // (MultiTermMatrixCleaner::computeprincipalsolution). inverse_hessian is
@@ -127,12 +135,12 @@ extern template CleanResult<float> clean<float>(float*, float*, const float*,
                                                 const deconvolvers::CleanMask<float>&, int, int, int,
                                                 const std::vector<float>&, float, int, float, float, float,
                                                 const deconvolvers::DivergenceControl<float>&, TermStrides, bool,
-                                                int);
+                                                int, bool, bool);
 extern template CleanResult<double> clean<double>(double*, double*, const double*,
                                                 const deconvolvers::CleanMask<double>&, int, int, int,
                                                   const std::vector<float>&, float, int, double, double, double,
                                                   const deconvolvers::DivergenceControl<double>&, TermStrides, bool,
-                                                  int);
+                                                  int, bool, bool);
 extern template void principal_solution<float>(float*, const double*, int, int, int);
 extern template void principal_solution<double>(double*, const double*, int, int, int);
 

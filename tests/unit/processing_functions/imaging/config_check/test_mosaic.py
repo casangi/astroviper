@@ -137,9 +137,13 @@ def test_what_works_with_and_without_the_psfs_of_the_regions():
             with pytest.raises(ValueError, match=f"{name}.*psf_region_size=None"):
                 check_model_update({"deconvolver": "hogbom", **config}, mode=mode)
 
-    one_field = {"cycle_control_params": {"psf_region_size": 1e-3}}
-    with pytest.raises(ValueError, match="psf_region_size = 0.001 rad is only for a m"):
-        check_config(one_field, mode=CUBE_SINGLE_FIELD)
+    for beam_models in (None, [AIRY]):
+        one_field = {
+            "cycle_control_params": {"psf_region_size": 1e-3},
+            "beam_models": beam_models,
+        }
+        with pytest.raises(ValueError, match="psf_region_size = 0.001 rad is only for"):
+            check_model_update(one_field, mode=CUBE_SINGLE_FIELD)
 
 
 @pytest.mark.parametrize(

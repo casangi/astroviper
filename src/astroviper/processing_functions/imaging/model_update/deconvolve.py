@@ -930,6 +930,7 @@ def deconvolve(
         model_update_by_regions,
     )
     from astroviper.processing_functions.imaging.model_update.model_update_levels import (
+        make_ring,
         model_update_in_levels,
     )
 
@@ -979,15 +980,19 @@ def deconvolve(
                 "refinement_threshold_per_cycle needs the clean beam, but the data group "
                 f"{image_data_group_in_name!r} has no {role!r}."
             )
+        beams = img_xds[data_group_in[role]].values
+        cell = [np.diff(img_xds[axis].values[:2]).item() for axis in ("l", "m")]
+        # A plane of a cube has one term.
         results = model_update_in_levels(
             clean,
-            residual_arr,
-            model_arr,
+            residual_arr[:, :, :, None],
+            model_arr[:, :, :, None],
             _mask_in_box(mask_arr, deconvolve_params["clean_box"], residual_arr.shape),
             *limits,
             np.broadcast_to(refinement_threshold, residual_arr.shape[:3]),
-            img_xds[data_group_in[role]].values,
-            [np.diff(img_xds[axis].values[:2]).item() for axis in ("l", "m")],
+            lambda time, channel, polarization: make_ring(
+                beams[time, channel, polarization % beams.shape[2]], cell
+            ),
         )
     n_diverged_windows = results.get("n_diverged_windows")
     if n_diverged_windows is not None and n_diverged_windows.any():

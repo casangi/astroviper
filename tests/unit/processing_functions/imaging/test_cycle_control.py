@@ -76,6 +76,7 @@ from astroviper.processing_functions.imaging.utils.imaging_dict import (
     FIELD_ACCUM,
     FIELD_SINGLE_VALUE,
     ITERATION_HISTORY_FIELDS,
+    TAYLOR_TERM_FIELDS,
     Key,
     add_to_imaging_dict,
     select_from_imaging_dict,
@@ -420,6 +421,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
             "t_residual_update",
             "t_model_update",
             "gridded_model_flux",
+            *TAYLOR_TERM_FIELDS,
         }
         self.assertEqual(FIELD_ACCUM, expected_fields)
 
@@ -1436,6 +1438,28 @@ class TestCheckConvergence(unittest.TestCase):
 
         # Zero mask should win
         self.assertEqual(stopcode.imaging, IMAGING_ZERO_MASK)
+
+    def test_the_description_names_all_reasons(self):
+        """First those that the user can change something about. The code is the largest
+        one of the planes."""
+        controller = make_cycle_control_state(max_iter=9, max_cycles=0, threshold=0.1)
+        ensure_planes(controller, 1, 8, 1)
+        controller["max_iter_remaining"][0, 7] = 0
+        controller["divergence_stopped"][0, 6] = True
+        controller["entropy_stopped"][0, 5] = True
+        planes = [(0.5, 0), (0.5, 0), (0.05, 4), (0.5, 4), (0.5, 4)] + [(0.5, 4)] * 3
+        residual = {}
+        for chan, (peak, masksum) in enumerate(planes):
+            fields = {"peakres": peak, "masksum": masksum}
+            add_to_imaging_dict(residual, fields, time=0, pol=0, chan=chan)
+        stopcode, description = check_convergence(controller, residual)
+        self.assertEqual(
+            description,
+            "All planes stopped: 1 reached max_iter, 2 reached max_cycles, 1 diverged, "
+            "1 passed the maximum of the residual entropy, 1 reached the threshold, "
+            "2 had an empty mask",
+        )
+        self.assertEqual(stopcode.imaging, IMAGING_ENTROPY)
 
     def test_priority_iter_limit_over_threshold(self):
         """Test iteration limit has priority over threshold."""
@@ -2497,7 +2521,9 @@ class TestNoProgressStop(unittest.TestCase):
         self.assertNotEqual(stopcode.imaging, 0)
         self.assertEqual(controller["stop_code_imaging"][0, 0, 0], IMAGING_MAX_ITER)
         self.assertEqual(controller["stop_code_imaging"][0, 0, 1], IMAGING_NO_PROGRESS)
-        self.assertEqual(description, "All planes stopped (mixed reasons)")
+        self.assertEqual(
+            description, "All planes stopped: 1 reached max_iter, 1 made no progress"
+        )
 
     def test_one_model_update_without_iterations_is_tolerated(self):
         from astroviper.processing_functions.imaging.utils.cycle_control import (
@@ -4246,6 +4272,7 @@ def test_defaults_with_beam_models():
         ("asp", "refinement_fraction"),
         ("hogbom", "asp_residual_component_positive_only"),
         ("hogbom_many_threads", "asp_residual_component_positive_only"),
+        ("mtmfs", "asp_residual_component_positive_only"),
     ):
         for threshold in (1e-3, 0):
             params = given | {"threshold": threshold}

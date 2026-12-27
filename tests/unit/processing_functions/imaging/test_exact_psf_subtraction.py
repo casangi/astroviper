@@ -268,9 +268,10 @@ def test_one_uv_grid_when_the_correlation_weights_are_equal(
         grids.append(psf_xds["UV_SAMPLING"].sizes["polarization"])
 
     monkeypatch.setattr(make_visibility_grid, "add_grid_single_field", spy)
-    # the measurement sets as a dict, as the node task hands them over
+    # the measurement sets as a dict, as the node task hands them over, here with
+    # another order of the correlations than the image
     psf, _ = mpsf.make_subtraction_point_spread_function_single_field(
-        dict(ps_xdt.items()),
+        {name: ms_xdt.isel(polarization=[1, 0]) for name, ms_xdt in ps_xdt.items()},
         img_xds,
         IMAGE_PARAMS,
         ["XX", "YY"],

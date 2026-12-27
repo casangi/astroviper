@@ -24,7 +24,8 @@ def _leaf(task_id):
                 "n_taylor_terms": 2,
                 "n_psf_taylor_terms": 3,
                 "reference_frequency": 100.0,
-            }
+            },
+            "taylor_terms": {"taylor_variable": "frequency"},
         },
     )
     image.VISIBILITY.values.flags.writeable = False
@@ -73,16 +74,17 @@ def test_reduction_accumulates_without_out_of_place_xarray_addition(monkeypatch)
 
 
 @pytest.mark.parametrize(
-    ("key", "value"),
+    ("record", "key", "value"),
     [
-        ("n_taylor_terms", 3),
-        ("n_psf_taylor_terms", 5),
-        ("reference_frequency", 101.0),
+        ("continuum_imaging", "n_taylor_terms", 3),
+        ("continuum_imaging", "n_psf_taylor_terms", 5),
+        ("continuum_imaging", "reference_frequency", 101.0),
+        ("taylor_terms", "taylor_variable", "log_frequency"),
     ],
 )
-def test_reduction_rejects_incompatible_taylor_definitions(key, value):
+def test_reduction_rejects_incompatible_taylor_definitions(record, key, value):
     leaves = [_leaf(0), _leaf(1)]
-    leaves[1]["image"].attrs["continuum_imaging"][key] = value
+    leaves[1]["image"].attrs[record][key] = value
     with pytest.raises(ValueError, match="metadata mismatch|same reference frequency"):
         combine_continuum_chunks(leaves, PARAMS)
 

@@ -38,7 +38,7 @@ class _ImagerContinuumMosaic(ImagerContinuumMvcSingleField):
             "cube_single_field",
             "continuum",
             "imager must be one of ('continuum_single_field', "
-            "'continuum_mvc_single_field').",
+            "'continuum_mvc_single_field', 'continuum_mvc_wide_field').",
         ),
     ],
 )

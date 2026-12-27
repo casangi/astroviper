@@ -5,6 +5,9 @@ import toolviper.utils.logger as logger
 from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 from astroviper.processing_functions import fft
+from astroviper.processing_functions.imaging.utils.taylor_planes import (
+    taylor_variable,
+)
 from astroviper.utils.param_docs import shares_param_docs
 
 
@@ -333,7 +336,7 @@ def check_gaussian_spatial_hessian(
     sigma = fwhm / np.sqrt(8 * np.log(2))
     areas = (sigma / sigma.max()) ** 2
     q = weights / weights.max()
-    x = (frequencies - reference_frequency) / reference_frequency
+    x = taylor_variable(frequencies, reference_frequency)
 
     # Sample the image's half-Fourier grid, at most 33 coordinates per axis.
     # This is a cheap spatial approximation, not an exhaustive certification;

@@ -196,6 +196,7 @@ def observe(
     vertical_spread=0.1,
     phase_center=None,
     image_size=IMAGE_SIZE,
+    cell=CELL,
     longest_hour_angle=1.1,
     time=None,
     scan_rate=None,
@@ -207,10 +208,11 @@ def observe(
     others. The baselines are those of antennas on the ground, 20 to 370 m long, and no two
     weights are equal. ``pointing_error`` is the rms (rad) along each axis. The verticals of
     the antennas are up to ``vertical_spread`` (rad) from that of the array in each
-    coordinate: 0.1 is an array of 1300 km. ``center`` is the centre of the image, whose
-    pixels have the sources, and ``phase_center`` ``[n_time, 2]`` (rad) that of each time, by
-    default the same. ``longest_hour_angle`` (rad) is that of the first and of the last time,
-    at the latitude 0.6.
+    coordinate: 0.1 is an array of 1300 km. ``center`` is the centre of the image of
+    ``image_size`` pixels of the size ``cell`` (rad) that have the sources, and
+    ``phase_center`` ``[n_time, 2]`` (rad) is that of each time, by default the same.
+    ``longest_hour_angle`` (rad) is that of the first and of the last time, at the latitude
+    0.6.
 
     By default the array is at rest. With ``time`` ``[n_time]`` (unix seconds, UTC) it has the
     velocity of the VLA at these times, and the frequencies are those that it measures.
@@ -279,8 +281,12 @@ def observe(
         antenna2,
         frequency,
         basis == "circular",
-        np.array([TO_CORRELATIONS[basis] @ stokes for _, stokes in sources]),
-        np.array([source_ra_dec(center, pixel, image_size) for pixel, _ in sources]),
+        # The shapes are right without sources, too. Then the visibilities are 0.
+        np.reshape([TO_CORRELATIONS[basis] @ stokes for _, stokes in sources], (-1, 4)),
+        np.reshape(
+            [source_ra_dec(center, pixel, image_size, cell) for pixel, _ in sources],
+            (-1, 2),
+        ),
         models=models,
         **geometry,
         **effects,
@@ -566,27 +572,29 @@ def write_measurement_set(
     group["FLAG"][:] = flag
 
 
-def source_ra_dec(center, pixel, image_size=IMAGE_SIZE):
+def source_ra_dec(center, pixel, image_size=IMAGE_SIZE, cell=CELL):
     """Right ascension and declination (rad) of the centre of a pixel of the image."""
     direction = exact.unit_vector(center)
     north, east = exact.north_and_east(direction)
-    l = -(pixel[0] - image_size[0] // 2) * CELL  # noqa: E741
-    m = (pixel[1] - image_size[1] // 2) * CELL
+    l = -(pixel[0] - image_size[0] // 2) * cell  # noqa: E741
+    m = (pixel[1] - image_size[1] // 2) * cell
     x, y, z = l * east + m * north + np.sqrt(1.0 - l**2 - m**2) * direction
-    return np.array([np.arctan2(y, x), np.arcsin(z)])
+    # The arc sine would lose digits near the pole.
+    return np.array([np.arctan2(y, x), np.arctan2(z, np.hypot(x, y))])
 
 
 @cache
-def angle_of_axis_m(center, image_size=tuple(IMAGE_SIZE)):
-    """Position angle (rad, through east) of the axis ``m`` at each pixel of the image.
+def angle_of_axis_m(center, image_size=tuple(IMAGE_SIZE), cell=CELL, pixels=None):
+    """Position angle (rad, through east) of the axis ``m`` at each pixel of the image. With
+    a tuple of ``pixels`` it is that of these, and NaN elsewhere.
 
     The axis is north at the tangent point, carried along the great circle to the pixel.
     """
     direction = exact.unit_vector(center)
     north, _ = exact.north_and_east(direction)
-    angle = np.empty(image_size)
-    for pixel in np.ndindex(*image_size):
-        there = exact.unit_vector(source_ra_dec(center, pixel, image_size))
+    angle = np.full(image_size, np.nan)
+    for pixel in np.ndindex(*image_size) if pixels is None else pixels:
+        there = exact.unit_vector(source_ra_dec(center, pixel, image_size, cell))
         axis = exact.carried(north, direction, there)
         north_there, east_there = exact.north_and_east(there)
         angle[pixel] = np.arctan2(axis @ east_there, axis @ north_there)

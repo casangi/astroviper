@@ -1,0 +1,272 @@
+"""Checks of a continuum image with beam models: each refused case, and what is reported."""
+
+import json
+
+import numpy as np
+import pytest
+import xarray as xr
+
+from astroviper.processing_functions.imaging.config_check import (
+    CONTINUUM_SINGLE_FIELD,
+    check_driver_workflow,
+    check_model_update,
+    check_residual_update,
+    wide_field,
+)
+from astroviper.processing_functions.imaging.config_check.wide_field import (
+    check_image_channel_width,
+)
+from astroviper.processing_functions.imaging.residual_update_continuum_wide_field import (
+    continuum_wide_field_setup,
+)
+from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+    calculate_frequency_boundaries,
+    make_frequency_groups,
+)
+from tests.unit.processing_functions.imaging import exact_small_continuum as continuum
+from tests.unit.processing_functions.imaging import exact_small_field as field
+
+AIRY = {"func": "airy", "dish_diameter": 25.0, "max_rad_1GHz": None}
+IMAGE = {"polarization_coords": ["I", "Q", "U", "V"]}
+IV = {"polarization_coords": ["I", "V"]}
+CONFIG = {
+    "continuum_mode": "mvc",
+    "beam_models": [AIRY],
+    "image_params": IMAGE,
+    "instrument_polarization_basis": "circular",
+}
+WITHOUT = {"beam_models": None, "image_params": IV}
+
+
+def test_the_accepted_parameters():
+    check_residual_update(CONFIG, mode=CONTINUUM_SINGLE_FIELD)
+    for changed in (
+        {"image_params": {**IV, "taylor_variable": "log_frequency"}},
+        {"primary_beam_limit": 5e-3, "imager_params": {}},
+        {"imager": "continuum_mvc_wide_field", "continuum_mode": "mvc"},
+        {**WITHOUT, "image_params": {**IV, "taylor_variable": "frequency"}},
+    ):
+        check_residual_update({**CONFIG, **changed}, mode=CONTINUUM_SINGLE_FIELD)
+
+
+@pytest.mark.parametrize(
+    "changed, message",
+    [
+        # Without beam models.
+        *(
+            ({**WITHOUT, name: value}, f"{name} can only be used with beam_models")
+            for name, value in {
+                "beam_params": {},
+                "beam_model_map": [0],
+                "pointing": "phase_center",
+                "parallactic_angle_site": "array",
+                "sky_components": [],
+            }.items()
+        ),
+        ({"beam_models": None}, "does not image .* or give beam_models"),
+        ({**WITHOUT, "image_params": {**IV, "taylor_variable": "log_frequency"}}, "must be 'frequency' without beam_models, got 'log_frequency'"),
+        ({**WITHOUT, "imager": "continuum_mvc_wide_field"}, "needs beam_models, got None"),
+        # With them.
+        ({"beam_models": []}, "an empty list"),
+        ({"primary_beam_params": {"telescope": "vla"}}, "must be None with beam_models"),
+        ({"primary_beam_limit": 0.0}, "primary_beam_limit must be at least 0.005 .* got 0.0"),
+        ({"primary_beam_limit": 4e-3}, "at least 0.005"),
+        ({"beam_params": {"beyond_radius": "zero"}}, "unknown keys"),
+        ({"continuum_mode": "mfs"}, r"must be one of \('mvc',\) with beam_models; received 'mfs'"),
+        ({"imager": "continuum_mvc_single_field", "image_params": IV}, "cannot be used with beam_models"),
+        ({"image_params": {**IMAGE, "taylor_variable": "wavelength"}}, "taylor_variable.* must be one of .* got 'wavelength'"),
+        ({"image_params": {**IMAGE, "list_dish_diameters": [25.0]}}, r"must not have \['list_dish_diameters'\]"),
+        ({"mvc_model_update_approximation": "channel_psf"}, "mvc_model_update_approximation must be 'local_beam_moments'"),
+        ({"imager_params": {"mvc_model_update_approximation": "channel_psf"}}, "must be 'local_beam_moments' .* got 'channel_psf'"),
+        ({"visibility_memory_mode": "uv_grid_cache"}, "visibility_memory_mode must be 'recompute' .* 'uv_grid_cache'"),
+        ({"wideband_primary_beam_memory_mode": "cache"}, "wideband_primary_beam_memory_mode must be 'recompute'"),
+        ({"cache_directory": "cache"}, "cache_directory must be None with beam_models, got 'cache'"),
+        ({"clear_cache": False}, "clear_cache must be True with beam_models, got False"),
+        ({"cycle_acceleration": "cg_polish"}, "cycle_acceleration must be 'none' .* 'cg_polish'"),
+        ({"gridder": "aw_projection"}, "gridder='aw_projection' applies a beam .* cannot use it"),
+    ],
+)  # fmt: skip
+def test_parameters_that_are_refused(changed, message):
+    with pytest.raises(ValueError, match=message):
+        check_residual_update({**CONFIG, **changed}, mode=CONTINUUM_SINGLE_FIELD)
+
+
+@pytest.mark.parametrize("deconvolver, n_terms", [("mtmfs", 2), ("hogbom", 1)])
+def test_the_second_level_of_a_model_update(deconvolver, n_terms):
+    """With beam models MT-MFS has it, too. The other imagers refuse it."""
+
+    def check(**changed):
+        image_params = {**IV, "n_taylor_terms": n_terms}
+        config = {**CONFIG, "deconvolver": deconvolver, "image_params": image_params}
+        check_model_update({**config, **changed}, mode=CONTINUUM_SINGLE_FIELD)
+
+    controls = {"cycle_control_params": {"refinement_fraction": 0.05}}
+    check(**controls)
+    for mode, imager in (
+        ("mfs", "continuum_single_field"),
+        ("mvc", "continuum_mvc_single_field"),
+    ):
+        message = f"refinement_fraction=0.05 is not used by the imager '{imager}'"
+        with pytest.raises(ValueError, match=message):
+            check(continuum_mode=mode, beam_models=None, **controls)
+
+
+STAGE = {"imager": "continuum_mvc_wide_field"}
+ONE_PSF = {"clean_box": (1, 5, 2, 9), "record_iteration_history": True}
+
+
+@pytest.mark.parametrize(
+    "config, controls",
+    [
+        (CONFIG, {"psf_region_size": 1e-3}),
+        (CONFIG, {"psf_region_size": None, **ONE_PSF}),
+        (CONFIG, {"clean_box": (-1, -1, -1, -1), "record_iteration_history": False}),
+        # A stage gets the size that is used, or none.
+        (STAGE, {"psf_region_size": 1e-3}),
+        (STAGE, ONE_PSF),
+    ],
+)
+def test_what_works_with_and_without_regions(config, controls):
+    config = {**config, "deconvolver": "mtmfs", "cycle_control_params": controls}
+    config["image_params"] = {**IMAGE, "n_taylor_terms": 2}
+    check_model_update(config, mode=CONTINUUM_SINGLE_FIELD)
+
+
+@pytest.mark.parametrize("name", ONE_PSF)
+@pytest.mark.parametrize(
+    "config, controls",
+    [
+        # The regions are the default of an application with beam models.
+        (CONFIG, {}),
+        (STAGE, {"psf_region_size": 1e-3}),
+        ({**STAGE, "setup_products": {"regions_xds": object()}}, {}),
+    ],
+)
+def test_what_needs_one_psf_for_the_whole_image(config, controls, name):
+    config = {**config, "deconvolver": "mtmfs"}
+    config["cycle_control_params"] = {**controls, name: ONE_PSF[name]}
+    config["image_params"] = {**IMAGE, "n_taylor_terms": 2}
+    with pytest.raises(ValueError, match=f"{name} = .*set psf_region_size=None"):
+        check_model_update(config, mode=CONTINUUM_SINGLE_FIELD)
+
+
+@pytest.mark.parametrize(
+    "size, config, message",
+    [
+        (0.0, STAGE, "above 0 and at most pi rad, got 0.0"),
+        (0.9 * field.CELL, STAGE, "at least one pixel of the image"),
+        (1e-3, WITHOUT, "= 0.001 rad is only .* a continuum image with beam_models"),
+    ],
+)
+def test_regions_that_are_refused(size, config, message):
+    config = {"continuum_mode": "mvc", **config}
+    config["cycle_control_params"] = {"psf_region_size": size}
+    config["image_params"] = {**IV, "cell_size": [-field.CELL, field.CELL]}
+    with pytest.raises(ValueError, match=f"psf_region_size .*{message}"):
+        check_model_update(config, mode=CONTINUUM_SINGLE_FIELD)
+
+
+def test_model_visibilities_are_not_written():
+    with pytest.raises(ValueError, match="write_visibility_model_to_ps"):
+        check_driver_workflow(
+            {**CONFIG, "write_visibility_model_to_ps": True},
+            mode=CONTINUUM_SINGLE_FIELD,
+        )
+
+
+@pytest.fixture(scope="module")
+def observed():
+    return continuum.observe((2.9e9, 3.0e9, 3.1e9), continuum.SOURCES[:1], n_time=1)
+
+
+def _setup(ms_xdt, image_frequency, **options):
+    params = continuum.image_params(2, image_frequency)
+    img_xds = field.empty_image(ms_xdt.polarization.values, frequency=image_frequency)
+    img_xds.frequency.attrs["frequency_boundaries"] = calculate_frequency_boundaries(
+        [2.0e9, *image_frequency, 4.0e9]
+    )
+    before = img_xds.copy(deep=True)
+    try:
+        return continuum_wide_field_setup(
+            {"ms_0": ms_xdt},
+            img_xds,
+            params,
+            {"weighting": "natural"},
+            [AIRY, AIRY],
+            processing_set_data_group_name="base",
+            **options,
+        )
+    finally:
+        assert img_xds.data_vars.keys() == before.data_vars.keys()
+        assert "WEIGHT_IMAGING" not in ms_xdt
+
+
+@pytest.mark.parametrize(
+    "image_frequency, factor, options, message",
+    [
+        ((3.0e9, 3.1e9), 1.0, {}, "one image channel for each call"),
+        ((3.0e9,), 1.0, {}, "cover 0.0667 of its frequency.*make_frequency_groups"),
+        # The w coordinate gets so large that the gridder must know it.
+        ((3.0e9,), 50.0, {}, "w_projection"),
+        ((3.0e9,), 1.0, {"imager": "continuum_mvc_single_field"}, "cannot be used with beam_models"),
+        ((3.0e9,), 1.0, {"imager": "cube_single_field"}, "imager must be one of"),
+        ((3.0e9,), 1.0, {"cycle_control_params": {"psf_region_size": 1e-9}}, "psf_region_size must be at least one pixel"),
+    ],
+)  # fmt: skip
+def test_data_that_are_refused(observed, image_frequency, factor, options, message):
+    ms_xdt = observed.copy(deep=True)
+    if factor != 1.0:
+        ms_xdt = ms_xdt.isel(frequency=slice(1, 2))
+        ms_xdt.UVW.values[..., 2] *= factor
+    with pytest.raises(ValueError, match=message):
+        _setup(ms_xdt, image_frequency, **options)
+
+
+def test_the_image_channels_and_the_terms(observed, caplog, monkeypatch):
+    """There must be as many image channels with data as terms, and the reference frequency
+    should be in the band. The image has a record of what its terms are, and that its model
+    visibilities are the direct sum for any number of pixels."""
+    monkeypatch.setitem(wide_field._VISIBILITY_PREDICTION_DEFAULTS, "n_dft_pixels", 0)
+    params = continuum.image_params(3, [2.95e9, 3.1e9])
+    with pytest.raises(ValueError, match="n_taylor_terms': 3"):
+        continuum.prepare([observed.copy(deep=True)], params)
+
+    caplog.clear()
+    params = {**params, "n_taylor_terms": 2, "reference_frequency": 2.5e9}
+    img_xds, _ = continuum.prepare([observed.copy(deep=True)], params)
+    assert "Reference frequency is outside" in caplog.text
+    prediction = img_xds.attrs["measurement_equation"]["prediction"]
+    assert prediction == "direct sum over the pixels of the sky model"
+    assert "degridder" not in caplog.text
+    assert img_xds.attrs["imager"] == "continuum_mvc_wide_field"
+    # Two terms go through the values of two image channels.
+    record = json.loads(json.dumps(img_xds.attrs["taylor_terms"]))
+    assert record["largest_rotation_measure"] == {"0.01": None, "0.001": None}
+    assert record["n_taylor_terms"] == 2 and record["reference_frequency"] == 2.5e9
+    assert record["equation"].endswith("x = nu / reference_frequency - 1")
+    first, second = record["image_channels"]
+    assert first["center"] == 2.95e9 and second["mean_frequency"] == 3.1e9
+    assert first["mean_frequency"] == pytest.approx(2.95e9, rel=1e-3)
+    assert first["boundaries"][1] == pytest.approx(3.025e9)
+
+    caplog.clear()
+    params = continuum.image_params(1, [3.1e9], taylor_variable="log_frequency")
+    ms_xdt = observed.isel(frequency=slice(2, 3)).copy(deep=True)
+    img_xds, _ = continuum.prepare([ms_xdt], params)
+    record = json.loads(json.dumps(img_xds.attrs["taylor_terms"]))
+    assert record["image_channels"][0]["boundaries"] is None
+    assert record["equation"].endswith("x = ln(nu / reference_frequency)")
+    assert "Reference frequency is outside" in caplog.text
+
+
+def test_the_groups_of_the_driver_are_never_too_wide():
+    """So :func:`check_image_channel_width` accepts them."""
+    band = np.linspace(2.0e9, 4.0e9, 641)
+    centers = make_frequency_groups(band, 2)
+    img_xds = field.empty_image(["RR"], frequency=centers)
+    check_image_channel_width({"ms_0": xr.Dataset(coords={"frequency": band})}, img_xds)
+    img_xds = field.empty_image(["RR"], frequency=centers[::2])
+    with pytest.raises(ValueError, match=r"at 2.31\d*e\+09 Hz cover 0.107"):
+        check_image_channel_width(
+            {"ms_0": xr.Dataset(coords={"frequency": band[band < 3.8e9]})}, img_xds
+        )

@@ -1,4 +1,4 @@
-"""The memory that a model update with the PSFs of the regions of a mosaic takes."""
+"""The memory that a model update with the PSFs of the regions of an image takes."""
 
 import numpy as np
 
@@ -73,14 +73,8 @@ def model_update_by_regions_bytes(
         window = (stop - start + 2 * border).max(axis=0)
         # The residual, the components and the mask.
         of_window = (2 * itemsize + 1) * int(np.prod(window))
-        # The FFTs of the response to the components of a square: the spectrum of the PSF,
-        # and that of the components with a copy of it and the response. A PSF in double
-        # precision is one array more. malloc can still have the arrays of the window.
-        n_response = (last - first).max(axis=0) + psf_shape - 1
-        rows, columns = (fft.next_fast_len(int(n)) for n in n_response)
-        of_response = FIXED_BYTES + 4 * 2 * itemsize * rows * (columns // 2 + 1)
-        if itemsize > 4:
-            of_response += itemsize * int(np.prod(psf_shape))
+        # malloc can still have the arrays of the window beside these.
+        of_response = _response_bytes((last - first).max(axis=0), psf_shape, itemsize)
     of_psf = itemsize * int(np.prod((2 if has_double_size_psf else 1) * window))
     of_deconvolver = deconvolver_bytes(
         deconvolver,
@@ -100,3 +94,101 @@ def model_update_by_regions_bytes(
         of_window + of_psf + max(of_deconvolver, of_response),
         FIXED_BYTES + of_statistics,
     )
+
+
+def clean_terms_by_regions_bytes(
+    deconvolver,
+    squares,
+    psf_shape,
+    residual_shape,
+    dtype,
+    deconvolve_params=None,
+    processing_function_threads=1,
+    *,
+    n_planes_at_once: int | None = None,
+    kernels: str | dict | None = None,
+):
+    """Largest memory that a clean of Taylor terms region by region takes above the arrays
+    that it gets
+    (:func:`~astroviper.processing_functions.imaging.model_update.model_update_by_regions.clean_terms_by_regions`),
+    with the functions of one region, which it reads.
+
+    Parameters
+    ----------
+    deconvolver : str
+        One for Taylor terms, or one of pixels if there is one term.
+    squares : numpy.ndarray, [n_square, 4]
+        ``SQUARE_PIXELS`` of the regions.
+    psf_shape : sequence of int, [2]
+        Pixels of the functions of a region along ``l`` and ``m``.
+    residual_shape : sequence of int, [4]
+        Shape of the residual: ``(taylor_term, polarization, l, m)``.
+    dtype : numpy.dtype or type
+        Type of the residual.
+    deconvolve_params : dict or None, optional
+        As the model update takes them.
+    processing_function_threads : int, optional
+    n_planes_at_once : int or None, optional
+        The most planes that are cleaned at the same time; ``None`` for as many as threads.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+    Returns
+    -------
+    int
+        Bytes, for a clean mask over the whole image.
+    """
+    n_terms, n_plane, *image_shape = residual_shape
+    params = deconvolve_params or {}
+    n_at_once = n_planes_at_once or processing_function_threads
+    n_at_once = max(1, min(n_at_once, n_plane))
+    n_threads = max(1, processing_function_threads // n_at_once)
+    n_order = 2 * n_terms - 1
+    itemsize = np.dtype(dtype).itemsize
+    # The functions come in single precision.
+    of_functions = 4 * n_order * int(np.prod(psf_shape))
+    if DECONVOLVERS[deconvolver].model_basis != "taylor_terms":
+        return of_functions + n_at_once * model_update_by_regions_bytes(
+            deconvolver,
+            squares,
+            psf_shape,
+            (1, 1, 1, *image_shape),
+            dtype,
+            params,
+            n_threads,
+            kernels=kernels,
+        )
+    first, last = squares[:, ::2], squares[:, 1::2]
+    start, stop, _ = _limits_of_window(first, last, image_shape, False)
+    in_mask = (stop - start).max(axis=0)
+    window = DECONVOLVERS[deconvolver].window_size(in_mask, params)
+    # The residual of the window, its moments, the components and the functions, and the mask.
+    of_window = ((3 * n_terms + n_order) * itemsize + 1) * int(np.prod(window))
+    of_deconvolver = deconvolver_bytes(
+        deconvolver,
+        (1, n_terms, 1, *window.tolist()),
+        dtype,
+        params,
+        mask_box=in_mask.tolist(),
+        processing_function_threads=n_threads,
+        kernels=kernels,
+    )
+    # The components of a square, and the FFTs of the response to them.
+    n_square = (last - first).max(axis=0)
+    of_response = n_terms * itemsize * int(np.prod(n_square))
+    of_response += _response_bytes(n_square, psf_shape, itemsize)
+    # malloc can still have the arrays of the window beside these. And it cannot put those of
+    # a window into the place that a smaller one had: this took up to 5 % more.
+    of_plane = 1.1 * (of_window + max(of_deconvolver, of_response))
+    return of_functions + int(n_at_once * of_plane)
+
+
+def _response_bytes(n_square, psf_shape, itemsize):
+    """The FFTs of the response to the components of a square: the spectrum of the PSF, and
+    that of the components with a copy of it and the response. In double precision the PSF is
+    one array more, because it comes in single precision."""
+    n_pixel = n_square + np.array(psf_shape) - 1
+    rows, columns = (fft.next_fast_len(int(n)) for n in n_pixel)
+    of_psf = itemsize * int(np.prod(psf_shape)) if itemsize > 4 else 0
+    return FIXED_BYTES + 4 * 2 * itemsize * rows * (columns // 2 + 1) + of_psf

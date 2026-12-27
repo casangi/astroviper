@@ -149,30 +149,46 @@ remains part of deconvolution.
 The model-update checker owns `auto_mask_params`: known keys, values in range, and
 no `clean_mask` beside it. Keys left out take the defaults of `make_auto_mask`, which
 merges them without changing the caller's dictionary. With `beam_models`, those of
-`WIDE_FIELD_AUTO_MASK` come first (`imaging_cycle`): the level of the mask follows from the
-sidelobes, and Q, U and V have sources of both signs. A `sidelobe_threshold` of `None` is
-refused without `beam_models`.
+`WIDE_FIELD_AUTO_MASK` come first (`imaging_cycle` and, for a continuum image,
+`make_auto_mask_taylor_terms`): the level of the mask follows from the sidelobes, and Q, U
+and V have sources of both signs. A `sidelobe_threshold` of `None` is refused without
+`beam_models`.
 
 A deconvolver without the control `refinement_fraction` (Asp) refuses it, also `None`. An
 imager whose model updates have one level (`uses_refinement_fraction = False`) refuses a
 number. It may be above `min_psf_fraction`: the lower level is then `threshold_per_cycle`
 itself.
 
+Regions with their own PSFs (`psf_region_size`, at least one pixel and at most pi rad) are
+for a mosaic and for a continuum image with `beam_models`. The applications make them there
+if the key is absent. A processing function of the continuum has no such default: it gets the
+size, or the regions themselves in `setup_products`. A model update cleans them one after the
+other, so `clean_box` and `record_iteration_history` need `psf_region_size=None`. In another
+image all sources have the same PSF: it refuses a size.
+
 ## Beam models of the antennas
 
-`wide_field.py` has the checks for `beam_models`, in two parts:
+`wide_field.py` has the checks for `beam_models`, those of the parameters and those of
+the data:
 
-- `check_wide_field_params` belongs to `check_residual_update` and runs for cubes
-  only. `beam_params`, `beam_model_map`, `pointing`, `parallactic_angle_site`,
-  `data_effects`, `sky_components` and `visibility_prediction_params` need
-  `beam_models`. An unknown name in `data_effects` is refused, and `"channel_width"`
-  together with `"hanning_smoothing"`.
+- `check_wide_field_params` belongs to `check_residual_update`. `beam_params`,
+  `beam_model_map`, `pointing`, `parallactic_angle_site`, `data_effects`,
+  `sky_components` and `visibility_prediction_params` need `beam_models`. An unknown
+  name in `data_effects` is refused, and `"channel_width"` together with
+  `"hanning_smoothing"`.
   `primary_beam_params` cannot stand beside them, `primary_beam_limit` must be at
   least 0.005 (0.006 with a gridder that applies a beam), and `mueller_selection`
   must have the elements that take each correlation of the image to itself. A node
   task needs `direction_reference`, because it makes its image before it loads the
   data. The image must not be larger than the sky, which finds a `cell_size` in
   degrees.
+- `check_wide_field_continuum_params` adds what only a continuum image has. The imager
+  must fit: `configured_imager` takes `imager` if it is there, else `continuum_mode`
+  and whether there are `beam_models`. `image_params['taylor_variable']` can be other
+  than `'frequency'` only with beam models. What has no use with them must have its
+  default: the model update approximation and the memory modes of MVC, the cache, the
+  acceleration, the keys of the round primary beam in `image_params`. A gridder that
+  applies a beam is refused.
 - `check_wide_field_data` compares the data with the image, before anything
   changes. It needs one phase centre, at the centre of the image to 0.01 cell. A
   gridder with `applies_w_term = False` is refused if it leaves out more than 0.16
@@ -185,23 +201,24 @@ itself.
   Before the first write the application calls `check_data_effects`, which refuses an
   effect for which the data have no metadata. The check returns the attribute
   `measurement_equation` of the image, which tells how the image was made.
+- `check_image_channel_width` refuses an image channel of a continuum image whose data
+  cover more than 6.5 % of its frequency: the matrices of the weights have the beams of
+  one frequency for each image channel.
 
-Both call `resolve_visibility_prediction_params`, which has the defaults of the
-prediction of the sky model. The degridder needs a table of the Jones matrices, as a
+`check_wide_field_params` and `check_wide_field_data` call
+`resolve_visibility_prediction_params`, which has the defaults of the prediction of the
+sky model. The degridder needs a table of the Jones matrices, as a
 gridder with `mueller_selection`: `predict="gridded"` is refused where there can be
-none, and `None` takes the exact sum there. The second check also computes how large
+none, and `None` takes the exact sum there. The check of the data also computes how large
 the table would be, with the beams at the lowest frequency of the image. If the model
 can have more than `n_dft_pixels` (`most_model_pixels`) and there can be no table, a
 warning says why. The record says which prediction it is (`prediction`).
 
-A mosaic (`mosaic.py`, called from the two parts) has other rules:
+A mosaic (`mosaic.py`, called from these two checks) has other rules:
 
 - `beam_models` must be given, the gridder must apply a beam and the weighting must
   be natural. `exact_psf_subtraction` is refused, because each source has its own PSF,
   and so is `find_continuum_first_round`.
-- Only a mosaic has regions with their own PSFs (`psf_region_size`, at least one pixel and
-  at most pi rad). They are the default. A model update cleans them one after the other, so
-  `clean_box` and `record_iteration_history` need `psf_region_size=None`.
 - The phase centres can be anywhere. But in each channel the beam of at least one
   pointing must reach the image, or `phase_direction` is wrong.
   `find_times_that_reach_image` finds the integrations that a channel uses. Those that

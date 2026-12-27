@@ -1,16 +1,18 @@
 """The pixels of an image as point sources.
 
-A pixel holds a flux density and is a point source at its centre. Q and U refer to north
-at the pixel, or to the axis ``m`` of the image, carried from the tangent point along the
-great circle to the pixel. The two differ by :func:`turn_of_north`, and with this angle
-``t``
+A pixel holds a flux density and is a point source at its centre. Its spectrum is that of an
+image cube (:func:`image_point_sources`) or of Taylor terms (:func:`taylor_point_sources`).
+Q and U refer to north at the pixel, or to the axis ``m`` of the image, carried from the
+tangent point along the great circle to the pixel. The two differ by :func:`turn_of_north`,
+and with this angle ``t``
 
     Q + i U relative to north = (Q + i U relative to the axis m) * exp(2 i t)
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from itertools import starmap
 
 import numpy as np
 import xarray as xr
@@ -304,10 +306,6 @@ def image_point_sources(
         not finite, its primary beam is 0 or not finite in a channel where the image is
         not 0, or it is outside of the celestial sphere.
     """
-    from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
-        select_transform_matrix,
-    )
-
     stokes = stokes_labels(stokes)
     l, m, reference_direction = (  # noqa: E741
         np.asarray(values, dtype=np.float64) for values in (l, m, reference_direction)
@@ -331,11 +329,6 @@ def image_point_sources(
     ):
         if values is not None:
             require_shape(name, values, axes, **sizes)
-    if polarization_frame not in POLARIZATION_FRAMES:
-        raise ValueError(
-            f"polarization_frame must be one of {POLARIZATION_FRAMES}, got "
-            f"{polarization_frame!r}."
-        )
     if not np.isin(channel, np.arange(len(planes))).all():
         raise ValueError(
             f"image_channel must hold numbers 0 .. {len(planes) - 1} of the channels of "
@@ -344,29 +337,11 @@ def image_point_sources(
     used = np.unique(channel)
     if used.size == 1:
         channel = used
-    pixels = pixels_with_flux(planes, l, m, used, primary_beam, selection)
-    i_l, i_m = np.divmod(np.flatnonzero(pixels), m.size)
-    basis = "circular" if polarization_basis(polarization) == ("R", "L") else "linear"
-    matrix, _, _ = select_transform_matrix(frozenset(STOKES), basis)
-    given = [STOKES.index(label) for label in stokes]
-    if polarization_frame == "north":
-        matrix = matrix[:, given]
-    # A pixel takes about 100 bytes for its direction, 100 for each phase centre
-    # and 200 for the flux in each channel.
-    n_block = max(1, block_bytes // (100 * (1 + n_phase_center + 2 * channel.size)))
-    for start in range(0, i_l.size, n_block):
-        block_l, block_m = i_l[start : start + n_block], i_m[start : start + n_block]
-        direction = inverse_sin_project(
-            reference_direction, np.stack([l[block_l], m[block_m]], axis=-1)
-        )
-        ra_dec = direction
-        if frame != direction_frame:
-            from astropy.coordinates import SkyCoord
+    with_flux = pixels_with_flux(planes, l, m, used, primary_beam, selection)
+    i_l, i_m = np.divmod(np.flatnonzero(with_flux), m.size)
 
-            converted = SkyCoord(*ra_dec.T, unit="rad", frame=frame).transform_to(
-                direction_frame
-            )
-            ra_dec = np.stack([converted.ra.rad, converted.dec.rad], axis=-1)
+    def pixels_of(block):
+        block_l, block_m = i_l[block], i_m[block]
         pixels = planes[channel[:, None], :, block_l, block_m]
         if primary_beam is not None:
             beam = primary_beam[channel[:, None], block_l, block_m]
@@ -377,6 +352,158 @@ def image_point_sources(
                 where=pixels != 0,
                 dtype=np.float64,
             )
+        return np.stack([l[block_l], m[block_m]], axis=-1), pixels
+
+    blocks = _blocks(i_l.size, channel.size, n_phase_center, block_bytes)
+    yield from _in_correlations(
+        map(pixels_of, blocks),
+        stokes,
+        reference_direction,
+        polarization,
+        frame,
+        direction_frame,
+        polarization_frame,
+    )
+
+
+def taylor_point_sources(
+    flux: np.ndarray,
+    lm: np.ndarray,
+    x: np.ndarray,
+    reference_direction: np.ndarray,
+    polarization: Sequence[str],
+    frame: str = "icrs",
+    direction_frame: str = "icrs",
+    n_phase_center: int = 1,
+    block_bytes: int = PIXEL_BLOCK_BYTES,
+    polarization_frame: str = "north",
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Pixels with the Taylor terms of a spectrum as point sources, block by block.
+
+    The flux density in a channel of the data is ``sum_t flux[:, t] x**t``.
+
+    Parameters
+    ----------
+    flux : numpy.ndarray, [n_pixel, n_taylor_terms, 4], Jy
+        Stokes I, Q, U, V of the sky, without a primary beam.
+    lm : numpy.ndarray, [n_pixel, 2]
+        Direction cosines of the pixels in a SIN projection.
+    x : numpy.ndarray, [n_frequency]
+        The Taylor variable of each channel of the data
+        (:func:`~astroviper.processing_functions.imaging.utils.taylor_planes.taylor_variable`).
+    reference_direction, polarization, frame, direction_frame, n_phase_center, block_bytes, polarization_frame
+        As for :func:`image_point_sources`.
+
+    Returns
+    -------
+    iterator of tuple
+        For each block the flux, ``[n_pixel, 1, n_frequency | 1, 4]`` complex128 in Jy, in
+        the four correlations and relative to north at the pixel, with one channel for one
+        Taylor term; and the directions, ``[1, n_pixel, 2]`` in rad, in ``direction_frame``.
+
+    Raises
+    ------
+    ValueError
+        For a wrong shape or frame, a flux that is not finite, or a pixel outside of the
+        celestial sphere.
+    """
+    flux, lm, x, reference_direction = (
+        np.asarray(values, dtype=np.float64)
+        for values in (flux, lm, x, reference_direction)
+    )
+    n_taylor_terms = flux.shape[1] if flux.ndim == 3 else "n_taylor_terms"
+    for name, values, axes in (
+        ("flux", flux, "n_pixel, n_taylor_terms, 4"),
+        ("lm", lm, "n_pixel, 2"),
+        ("x", x, "n_frequency"),
+        ("reference_direction", reference_direction, "2"),
+    ):
+        require_shape(
+            name,
+            values,
+            axes,
+            n_pixel=len(flux),
+            n_taylor_terms=n_taylor_terms,
+            n_frequency=x.size,
+        )
+    for problem, pixels in (
+        ("flux is not finite", ~np.isfinite(flux).all(axis=(1, 2))),
+        ("lm is not in the celestial sphere", ~(np.sum(lm**2, axis=1) < 1.0)),
+    ):
+        if pixels.any():
+            raise ValueError(
+                f"{problem} at {np.count_nonzero(pixels)} of the {len(flux)} pixels."
+            )
+    if n_taylor_terms == 1:
+        x = x[:1]
+    powers = x[:, None] ** np.arange(n_taylor_terms)
+
+    def pixels_of(block):
+        return lm[block], np.einsum("ft,ptc->fpc", powers, flux[block])
+
+    blocks = _blocks(len(flux), x.size, n_phase_center, block_bytes)
+    return _in_correlations(
+        map(pixels_of, blocks),
+        STOKES,
+        reference_direction,
+        polarization,
+        frame,
+        direction_frame,
+        polarization_frame,
+    )
+
+
+def _blocks(
+    n_pixel: int, n_channel: int, n_phase_center: int, block_bytes: int
+) -> Iterator[slice]:
+    """Blocks of the pixels whose arrays take ``block_bytes``, here and in the kernel."""
+    # A pixel takes about 100 bytes for its direction, 100 for each phase centre
+    # and 200 for the flux in each channel.
+    n_block = max(1, block_bytes // (100 * (1 + n_phase_center + 2 * n_channel)))
+    for start in range(0, n_pixel, n_block):
+        yield slice(start, start + n_block)
+
+
+def _in_correlations(
+    pixels_of_blocks: Iterable[tuple[np.ndarray, np.ndarray]],
+    stokes: Sequence[str],
+    reference_direction: np.ndarray,
+    polarization: Sequence[str],
+    frame: str,
+    direction_frame: str,
+    polarization_frame: str,
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """The flux in the correlations and the directions that :func:`image_point_sources` yields.
+
+    Each block of pixels has their direction cosines ``[n_pixel, 2]`` and their flux
+    ``[n_channel, n_pixel, n_stokes]`` in the Stokes parameters ``stokes``. The parameters
+    are checked at the call, not at the first block.
+    """
+    from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
+        select_transform_matrix,
+    )
+
+    if polarization_frame not in POLARIZATION_FRAMES:
+        raise ValueError(
+            f"polarization_frame must be one of {POLARIZATION_FRAMES}, got "
+            f"{polarization_frame!r}."
+        )
+    basis = "circular" if polarization_basis(polarization) == ("R", "L") else "linear"
+    matrix, _, _ = select_transform_matrix(frozenset(STOKES), basis)
+    given = [STOKES.index(label) for label in stokes]
+    if polarization_frame == "north":
+        matrix = matrix[:, given]
+
+    def of_block(lm, pixels):
+        direction = inverse_sin_project(reference_direction, lm)
+        ra_dec = direction
+        if frame != direction_frame:
+            from astropy.coordinates import SkyCoord
+
+            converted = SkyCoord(*ra_dec.T, unit="rad", frame=frame).transform_to(
+                direction_frame
+            )
+            ra_dec = np.stack([converted.ra.rad, converted.dec.rad], axis=-1)
         if polarization_frame == "image_axes":
             relative_to_axes = pixels
             pixels = np.zeros((*pixels.shape[:2], len(STOKES)))
@@ -385,4 +512,6 @@ def image_point_sources(
             linear = (pixels[..., 1] + 1j * pixels[..., 2]) * np.exp(2j * turn)
             pixels[..., 1], pixels[..., 2] = linear.real, linear.imag
         flux = np.einsum("ps,cis->icp", matrix, pixels)
-        yield flux[:, None], ra_dec[None]
+        return flux[:, None], ra_dec[None]
+
+    return starmap(of_block, pixels_of_blocks)
