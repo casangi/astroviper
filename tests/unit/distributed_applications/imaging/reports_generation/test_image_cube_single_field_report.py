@@ -213,8 +213,54 @@ def test_html_report_of_a_monitored_single_task_run(processing_set, tmp_path):
     )
 
 
+def test_final_convergence_uses_flat_noise_and_image_statistics_use_flat_sky(
+    processing_set, tmp_path
+):
+    from astroviper.processing_functions.image_analysis.image_statistics import (
+        image_residual_entropy,
+    )
+    from astroviper.processing_functions.imaging.utils import deconvolution_per_channel
+
+    store = str(tmp_path / "cube.img.zarr")
+    # Include source-dominated planes in the entropy comparison.
+    controls = {**CYCLE_CONTROL_PARAMS, "entropy_max_snr": 100.0}
+    result = _image(processing_set, store, cycle_control_params=controls, report="html")
+    image = xr.open_zarr(store)
+    residual = image.SKY_RESIDUAL
+    apparent = residual * image.PRIMARY_BEAM
+    stats = result["image_statistics"]["sky_residual"]
+    summary = deconvolution_per_channel(result)
+    assert stats.attrs["sky_convention"] == "flat_sky"
+    sky_rms = np.sqrt((residual**2).mean(("l", "m"))).values
+    noise_rms = np.sqrt((apparent**2).mean(("l", "m"))).values
+    np.testing.assert_allclose(stats.rms, sky_rms)
+    np.testing.assert_allclose(summary["residual_rms"], noise_rms[0])
+    assert not np.allclose(sky_rms, noise_rms)
+
+    sky_entropy, _ = image_residual_entropy(image, "residual", max_snr=100.0)
+    noise_entropy, _ = image_residual_entropy(
+        image.assign(SKY_RESIDUAL=apparent), "residual", max_snr=100.0
+    )
+    np.testing.assert_allclose(stats.entropy, sky_entropy)
+    np.testing.assert_allclose(summary["entropy"], noise_entropy[0])
+    assert not np.allclose(sky_entropy, noise_entropy, equal_nan=True)
+    text = _text(result["report"])
+    assert "Every per-plane statistic of the residual (flat-sky)" in text
+    assert "entropy and RMS of the final flat-noise residual" in text
+
+
 def test_no_report(processing_set, tmp_path):
-    result = _image(processing_set, str(tmp_path / "cube.img.zarr"))
+    from astroviper.processing_functions.imaging.utils import deconvolution_per_channel
+
+    store = str(tmp_path / "cube.img.zarr")
+    result = _image(processing_set, store)
+    summary = deconvolution_per_channel(result)
+    image = xr.open_zarr(store)
+    apparent = image.SKY_RESIDUAL * image.PRIMARY_BEAM
+    np.testing.assert_allclose(
+        summary["residual_rms"], np.sqrt((apparent**2).mean(("l", "m")))[0]
+    )
+    assert np.isnan(summary["entropy"]).all()
     assert result["report"] is None
     assert "entropy" not in result["image_statistics"]["sky_residual"]
     assert not (tmp_path / "cube_report_files").exists()

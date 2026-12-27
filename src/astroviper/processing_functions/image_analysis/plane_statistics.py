@@ -241,6 +241,10 @@ def calculate_plane_statistics(
                 "mask_source": mask_source,
             },
         )
+        if "sky_convention" in img_xds[variable_name].attrs:
+            results[key].attrs["sky_convention"] = img_xds[variable_name].attrs[
+                "sky_convention"
+            ]
     return results
 
 

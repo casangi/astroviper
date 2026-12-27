@@ -538,6 +538,36 @@ def _concat_image_statistics(statistics_chunks):
     }
 
 
+def _record_flat_noise_diagnostics(
+    record, img_xds, cycle_control_params, report_statistics
+):
+    """Record the final RMS and, for a report, entropy before channel remapping."""
+    from astroviper.processing_functions.image_analysis.image_statistics import (
+        image_residual_diagnostics,
+    )
+    from astroviper.processing_functions.imaging.utils.cycle_control import (
+        validate_entropy_params,
+    )
+
+    if not record:
+        return
+    _, max_snr, spatial_bins, flux_bins = validate_entropy_params(cycle_control_params)
+    entropy, _, rms = image_residual_diagnostics(
+        img_xds,
+        "residual",
+        spatial_bins=spatial_bins,
+        flux_bins=flux_bins,
+        max_snr=max_snr,
+        flat_noise=True,
+        compute_entropy=report_statistics,
+    )
+    for key, fields in record.items():
+        plane = (key.time, key.chan, key.pol)
+        fields["final_flat_noise_rms"] = float(rms[plane])
+        if report_statistics:
+            fields["final_flat_noise_entropy"] = float(entropy[plane])
+
+
 def _add_residual_entropy(statistics, chunk_xds, cycle_control_params):
     """Add ``entropy``, the entropy of the residual of every plane, to the
     image statistics of the residual (``report_statistics``)."""
@@ -1357,12 +1387,13 @@ def image_cube_single_field(
     report_statistics : bool, optional
         The statistics only a report of the run needs; the distributed
         application sets it when it makes one. With ``True`` the image
-        statistics of the residual also hold ``entropy``, the entropy of the
+        statistics of the flat-sky residual also hold ``entropy``, the entropy of the
         residual of every plane as the entropy stop works it out
         (:func:`~astroviper.processing_functions.image_analysis.image_statistics.image_residual_entropy`
         with the ``entropy_*`` settings of ``cycle_control_params``; not a
         number for a plane whose peak is above ``entropy_max_snr`` times its
-        RMS), and a gridded task's timing row holds ``uv_grid_samples``,
+        RMS). The convergence record holds the final flat-noise RMS and, with
+        a report, its entropy. A gridded task's timing row holds ``uv_grid_samples``,
         ``uv_grid_samples_outside``, ``uv_grid_weight``,
         ``uv_grid_weight_outside`` and ``uv_grid_uv_max``: its samples and
         those beyond the uv grid, which the gridders leave out, their imaging
@@ -1729,6 +1760,12 @@ def image_cube_single_field(
             gridder=gridder,
             defer_beam_fallback=True,
         )
+
+        start = time.time()
+        _record_flat_noise_diagnostics(
+            imaging_dict_chan, img_chan, cycle_control_params, report_statistics
+        )
+        T_image_statistics += time.time() - start
 
         start = time.time()
         if uv_grid is not None and not use_whole_chunk:

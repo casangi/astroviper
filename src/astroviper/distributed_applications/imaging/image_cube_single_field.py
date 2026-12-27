@@ -998,7 +998,8 @@ def image_cube_single_field(
           per-node-task timings concatenated across chunks).
         * ``"deconvolution"`` is the merged per-plane ``imaging_dict``
           (:mod:`~astroviper.processing_functions.imaging.utils.imaging_dict`)
-          of convergence statistics (global channel numbering).
+          of convergence statistics (global channel numbering), including
+          ``final_flat_noise_rms`` and, with a report, ``final_flat_noise_entropy``.
         * ``"image_statistics"`` is ``{image_variable_key: xarray.Dataset}``
           (``"sky_residual"``, ``"sky_restored"``, ``"sky_model"``, ... --
           whichever were in memory in the node tasks; not ``"sky_model"``
@@ -1011,7 +1012,8 @@ def image_cube_single_field(
           the clean mask, or ``PRIMARY_BEAM > primary_beam_limit`` when no
           mask exists, e.g. ``max_iter=0``); see
           :func:`~astroviper.processing_functions.image_analysis.plane_statistics.calculate_plane_statistics`.
-          Computed in every node task right before its chunk is written.
+          Computed in every node task right before its chunk is written. Residual
+          image statistics describe the saved flat-sky pixels.
         * ``"timing_distributed_application"`` is a dict of the driver-level
           step timings (``T_*`` seconds: building/writing the empty image,
           opening the input, building the graph, computing it, writing
@@ -1040,7 +1042,7 @@ def image_cube_single_field(
           without one, for ``report="notebook"`` and when the report failed;
           :func:`make_report` makes it later from this dict). With a report
           the image statistics of the residual also hold ``entropy``, the
-          entropy of every plane's final residual.
+          entropy of every plane's saved flat-sky residual.
         * ``"find_continuum_first_round"`` (with
           ``find_continuum_first_round=True``) is ``{"store",
           "primary_beam_limit", "complete", "moments_complete"}``: the path of
@@ -1077,7 +1079,7 @@ def image_cube_single_field(
     and per channel the cycle control stop codes, the occurrences of the
     model update stop codes, the iterations, the imaging cycles, the peak
     residual at the start of the first model update and at the end, the
-    final residual entropy and the residual RMS; every imaging cycle; and
+    final flat-noise residual entropy and RMS; every imaging cycle; and
     the first residual (the dirty image) against the final one. With a
     report and a kept
     ``point_spread_function``, or a report and a ``restoring_beam``,

@@ -106,7 +106,7 @@ def image_cube_single_field_report(
     channel the cycle control stop codes, the occurrences of the model
     update stop codes, the iterations, the imaging cycles, the peak residual
     at the start of the first model update and at the end with the
-    threshold, the final residual entropy and the residual RMS; the peak
+    threshold, the final flat-noise residual entropy and RMS; the peak
     residual, the thresholds, the iterations and the model flux of every
     imaging cycle; and the statistics of the first residual (the dirty
     image) against the final one. It ends with the time the report took.
@@ -1836,6 +1836,9 @@ def _add_image_statistics(document, return_dict, beam_areas=None):
     for key in keys:
         description = descriptions.get(key, key)
         statistics = image_statistics[key]
+        convention = statistics.attrs.get("sky_convention")
+        if convention:
+            description += f" ({convention.replace('_', '-')})"
         model = key == "sky_model"
         area = beam_areas.get(key)
         mask_source = statistics.attrs.get("mask_source")
@@ -2284,7 +2287,7 @@ def _add_deconvolution(document, return_dict, parameters=None):
         "residual inside the clean mask at the start of the first model update "
         "and of the final residual with the run's threshold (dashed; a peak of 0 "
         "is marked on the axis floor), and the entropy and RMS of the final "
-        "residual. Shaded: channels never deconvolved.",
+        "flat-noise residual. Shaded: channels never deconvolved.",
     )
     if not any(
         "model_update_stop_code" in fields
