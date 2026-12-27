@@ -4247,6 +4247,7 @@ def test_defaults_with_beam_models():
         "max_iter_divergence": 10,
         "max_point_sources": 100,
         "asp_residual_component_positive_only": None,
+        "asp_min_mask_coverage": 0.7,
     }
     assert complete_cycle_control_params(given, wide_field=False) == given
     assert complete_cycle_control_params(given, wide_field=True) == given | others
@@ -4257,15 +4258,16 @@ def test_defaults_with_beam_models():
     }
     assert given == {"gain": 0.1, "primary_beam_limit": 0.2, "threshold": 1e-3}
     # The check refuses a control that only another deconvolver has.
-    for deconvolver, name in (
-        ("asp", "refinement_fraction"),
-        ("hogbom", "asp_residual_component_positive_only"),
-        ("hogbom_many_threads", "asp_residual_component_positive_only"),
+    of_asp = {"asp_residual_component_positive_only", "asp_min_mask_coverage"}
+    for deconvolver, names in (
+        ("asp", {"refinement_fraction"}),
+        ("hogbom", of_asp),
+        ("hogbom_many_threads", of_asp),
     ):
         for threshold in (1e-3, 0):
             params = given | {"threshold": threshold}
             completed = complete_cycle_control_params(params, True, deconvolver)
-            assert completed.keys() == (given | others).keys() - {name}
+            assert completed.keys() == (given | others).keys() - names
 
 
 @pytest.mark.parametrize(

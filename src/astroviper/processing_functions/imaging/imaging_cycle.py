@@ -468,6 +468,12 @@ def imaging_cycle(
           that can be negative gets a false flux on the scales that no baseline
           measures if these wide components have only one sign. Asp only.
           Default ``True``, with ``beam_models`` ``None``. No CASA equivalent.
+        - ``asp_min_mask_coverage`` : The least share of the flux of a wide
+          component that must lie on the clean mask, at least 0 and below 1.
+          With 0.995 no component is wider than about a third of the mask, and a
+          part of the broad emission stays in the residual. A low value lets
+          components put flux beside the mask. Asp only. Default 0.995, with
+          ``beam_models`` 0.7. No CASA equivalent.
         - ``asp_scale_significance`` : If ``True``, Asp measures the noise of
           the residual smoothed with each of its initial scales and, once the
           peak is below ``threshold_per_cycle``, goes on cleaning the most

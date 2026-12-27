@@ -1741,7 +1741,7 @@ def asp_clean(
           share of 0.995 takes about 3.3 scale sizes of mask around the centre;
           a source that fills its mask loses its wide scales, which can take
           two to four times the iterations. With 0 only the centre must be on
-          the mask. Default 0.995.
+          the mask. Default 0.995; an imager with ``beam_models`` gives 0.7.
 
         Note: ``clean_box`` is ignored by the Asp algorithm (use a mask
         instead).

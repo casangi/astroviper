@@ -69,7 +69,8 @@ The deconvolvers have the largest arrays of an imaging run. Keep them small:
   (`work_`, 16 bytes for each pixel), so one transform of the residual is enough
   for all scales. The fits and the updates use the same array.
 - `asp_min_mask_coverage` is the smallest part of the flux of a component that
-  must be inside the mask.
+  must be inside the mask. With beam models it is 0.7, because the automatic mask
+  follows the emission closely (`WIDE_FIELD_CYCLE_CONTROL`).
 - `asp_residual_components` starts a model update with components that have the
   shape of the residual (Ma, Zhang and Zhang 2026). `asp_scale_significance`
   also cleans smooth emission below the threshold that is significant at its

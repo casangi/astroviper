@@ -137,6 +137,17 @@ WIDE_FIELD_CYCLE_CONTROL = {
     # -0.4 Jy with both signs; with the wrong beam 1.0 and -0.1 Jy in V, which was empty. In
     # I it had 29 Jy with positive components and 18 Jy with both signs.
     "asp_residual_component_positive_only": None,
+    # The automatic mask follows the emission closely. With 0.995 no component of Asp fits
+    # into it whose FWHM is more than a third of its width: a part of the broad emission
+    # stays in the residual, and the image keeps a negative bowl around the source. Measured
+    # with noise on a radio galaxy of 5 arcmin, in two channels, with the beams of the VLA.
+    # The rms error of Stokes I in per cent of the peak was 0.033 and 0.127 with 0.995, 0.027
+    # and 0.102 with 0.9, 0.028 and 0.082 with 0.7, 0.032 and 0.076 with 0.5 and 0.029 and
+    # 0.073 with 0. A low value puts more false flux beside the source: 11, 11, 22, 42 and
+    # 34 mJy in the first channel, of 3.4 Jy. The run times were about the same. A mosaic
+    # with broader emission had the same errors with 0.995, 0.9 and 0.7 and took a third
+    # longer with the two lower values. With 0.5 one of its model updates diverged.
+    "asp_min_mask_coverage": 0.7,
 }
 
 
