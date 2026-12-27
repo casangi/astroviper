@@ -197,6 +197,7 @@ CHAIN = {
     ): KEYWORD,
     (f"{DC}/aspclean/deconvolver_asp.py", "DeconvolverAsp.deconvolve"): KEYWORD,
     (f"{DC}/mtmfs/deconvolver_mtmfs.py", "DeconvolverMtmfs.deconvolve"): KEYWORD,
+    (f"{DC}/deconvolver_resolve.py", "DeconvolverResolve.deconvolve"): KEYWORD,
     # the imagers: the interfaces of the families and their implementations
     (f"{IM}/imager_cube_base.py", "ImagerCube.imaging_setup"): KEYWORD,
     (f"{IM}/imager_cube_base.py", "ImagerCube.residual_update"): KEYWORD,
@@ -470,6 +471,9 @@ DOCUMENTED_BY = {
 
 #: Keyword functions that take ``kernels`` and do not read it: their entry.
 UNUSED = {
+    (f"{DC}/deconvolver_resolve.py", "DeconvolverResolve.deconvolve"): [
+        "Resolve supplies its own operators and does not select AstroViper kernels.",
+    ],
     (f"{DC}/mtmfs/deconvolver_mtmfs.py", "DeconvolverMtmfs.deconvolve"): [
         "Not used: no kernel of the MT-MFS model update has other",
         "implementations (see :mod:`astroviper._kernels`).",

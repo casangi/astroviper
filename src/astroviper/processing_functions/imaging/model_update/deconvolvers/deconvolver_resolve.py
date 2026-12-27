@@ -39,10 +39,16 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
         image_data_group_out_name,
         processing_function_threads=1,
         *,
-        kernels=None,
+        kernels: str | dict | None = None,
         input_checked=False,
     ):
-        """Infer the Stokes I posterior and install its mean as the total model."""
+        """Infer the Stokes I posterior and install its mean as the total model.
+
+        Parameters
+        ----------
+        kernels : str, dict or None, optional
+            Resolve supplies its own operators and does not select AstroViper kernels.
+        """
         import time
         from dataclasses import fields, replace
 
