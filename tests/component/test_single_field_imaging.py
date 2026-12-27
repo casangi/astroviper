@@ -504,6 +504,7 @@ def _image_params(ps_xdt):
 def _check_imaging_dict(
     imaging_dict,
     expected,
+    img_av_xds,
     rtol=1e-5,
     atol=1e-8,
     loose_fields=frozenset(),
@@ -515,7 +516,9 @@ def _check_imaging_dict(
     given as an ``(imaging, model_update)`` tuple. Integer fields (max_iter, iter_done,
     masksum), string fields (stokes, stop_description) and the stop code are
     compared exactly; every other (floating-point) field -- scalar or per-cycle
-    history list -- is compared with ``np.allclose`` at ``rtol``/``atol``.
+    history list -- in the reference record is compared with ``np.allclose``
+    at ``rtol``/``atol``. The final flat-noise RMS is checked against the
+    saved residual and primary beam for each plane.
 
     Fields named in ``loose_fields`` are instead compared by MAGNITUDE at
     ``loose_rtol`` with a peak-scaled ``atol`` (``loose_rtol * max|expected|``).
@@ -534,13 +537,28 @@ def _check_imaging_dict(
     assert set(actual) == set(expected), (
         f"imaging_dict planes {sorted(actual)} != expected {sorted(expected)}"
     )
+    flat_noise = img_av_xds["SKY_RESIDUAL"] * img_av_xds["PRIMARY_BEAM"]
+    mean_square = (flat_noise.where(np.isfinite(flat_noise)) ** 2).mean(
+        dim=("l", "m"), skipna=True, dtype=np.float64
+    )
+    expected_rms = (
+        np.sqrt(mean_square).transpose("time", "polarization", "frequency").values
+    )
     for key, exp_fields in expected.items():
         got = actual[key]
+        required_fields = exp_fields.keys() | {"final_flat_noise_rms"}
         # the per-cycle statistics of the residual, the times of the cycle and
         # the component counts are not pinned
-        assert set(exp_fields) <= set(got) and set(got) - set(exp_fields) <= (
+        assert required_fields <= set(got) and set(got) - required_fields <= (
             UNPINNED_RECORD_FIELDS
-        ), f"plane {key}: fields {sorted(got)} != expected {sorted(exp_fields)}"
+        ), f"plane {key}: fields {sorted(got)} != expected {sorted(required_fields)}"
+        np.testing.assert_allclose(
+            got["final_flat_noise_rms"],
+            expected_rms[key],
+            rtol=1e-12,
+            atol=0,
+            err_msg=f"plane {key} final_flat_noise_rms",
+        )
         for field, exp_val in exp_fields.items():
             val = got[field]
             if field == "stop_code":
@@ -1318,7 +1336,7 @@ def test_single_field_imaging_niter100(plot_saver, processing_function_threads):
     print("imaging_dict (global channel numbering):")
     print_imaging_dict(imaging_dict["deconvolution"])
     _check_imaging_dict(
-        imaging_dict["deconvolution"], EXPECTED_DECONVOLVE_DICT_NITER100
+        imaging_dict["deconvolution"], EXPECTED_DECONVOLVE_DICT_NITER100, img_av_xds
     )
     _check_image_statistics(imaging_dict, img_av_xds, expect_mask=True)
 
@@ -1462,6 +1480,7 @@ def test_single_field_imaging_multi_cycle(
         _check_imaging_dict(
             imaging_dict["deconvolution"],
             expected_dict,
+            img_av_xds,
             loose_fields=loose_fields,
             loose_rtol=MULTI_CYCLE_SINGLE_DICT_RTOL,
         )
