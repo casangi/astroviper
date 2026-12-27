@@ -3574,8 +3574,8 @@ def model_update_continuum_single_field(
     import pandas as pd
     import toolviper.utils.logger as logger
 
-    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
-        DECONVOLVERS,
+    from astroviper.processing_functions.imaging.imager_continuum_base import (
+        continuum_deconvolver,
     )
     from astroviper.processing_functions.imaging.utils import (
         check_convergence,
@@ -3707,7 +3707,7 @@ def model_update_continuum_single_field(
     # healthy residual.
     if (
         imager.approximate_hessian
-        and not DECONVOLVERS[deconvolver].peak_residual_can_rise
+        and not continuum_deconvolver(deconvolver).peak_residual_can_rise
     ):
         diverged = check_refreshed_residual_divergence(
             cycle_control_state, residual_imaging_dict
@@ -3751,20 +3751,15 @@ def model_update_continuum_single_field(
             cycle_control_state, residual_imaging_dict, sensitivity=sensitivity
         )
 
-    if deconvolver == "resolve":
-        state = input_params.get("deconvolver_state")
-        if (
-            state is not None
-            and state.diagnostics.get("converged")
-            and not input_params.get("exact_residual_stopping")
-        ):
-            cycle_control_state["max_iter_remaining"][...] = 0
-    stokes_i_only = deconvolver == "resolve" or input_params.get(
-        "exact_residual_stopping"
-    )
-    pol = list(img_xds.polarization.values).index("I") if stokes_i_only else None
+    backend = continuum_deconvolver(deconvolver)
+    exact_depth = input_params.get("exact_residual_stopping", False)
+    stokes = "I" if exact_depth else backend.active_stokes
+    pol = list(img_xds.polarization.values).index(stokes) if stokes else None
     stopcode, stopdesc = check_convergence(
-        cycle_control_state, residual_imaging_dict, pol=pol
+        cycle_control_state,
+        residual_imaging_dict,
+        pol=pol,
+        accept_algorithm_convergence=not exact_depth,
     )
     if stopcode.imaging != 0:
         # No processing-function update follows convergence. Validate the
@@ -3841,12 +3836,10 @@ def model_update_continuum_single_field(
     # -------------------------------------------------------------
     start = time.time()
 
-    resolve_context = {"state": input_params.get("deconvolver_state")}
-    if deconvolver == "resolve":
-        deconvolve_params["resolve_context"] = resolve_context
-        deconvolve_params["resolve"] = input_params.get(
-            "resolve_deconvolver_params", {}
-        )
+    if backend.returns_state:
+        deconvolve_params["deconvolver_state"] = input_params.get("deconvolver_state")
+    if backend.options_parameter:
+        deconvolve_params[backend.name] = input_params.get("deconvolver_options", {})
     previous_model_xds = input_params.get("model_xds")
     if previous_model_xds is not None:
         residual = img_xds["SKY_RESIDUAL"]
@@ -3855,10 +3848,7 @@ def model_update_continuum_single_field(
         model.attrs = previous_model.attrs.copy()
         img_xds["SKY_MODEL"] = model
 
-    (
-        deconvolve_dict,
-        model_update_return_df,
-    ) = imager.model_update(
+    update = imager.model_update(
         img_xds,
         deconvolver,
         deconvolve_params,
@@ -3870,6 +3860,8 @@ def model_update_continuum_single_field(
         product_config=input_params,
         hessian_cache=hessian_cache,
     )
+    deconvolve_dict, model_update_return_df = update[:2]
+    next_state = update[2] if backend.returns_state else None
     copy_residual_statistics(deconvolve_dict, residual_imaging_dict)
 
     timing["T_model_update"] = time.time() - start
@@ -3919,7 +3911,7 @@ def model_update_continuum_single_field(
         "timing_node_tasks": input_data.get("timing_node_tasks"),
         "timing_model_update": node_timing_df,
         "deconvolution": combined_deconvolve_dict,
-        "deconvolver_state": resolve_context["state"],
+        "deconvolver_state": next_state,
         "residual_converged": False,
         "residual_statistics": residual_imaging_dict,
         "cycle_control_state": cycle_control_state,

@@ -15,6 +15,13 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
     label = "Resolve"
     imaging_kinds = ("continuum",)
     peak_residual_can_rise = True
+    returns_state = True
+    prefers_same_worker = True
+    supports_acceleration = False
+    active_stokes = "I"
+    retained_products = ("SKY_POSTERIOR_MEAN", "SKY_POSTERIOR_STD")
+    retained_attributes = ("resolve_deconvolution",)
+    options_parameter = "resolve_deconvolver_params"
 
     @staticmethod
     def prepare_restoration(residual_da, psf_da):
@@ -43,12 +50,22 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
         import pandas as pd
         import xarray as xr
 
+        from astroviper.processing_functions.imaging.utils.cycle_control import (
+            IMAGING_CONTINUE,
+            MODEL_UPDATE_CONVERGED,
+            MODEL_UPDATE_MAX_ITER_PER_CYCLE,
+            MODEL_UPDATE_THRESHOLD_PER_CYCLE,
+            StopCode,
+        )
+        from astroviper.processing_functions.imaging.utils.imaging_dict import (
+            add_to_imaging_dict,
+        )
+        from astroviper.utils.data_group_tools import modify_data_groups_xds
+
         residual_data_group = img_xds.attrs["data_groups"][image_data_group_in_name]
         residual = img_xds[residual_name]
         psf = img_xds[psf_name]
-        deconvolver_state = deconvolve_params.setdefault("resolve_context", {}).get(
-            "state"
-        )
+        deconvolver_state = deconvolve_params.get("deconvolver_state")
         if residual.sizes.get("time", 1) != 1:
             raise NotImplementedError(
                 "The initial Resolve continuum backend supports one time plane."
@@ -105,6 +122,57 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
         )
         mask = None if support is None else support[0, polarization_index]
 
+        shape = (1, 1, residual.sizes["polarization"])
+        index = (0, 0, polarization_index)
+        threshold = float(
+            np.broadcast_to(deconvolve_params.get("threshold_per_cycle", 0.0), shape)[
+                index
+            ]
+        )
+        remaining = int(
+            np.broadcast_to(
+                deconvolve_params.get("max_iter_per_cycle_updated", -1), shape
+            )[index]
+        )
+        peak = float(
+            np.max(
+                np.abs(residual_plane),
+                where=True if mask is None else mask,
+                initial=0.0,
+            )
+        )
+        if remaining == 0 or (threshold > 0 and peak <= threshold):
+            if "SKY_MODEL" not in img_xds:
+                img_xds["SKY_MODEL"] = xr.zeros_like(residual)
+            modify_data_groups_xds(
+                img_xds,
+                data_group_out_name=image_data_group_out_name,
+                data_group_out={**residual_data_group, "sky": "SKY_MODEL"},
+                description="Accumulated Resolve posterior mean.",
+            )
+            reason = (
+                MODEL_UPDATE_MAX_ITER_PER_CYCLE
+                if remaining == 0
+                else MODEL_UPDATE_THRESHOLD_PER_CYCLE
+            )
+            stats = {}
+            add_to_imaging_dict(
+                stats,
+                {
+                    "iter_done": 0,
+                    "peakres": peak,
+                    "start_peakres": peak,
+                    "model_flux": float(previous_plane.sum()),
+                    "start_model_flux": float(previous_plane.sum()),
+                    "threshold_per_cycle": threshold,
+                    "stop_code": StopCode(IMAGING_CONTINUE, reason),
+                },
+                time=0,
+                pol=polarization_index,
+                chan=0,
+            )
+            return stats, pd.DataFrame({"T_resolve": [0.0]}), deconvolver_state
+
         resolve_options = dict(deconvolve_params.get("resolve", {}))
         normalization_name = residual_data_group.get("visibility_normalization")
         frozen_noise_scale = (
@@ -156,17 +224,10 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
         if unknown:
             raise ValueError(f"Unknown Resolve deconvolver options: {sorted(unknown)}")
         config = ResolveDeconvolverConfig(**resolve_options)
-        limit = deconvolve_params.get("max_iter_per_cycle_updated")
-        if limit is not None:
-            remaining = int(
-                np.broadcast_to(limit, (1, 1, residual.sizes["polarization"]))[
-                    0, 0, polarization_index
-                ]
+        if remaining >= 0:
+            config = replace(
+                config, n_vi_iterations=min(config.n_vi_iterations, remaining)
             )
-            if remaining >= 0:
-                config = replace(
-                    config, n_vi_iterations=min(config.n_vi_iterations, remaining)
-                )
 
         pixel_size = []
         for dimension in spatial_dims:
@@ -201,8 +262,6 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
         residual.data[0, 0, polarization_index] -= np.asarray(
             engine._apply_response(result.model_increment)
         )
-
-        from astroviper.utils.data_group_tools import modify_data_groups_xds
 
         modify_data_groups_xds(
             img_xds,
@@ -245,10 +304,14 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
             "diagnostics": result.diagnostics,
         }
 
-        from astroviper.processing_functions.imaging.utils.imaging_dict import (
-            add_to_imaging_dict,
-        )
-
+        # A variational solve is a single model update. Test its resulting residual
+        # against the per-cycle target; the next visibility refresh verifies depth.
+        if result.diagnostics["converged"]:
+            reason = MODEL_UPDATE_CONVERGED
+        elif threshold > 0 and result.diagnostics["peak_residual_after"] <= threshold:
+            reason = MODEL_UPDATE_THRESHOLD_PER_CYCLE
+        else:
+            reason = MODEL_UPDATE_MAX_ITER_PER_CYCLE
         deconvolve_dict = {}
         max_sidelobe = float(np.max(np.abs(img_xds[max_sidelobe_name].values)))
         add_to_imaging_dict(
@@ -269,7 +332,8 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
                         (residual.sizes["polarization"],),
                     )[polarization_index]
                 ),
-                "stop_code": None,
+                "stop_code": StopCode(IMAGING_CONTINUE, reason),
+                "threshold_per_cycle": threshold,
                 "converged": result.diagnostics["converged"],
                 "relative_posterior_change": result.diagnostics[
                     "relative_posterior_change"
@@ -283,7 +347,6 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
             pol=polarization_index,
             chan=0,
         )
-        deconvolve_params["resolve_context"]["state"] = result.state
         return_df = pd.DataFrame(
             {
                 "T_resolve": [time.time() - start],
@@ -291,4 +354,4 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
                 "resolve_operator_cache_hit": [operator_cache_hit],
             }
         )
-        return deconvolve_dict, return_df
+        return deconvolve_dict, return_df, result.state

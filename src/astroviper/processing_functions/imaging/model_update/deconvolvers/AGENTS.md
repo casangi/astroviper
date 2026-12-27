@@ -7,6 +7,8 @@
 | `asp` | `DeconvolverPixels` | Gaussian components of adaptive scale | Cube, continuum with one Taylor term |
 | `mtmfs` | `DeconvolverTaylorTerms` | Taylor terms on fixed scales | Continuum with two to four Taylor terms |
 
+A stateful backend declares `returns_state` and returns its updated state after the statistics and timing. `retained_products` and `retained_attributes` declare what to preserve across a final residual refresh. `prefers_same_worker`, `supports_acceleration`, and `active_stokes` describe scheduling and cycle-control requirements. Resolve uses this interface for one Taylor term of Stokes I.
+
 There are two families because the algorithms work on different data.
 `DeconvolverPixels.deconvolve` gets cubes of independent planes.
 `DeconvolverTaylorTerms.deconvolve` gets the image dataset, because the Taylor

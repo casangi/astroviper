@@ -374,8 +374,11 @@ def test_every_deconvolver_returns_the_structures_of_its_family(name):
             "residual",
             "model",
         )
-        assert isinstance(returned, tuple) and len(returned) == 2
-        imaging_dict, timing_df = returned
+        assert (
+            isinstance(returned, tuple)
+            and len(returned) == 2 + deconvolver.returns_state
+        )
+        imaging_dict, timing_df = returned[:2]
         assert isinstance(imaging_dict, dict) and imaging_dict
         assert isinstance(timing_df, pd.DataFrame) and len(timing_df) == 1
         assert img_xds.SKY_MODEL.any()

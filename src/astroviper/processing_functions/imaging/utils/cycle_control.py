@@ -72,6 +72,7 @@ IMAGING_DIVERGENCE = 5  # Model update or refreshed residual diverged
 IMAGING_ZERO_MASK = 7  # Zero mask (no valid pixels)
 IMAGING_MAX_CYCLES = 9  # Reached imaging cycle limit (max_cycles)
 IMAGING_ENTROPY = 10  # Entropy of the residual passed its maximum (entropy_stop)
+IMAGING_ALGORITHM = 11
 
 # Model update stop codes (per-cycle convergence): the iteration control stop
 # code the deconvolver reports for every plane (deconvolvers/include/
@@ -83,6 +84,7 @@ MODEL_UPDATE_MAX_ITER_PER_CYCLE = (
 MODEL_UPDATE_THRESHOLD_PER_CYCLE = 2  # Peak residual below threshold_per_cycle
 MODEL_UPDATE_DIVERGENCE = 4  # Divergence detected by the deconvolver
 MODEL_UPDATE_ALGORITHM = 5  # A stop test of the deconvolver itself (Asp)
+MODEL_UPDATE_CONVERGED = 6  # Backend declares the accumulated model converged
 
 # A plane whose model update did no iteration cannot change its residual, so a
 # second identical imaging cycle would follow, and a third. After this many
@@ -96,6 +98,7 @@ AUTO_MAX_CYCLES = "auto"
 # Stop code descriptions for imaging cycle codes
 IMAGING_STOP_DESCRIPTIONS = {
     IMAGING_CONTINUE: "Continue imaging cycles",
+    IMAGING_ALGORITHM: "Deconvolver convergence criterion reached",
     IMAGING_MAX_ITER: "Reached max_iter",
     IMAGING_THRESHOLD: "Reached threshold (peak residual within the mask)",
     IMAGING_NO_PROGRESS: "No progress (model updates did no iterations)",
@@ -108,6 +111,7 @@ IMAGING_STOP_DESCRIPTIONS = {
 # Stop code descriptions for model update codes
 MODEL_UPDATE_STOP_DESCRIPTIONS = {
     MODEL_UPDATE_CONTINUE: "No model update ran",
+    MODEL_UPDATE_CONVERGED: "Deconvolver convergence criterion reached",
     MODEL_UPDATE_MAX_ITER_PER_CYCLE: "Reached max_iter_per_cycle_updated",
     MODEL_UPDATE_THRESHOLD_PER_CYCLE: "Reached threshold_per_cycle",
     MODEL_UPDATE_DIVERGENCE: "Possible divergence detected",
@@ -1443,6 +1447,8 @@ def check_convergence(
     pol: int | None = None,
     chan: int | None = None,
     model_update_ran: bool = False,
+    *,
+    accept_algorithm_convergence: bool = True,
 ) -> tuple[StopCode, str]:
     """
     Cycle control: the stop test on the residual of a residual update.
@@ -1527,6 +1533,9 @@ def check_convergence(
 
     chan : int, optional
         Filter by specific channel index
+    accept_algorithm_convergence : bool, optional
+        Honor a backend that declares its accumulated model converged. Disable
+        this when the caller requires a visibility-refreshed residual depth.
     model_update_ran : bool, optional
         ``True`` when ``imaging_dict`` is the result of a model update:
         it is booked first (:func:`record_model_update`) and then tested.
@@ -1605,6 +1614,10 @@ def check_convergence(
         #   5 divergence, 6 imaging cycle limit, 7 no progress
         if masksum == 0:
             maj = IMAGING_ZERO_MASK
+        elif (
+            accept_algorithm_convergence and model_update_code == MODEL_UPDATE_CONVERGED
+        ):
+            maj = IMAGING_ALGORITHM
         elif remaining <= 0:
             maj = IMAGING_MAX_ITER
         elif threshold > 0 and peak_residual <= threshold * (

@@ -11,19 +11,17 @@ pytest.importorskip("resolve.re.fast_deconvolution")
 
 
 def _update(image, name, params, previous_model_xds=None, deconvolver_state=None):
-    context = {"state": deconvolver_state}
     if previous_model_xds is not None:
         image["SKY_MODEL"] = previous_model_xds.SKY_MODEL.copy(deep=True)
-    stats, timing = DECONVOLVERS[name].deconvolve(
+    return DECONVOLVERS[name].deconvolve(
         image,
-        {**params, "resolve_context": context},
+        {**params, "deconvolver_state": deconvolver_state},
         "SKY_RESIDUAL",
         "POINT_SPREAD_FUNCTION",
         "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
         "residual",
         "model",
     )
-    return stats, timing, context["state"]
 
 
 def _continuum_image(shape=(12, 12)):
@@ -76,6 +74,30 @@ def _continuum_image(shape=(12, 12)):
         },
     )
     return xds
+
+
+def test_resolve_reports_per_cycle_depth():
+    from astroviper.processing_functions.imaging.utils.cycle_control import (
+        MODEL_UPDATE_THRESHOLD_PER_CYCLE,
+    )
+
+    image = _continuum_image()
+    original = image.SKY_RESIDUAL.copy(deep=True)
+    stats, _, state = _update(
+        image,
+        "resolve",
+        {
+            "threshold_per_cycle": np.array([[[10.0]]]),
+            "resolve": {"n_vi_iterations": 0, "prior_mean": 0.1},
+        },
+    )
+    assert state is None
+    assert stats[Key(0, 0, 0)]["iter_done"] == [0]
+    xr.testing.assert_equal(original, image.SKY_RESIDUAL)
+    assert (
+        stats[Key(0, 0, 0)]["stop_code"].model_update
+        == MODEL_UPDATE_THRESHOLD_PER_CYCLE
+    )
 
 
 def test_resolve_continuum_backend_returns_increment_and_state():

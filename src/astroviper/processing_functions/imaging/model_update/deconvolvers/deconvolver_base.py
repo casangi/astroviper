@@ -62,6 +62,13 @@ class Deconvolver(metaclass=Interface):
     records_iteration_history = False
     subtracts_double_size_psf = False
     peak_residual_can_rise = False
+    returns_state = False
+    prefers_same_worker = False
+    supports_acceleration = True
+    active_stokes = None
+    retained_products = ()
+    retained_attributes = ()
+    options_parameter = None
 
     @staticmethod
     @abstractmethod
@@ -204,4 +211,7 @@ class DeconvolverTaylorTerms(Deconvolver):
         timing : pandas.DataFrame
             One row of times in seconds, ``T_model_update_cycle`` of the whole
             model update among them.
+        state : object, optional
+            Backends declaring ``returns_state`` return a third value. On the next
+            update they receive it as ``deconvolve_params["deconvolver_state"]``.
         """

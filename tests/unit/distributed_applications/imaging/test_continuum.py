@@ -720,6 +720,7 @@ def _run_tw_hydra_continuum(
     *,
     deconvolver="mtmfs",
     resolve_options=None,
+    exact_depth=False,
     mvc_model_update_approximation="local_beam_moments",
     cycle_control_params=None,
     image_param_overrides=None,
@@ -780,14 +781,8 @@ def _run_tw_hydra_continuum(
             cycle_control_params=cycle_control_params,
             gridder="anti_alias",
             deconvolver=deconvolver,
-            **(
-                {
-                    "resolve_deconvolver_params": resolve_options,
-                    "exact_residual_stopping": True,
-                }
-                if resolve_options is not None
-                else {}
-            ),
+            resolve_deconvolver_params=resolve_options,
+            exact_residual_stopping=exact_depth,
             restore=restore,
             restoration_output=restoration_output,
             restoring_beam=restoring_beam,
@@ -921,7 +916,10 @@ def test_tw_hydra_mvc_local_beam_moments_are_frequency_partition_invariant(
 
 
 @pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
-def test_tw_hydra_resolve_posterior(tmp_path, tw_hydra_store, continuum_mode):
+@pytest.mark.parametrize("exact_depth", [False, True])
+def test_tw_hydra_resolve_posterior(
+    tmp_path, tw_hydra_store, continuum_mode, exact_depth
+):
     pytest.importorskip("resolve.re.fast_deconvolution")
     ps = open_processing_set(str(tw_hydra_store))
     result, disk = _run_tw_hydra_continuum(
@@ -932,7 +930,9 @@ def test_tw_hydra_resolve_posterior(tmp_path, tw_hydra_store, continuum_mode):
         continuum_mode,
         {"weighting": "natural", "weighting_scope": "local"},
         deconvolver="resolve",
+        exact_depth=exact_depth,
         resolve_options={
+            "residual_tolerance": 1e6,
             "n_vi_iterations": 1,
             "maxiter": 2,
             "cg_maxiter": 2,
@@ -951,11 +951,20 @@ def test_tw_hydra_resolve_posterior(tmp_path, tw_hydra_store, continuum_mode):
             "max_iter_per_cycle": 2,
         },
     )
-    assert result["deconvolver_state"].major_cycle == 2
-    assert len(result["exact_residual_history"]) == 3
+    if exact_depth:
+        assert result["deconvolver_state"].major_cycle == 2
+        assert len(result["exact_residual_history"]) == 3
+        assert result["image"].attrs["resolve_deconvolution"]["operator_cache_hit"]
+    else:
+        from astroviper.processing_functions.imaging.utils.cycle_control import (
+            IMAGING_ALGORITHM,
+        )
+
+        assert result["stopcode"].imaging == IMAGING_ALGORITHM
+        assert result["deconvolver_state"].major_cycle == 1
+        assert result["cycle_control_state"]["max_iter_remaining"].min() > 0
     np.testing.assert_allclose(disk.SKY_MODEL, disk.SKY_POSTERIOR_MEAN)
     assert disk.SKY_POSTERIOR_STD.notnull().all()
-    assert result["image"].attrs["resolve_deconvolution"]["operator_cache_hit"]
 
 
 def test_resolve_stops_on_dirty_image_at_requested_depth(tmp_path, tw_hydra_store):
@@ -969,6 +978,7 @@ def test_resolve_stops_on_dirty_image_at_requested_depth(tmp_path, tw_hydra_stor
         {"weighting": "natural", "weighting_scope": "local"},
         deconvolver="resolve",
         resolve_options={},
+        exact_depth=True,
         image_param_overrides={"n_taylor_terms": 1},
     )
     assert result["deconvolver_state"] is None

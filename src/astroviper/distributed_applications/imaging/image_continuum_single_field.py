@@ -650,8 +650,8 @@ def _continuum_image_for_disk(img_xds, image_data_variables_keep):
 ###############################################################################
 
 
-def _resolve_append_worker():
-    """Keep the fitted Resolve convolution operators on one Dask worker."""
+def _select_append_worker():
+    """Select a stable worker for a backend with a process-local cache."""
     from distributed import get_client
 
     try:
@@ -3175,10 +3175,10 @@ def image_continuum_single_field(
         processing_function_threads, "dask"
     )
 
-    if resolve_deconvolver_params and deconvolver != "resolve":
-        raise ValueError("resolve_deconvolver_params requires deconvolver=resolve")
-    if deconvolver == "resolve" and cycle_acceleration != "none":
-        raise ValueError("The Resolve posterior requires cycle_acceleration=none")
+    from astroviper.processing_functions.imaging.imager_continuum_base import (
+        continuum_deconvolver,
+    )
+
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
             CONTINUUM_SINGLE_FIELD,
@@ -3186,6 +3186,14 @@ def image_continuum_single_field(
         )
 
         check_config(locals(), mode=CONTINUUM_SINGLE_FIELD, require_complete=True)
+    backend = continuum_deconvolver(deconvolver)
+    supplied_options = {"resolve_deconvolver_params": resolve_deconvolver_params}
+    for parameter, options in supplied_options.items():
+        if options and parameter != backend.options_parameter:
+            raise ValueError(f"{deconvolver} does not accept {parameter}")
+    if cycle_acceleration != "none" and not backend.supports_acceleration:
+        raise ValueError(f"{backend.label} requires cycle_acceleration=none")
+    backend_options = supplied_options.get(backend.options_parameter) or {}
     if exact_residual_stopping:
         cycle_control_params = {**cycle_control_params, "threshold_tolerance": 0.0}
 
@@ -3249,12 +3257,14 @@ def image_continuum_single_field(
     # weighting always takes the local path and never builds density graphs.
     weighting_scope = imaging_weighting_scope(imaging_weights_params)
 
-    if deconvolver == "resolve":
-        image_data_variables_keep = list(
-            dict.fromkeys(
-                [*image_data_variables_keep, "sky_posterior_mean", "sky_posterior_std"]
-            )
+    image_data_variables_keep = list(
+        dict.fromkeys(
+            [
+                *image_data_variables_keep,
+                *(name.lower() for name in backend.retained_products),
+            ]
         )
+    )
     image_data_variables_keep = _kept_continuum_image_variables(
         image_data_variables_keep,
         image_params,
@@ -3571,9 +3581,9 @@ def image_continuum_single_field(
         cycle_acceleration_state_xds = None
         observed_visibility_grid_xds = None
         observed_visibility_grid_mapping = None
-        append_worker = _resolve_append_worker() if deconvolver == "resolve" else None
+        append_worker = _select_append_worker() if backend.prefers_same_worker else None
         last_cycle_return_dict = None
-        posterior = None
+        retained = None
         exact_history = []
         n_cycles = 0
         timing_graphs = []
@@ -3680,7 +3690,7 @@ def image_continuum_single_field(
             # Configure the global continuum model-update append node.
             # ---------------------------------------------------------
             append_input_params = {
-                "resolve_deconvolver_params": resolve_deconvolver_params or {},
+                "deconvolver_options": backend_options,
                 "exact_residual_stopping": exact_residual_stopping,
                 "deconvolver_state": (last_cycle_return_dict or {}).get(
                     "deconvolver_state"
@@ -3826,13 +3836,10 @@ def image_continuum_single_field(
                         ],
                     }
                 )
-            if (
-                deconvolver == "resolve"
-                and "SKY_POSTERIOR_STD" in cycle_return_dict["image"]
+            if backend.retained_products and all(
+                name in cycle_return_dict["image"] for name in backend.retained_products
             ):
-                posterior = cycle_return_dict["image"][
-                    ["SKY_POSTERIOR_MEAN", "SKY_POSTERIOR_STD"]
-                ]
+                retained = cycle_return_dict["image"][list(backend.retained_products)]
             cycle_control_state = cycle_return_dict["cycle_control_state"]
 
             # ---------------------------------------------------------
@@ -3976,11 +3983,10 @@ def image_continuum_single_field(
         # =============================================================
 
         return_dict = final_return_dict
-        if posterior is not None:
-            return_dict["image"].update(posterior)
-            return_dict["image"].attrs["resolve_deconvolution"] = posterior.attrs[
-                "resolve_deconvolution"
-            ]
+        if retained is not None:
+            return_dict["image"].update(retained)
+            for name in backend.retained_attributes:
+                return_dict["image"].attrs[name] = retained.attrs[name]
         if exact_history:
             peak = exact_history[-1]["peak_residual"]
             threshold = cycle_control_params.get("threshold", 0.0)

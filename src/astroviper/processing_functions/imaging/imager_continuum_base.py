@@ -13,7 +13,15 @@ from astroviper.processing_functions.imaging.model_update.continuum_model import
 from astroviper.processing_functions.imaging.model_update.continuum_residual_statistics import (
     build_continuum_residual_imaging_dict,
 )
+from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+    DECONVOLVERS,
+)
 from astroviper.utils.param_docs import shares_param_docs
+
+
+def continuum_deconvolver(name):
+    """Return the backend whose capabilities govern the continuum model update."""
+    return DECONVOLVERS[name]
 
 
 class ImagerContinuum(Imager):
