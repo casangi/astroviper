@@ -618,7 +618,8 @@ def fft(
     x : numpy.ndarray
         Input array.
     n, axis, norm, overwrite_x
-        As ``scipy.fft.fft``.
+        As ``scipy.fft.fft``. With ``overwrite_x`` and no ``n``, a complex 2-D ``x``
+        is transformed in place under ``"numpy"``, as by ``ifft``.
     processing_function_threads : int, optional
         As ``fft2``.
     fft_backend : {"numpy", "scipy", "pyfftw"}
@@ -638,6 +639,9 @@ def fft(
     """
     library = _library(fft_backend)
     if fft_backend == "numpy":
+        if overwrite_x and n is None and x.dtype.kind == "c" and x.ndim == 2:
+            other = -1 if axis in (-2, 0) else -2
+            return _numpy_lines(library.fft, x, x, axis, other, norm=norm)
         return library.fft(x, n=n, axis=axis, norm=norm)
     return library.fft(
         x,
@@ -741,7 +745,8 @@ def rfft(
     x : numpy.ndarray
         Real input array.
     n, axis, norm, overwrite_x
-        As ``scipy.fft.rfft``.
+        As ``scipy.fft.rfft``. A 2-D ``x`` along its last axis is transformed under
+        ``"numpy"`` 8 lines at a time, as by ``irfft``.
     processing_function_threads : int, optional
         As ``fft2``.
     fft_backend : {"numpy", "scipy", "pyfftw"}
@@ -761,6 +766,13 @@ def rfft(
     """
     library = _library(fft_backend)
     if fft_backend == "numpy":
+        if x.ndim == 2 and axis in (-1, 1):
+            n_points = x.shape[1] if n is None else n
+            out = np.empty(
+                (x.shape[0], n_points // 2 + 1),
+                dtype=np.result_type(x.dtype, np.complex64),
+            )
+            return _numpy_lines(library.rfft, x, out, -1, -2, n=n, norm=norm)
         return library.rfft(x, n=n, axis=axis, norm=norm)
     return library.rfft(
         x,

@@ -9,6 +9,7 @@ from astroviper.processing_functions.imaging.imaging_conclude.add_point_sources 
 from astroviper.processing_functions.imaging.utils.fft_sizing import (
     next_fft_friendly_size,
 )
+from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
 from astroviper.processing_functions.visibility_prediction.point_source_list import (
     has_point_source_list,
 )
@@ -28,6 +29,13 @@ FWHM_factor = 2.0 * np.sqrt(2.0 * np.log(2.0))
 # So many FWHM from its centre a beam has 1e-7 of its peak, less than a sum with the peak
 # keeps in single precision.
 _BEAM_REACH = 2.42
+
+# The rows of a plane are transformed in parts of about so many pixels, so that no second array
+# of the size of the plane is needed. The number of rows is a multiple of this one: then each
+# row has the same place in the vectors of the processor as in a transform of all rows.
+_PIXELS_AT_ONCE = 1 << 18
+_SMALLEST_N_ROWS = 64
+_SMALL_PLANE = 1 << 20  # pixels of the largest plane that is transformed as a whole
 
 
 # -----------------------------------------------------------------------------
@@ -115,12 +123,25 @@ def elliptical_gaussian_kernel(ny, nx, major_fwhm_pix, minor_fwhm_pix, pa, dtype
     numpy.ndarray
         ``(ny, nx)`` unit-peak elliptical Gaussian.
     """
+    return _gaussian_at(
+        np.arange(ny) - ny // 2,
+        np.arange(nx) - nx // 2,
+        major_fwhm_pix,
+        minor_fwhm_pix,
+        pa,
+        dtype,
+    )
+
+
+def _gaussian_at(rows, columns, major_fwhm_pix, minor_fwhm_pix, pa, dtype):
+    """The values of :func:`elliptical_gaussian_kernel` for these rows and columns, counted
+    from its centre."""
     # Work at the image dtype (never below float32): pixel offsets are exact in
     # float32 up to 2^24 and the Gaussian argument only needs ~7 significant
     # digits, while full-plane float64 temporaries cost ~1 GB each at 11 250².
     work_dtype = np.result_type(dtype, np.float32)
-    di = (np.arange(ny, dtype=work_dtype) - ny // 2)[:, None]
-    dj = (np.arange(nx, dtype=work_dtype) - nx // 2)[None, :]
+    di = rows.astype(work_dtype)[:, None]
+    dj = columns.astype(work_dtype)[None, :]
 
     # point_spread_function_gaussian_fit measures the position angle from the m
     # axis (axis 1) towards the l axis (axis 0), the complement of the angle in
@@ -138,7 +159,7 @@ def elliptical_gaussian_kernel(ny, nx, major_fwhm_pix, minor_fwhm_pix, pa, dtype
 
     # Project onto the beam's principal axes (major along (cos theta, -sin theta))
     # and accumulate the Gaussian argument in place, so peak scratch is two
-    # (ny, nx) planes at work_dtype (the broadcasts of di/dj are the only
+    # planes at work_dtype (the broadcasts of di/dj are the only
     # full-plane allocations).
     u = di * cos_t - dj * sin_t  # major-axis coordinate (pixels)
     u /= sigma_major
@@ -210,26 +231,82 @@ def _grid_of_spectrum(spectrum, shape):
     return n_l, 2 * (n_half - 1)
 
 
+def _parts_of_rows(n_rows, n_columns, fft_backend):
+    """The rows that are transformed at a time, as slices.
+
+    One for all rows of a small plane, which is quicker, and under pyFFTW, whose transform
+    of some rows can round differently.
+    """
+    n_at_once = _PIXELS_AT_ONCE // n_columns // _SMALLEST_N_ROWS * _SMALLEST_N_ROWS
+    n_at_once = max(n_at_once, _SMALLEST_N_ROWS)
+    if n_rows * n_columns <= _SMALL_PLANE or fft_backend == "pyfftw":
+        n_at_once = max(n_rows, 1)
+    return [
+        slice(start, min(start + n_at_once, n_rows))
+        for start in range(0, n_rows, n_at_once)
+    ]
+
+
+def _half_spectrum(rows_of, shape, grid, dtype, workers, fft_backend):
+    """``rfft2`` of a plane that exists only in parts, with zeros beyond the plane.
+
+    ``rfft2`` transforms the rows, and then the columns in place. Here the rows come one
+    part after the other: the same operations on the same values, without the plane and
+    without its copy with the zeros. A plane that comes in one part goes to ``rfft2``.
+
+    Parameters
+    ----------
+    rows_of : callable
+        Gives the rows of the plane for a slice.
+    shape, grid : tuple of int
+        ``(n_l, n_m)`` of the plane and of the transform.
+    dtype : numpy.dtype
+        Of the plane.
+    workers : int
+    fft_backend : str
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(n_l, n_m // 2 + 1)`` of the grid.
+    """
+    threads = {"processing_function_threads": workers}
+    parts = _parts_of_rows(*shape, fft_backend)
+    if len(parts) == 1:
+        return fft.rfft2(
+            rows_of(parts[0]),
+            s=None if grid == tuple(shape) else grid,
+            fft_backend=fft_backend,
+            **threads,
+        )
+    spectrum = np.zeros(
+        (grid[0], grid[1] // 2 + 1), dtype=np.result_type(dtype, np.complex64)
+    )
+    for rows in parts:
+        spectrum[rows] = fft.rfft(
+            rows_of(rows), n=grid[1], fft_backend=fft_backend, **threads
+        )
+    return fft.fft(
+        spectrum, axis=-2, overwrite_x=True, fft_backend=fft_backend, **threads
+    )
+
+
 def _clean_beam_spectrum(plane, kernel_ft, workers, fft_backend):
     """``rfft2`` of a plane on the grid of ``kernel_ft``, with zeros beyond the plane,
     times ``kernel_ft``."""
     grid = _grid_of_spectrum(kernel_ft, plane.shape)
-    spectrum = fft.rfft2(
-        plane,
-        s=None if grid == plane.shape else grid,
-        processing_function_threads=workers,
-        fft_backend=fft_backend,
+    spectrum = _half_spectrum(
+        plane.__getitem__, plane.shape, grid, plane.dtype, workers, fft_backend
     )
     np.multiply(spectrum, kernel_ft, out=spectrum)
     return spectrum
 
 
-def _inverse_rfft2(spectrum, shape, workers, fft_backend="scipy"):
-    """The inverse real transform of ``spectrum`` to ``shape`` in the library
-    ``fft_backend`` names; under ``"scipy"``
-    ``scipy.fft.irfft2(spectrum, s=shape, workers=workers)``, element for
-    element, without its hidden temporary. ``spectrum`` is overwritten. Of a
-    larger grid (:func:`clean_beam_grid`) the first ``shape`` pixels are kept.
+def _rows_of_inverse(spectrum, shape, workers, fft_backend):
+    """The inverse real transform of ``spectrum``, one part of the rows after the other.
+
+    ``spectrum`` is overwritten. Of a larger grid (:func:`clean_beam_grid`) the first
+    ``shape`` pixels are kept.
 
     scipy's two-axis inverse real FFT (pocketfft in scipy 1.17, ducc0 in
     1.18) runs the complex inverse transform along the first axis into a
@@ -241,26 +318,35 @@ def _inverse_rfft2(spectrum, shape, workers, fft_backend="scipy"):
     multiplied by the factor scipy computes, ``1 / (ny * nx)`` in long double
     rounded to the image dtype: the same operations on the same values, so
     the same result, without the temporary.
+
+    Yields
+    ------
+    rows : slice
+    values : numpy.ndarray
+        The result for these rows.
     """
     ny, nx = _grid_of_spectrum(spectrum, shape)
+    threads = {"processing_function_threads": workers, "norm": "forward"}
     spectrum = fft.ifft(
-        spectrum,
-        axis=-2,
-        norm="forward",
-        overwrite_x=True,
-        processing_function_threads=workers,
-        fft_backend=fft_backend,
+        spectrum, axis=-2, overwrite_x=True, fft_backend=fft_backend, **threads
     )
-    image = fft.irfft(
-        spectrum,
-        n=nx,
-        axis=-1,
-        norm="forward",
-        processing_function_threads=workers,
-        fft_backend=fft_backend,
-    )
-    image *= image.dtype.type(np.longdouble(1) / np.longdouble(ny * nx))
-    return image[: shape[0], : shape[1]]
+    for rows in _parts_of_rows(shape[0], nx, fft_backend):
+        values = fft.irfft(spectrum[rows], n=nx, fft_backend=fft_backend, **threads)
+        values *= values.dtype.type(np.longdouble(1) / np.longdouble(ny * nx))
+        yield rows, values[:, : shape[1]]
+
+
+def _inverse_rfft2(spectrum, shape, workers, fft_backend="scipy", out=None):
+    """The inverse real transform of ``spectrum`` to ``shape`` in the library
+    ``fft_backend`` names; under ``"scipy"``
+    ``scipy.fft.irfft2(spectrum, s=shape, workers=workers)``, element for
+    element, without its hidden temporary (:func:`_rows_of_inverse`). ``spectrum`` is
+    overwritten. The result is written to ``out``, by default a new plane."""
+    if out is None:
+        out = np.empty(shape, dtype=np.finfo(spectrum.dtype).dtype)
+    for rows, values in _rows_of_inverse(spectrum, shape, workers, fft_backend):
+        out[rows] = values
+    return out
 
 
 @shares_param_docs
@@ -306,17 +392,19 @@ def clean_beam_kernel_ft(
     major, minor, pa = (float(x) for x in beam_params)
     if not np.isfinite([major, minor, pa]).all() or major <= 0 or minor <= 0:
         return None
-    kernel = elliptical_gaussian_kernel(ny, nx, major / delta, minor / delta, pa, dtype)
-    # centre shifted to the origin; only the transform is kept
-    return fft.rfft2(
-        fft.ifftshift(kernel),
-        processing_function_threads=workers,
-        fft_backend=fft_backend,
-    )
+    # The centre is the first pixel, so the rows and columns of the first half come last.
+    rows, columns = (fft.ifftshift(np.arange(n) - n // 2) for n in (ny, nx))
+
+    def kernel(some):
+        return _gaussian_at(
+            rows[some], columns, major / delta, minor / delta, pa, dtype
+        )
+
+    return _half_spectrum(kernel, (ny, nx), (ny, nx), dtype, workers, fft_backend)
 
 
 @shares_param_docs
-def convolve_with_clean_beam(plane, kernel_ft, workers, fft_backend="scipy"):
+def convolve_with_clean_beam(plane, kernel_ft, workers, fft_backend="scipy", out=None):
     """``plane`` convolved with the clean beam whose transform is ``kernel_ft``.
 
     A real FFT at the dtype of the plane; the spectrum is multiplied in place
@@ -336,15 +424,18 @@ def convolve_with_clean_beam(plane, kernel_ft, workers, fft_backend="scipy"):
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
+    out : numpy.ndarray, optional
+        Plane that the result is written to, which can be ``plane`` itself; a new one by
+        default.
 
     Returns
     -------
     numpy.ndarray
-        The convolution, ``(ny, nx)``, in the precision of ``plane``. On the grid of
-        ``plane`` it is circular.
+        The convolution, ``(ny, nx)``, in the precision of ``plane`` (``out`` when given).
+        On the grid of ``plane`` it is circular.
     """
     plane_ft = _clean_beam_spectrum(plane, kernel_ft, workers, fft_backend)
-    return _inverse_rfft2(plane_ft, plane.shape, workers, fft_backend)
+    return _inverse_rfft2(plane_ft, plane.shape, workers, fft_backend, out)
 
 
 def _multiply_by_correcting_transform(spectrum, covariance_pixels, area_ratio, nx):
@@ -385,41 +476,53 @@ def _correcting_spectrum(
 ):
     """``rfft2`` of a residual plane times the correcting transform.
 
-    Non-finite residual pixels are zero for the transform, in a copy freed
-    right after it. Returns the spectrum and whether every pixel is finite.
+    Non-finite residual pixels are zero for the transform. Returns the spectrum and
+    whether every pixel is finite.
     """
-    finite = bool(np.isfinite(residual_plane).all())
-    spectrum = fft.rfft2(
-        residual_plane
-        if finite
-        else np.where(np.isfinite(residual_plane), residual_plane, 0),
-        processing_function_threads=workers,
-        fft_backend=fft_backend,
+    finite = True
+
+    def finite_values(rows):
+        nonlocal finite
+        values = residual_plane[rows]
+        is_finite = np.isfinite(values)
+        if is_finite.all():
+            return values
+        finite = False
+        return np.where(is_finite, values, 0)
+
+    shape = residual_plane.shape
+    spectrum = _half_spectrum(
+        finite_values, shape, shape, residual_plane.dtype, workers, fft_backend
     )
-    _multiply_by_correcting_transform(
-        spectrum, covariance_pixels, area_ratio, residual_plane.shape[1]
-    )
+    _multiply_by_correcting_transform(spectrum, covariance_pixels, area_ratio, shape[1])
     return spectrum, finite
 
 
-def _residual_to_beam(
-    residual_plane, covariance_pixels, area_ratio, workers, fft_backend="scipy"
+def _add_residual_to_beam(
+    plane,
+    residual_plane,
+    covariance_pixels,
+    area_ratio,
+    workers,
+    fft_backend="scipy",
 ):
-    """``R (*) K``: a residual plane taken to the target beam, as a new plane.
+    """Add ``R (*) K`` to a plane: a residual plane taken to the target beam.
 
     ``D = 0`` scales the residual by the area ratio without a transform.
     Otherwise non-finite residual pixels are NaN in the result.
     """
     if not covariance_pixels.any():
-        return residual_plane * residual_plane.dtype.type(area_ratio)
+        for rows in _parts_of_rows(*plane.shape, fft_backend):
+            values = residual_plane[rows]
+            plane[rows] += values * values.dtype.type(area_ratio)
+        return
     spectrum, finite = _correcting_spectrum(
         residual_plane, covariance_pixels, area_ratio, workers, fft_backend
     )
-    plane = _inverse_rfft2(spectrum, residual_plane.shape, workers, fft_backend)
-    del spectrum
-    if not finite:
-        plane[~np.isfinite(residual_plane)] = np.nan
-    return plane
+    for rows, values in _rows_of_inverse(spectrum, plane.shape, workers, fft_backend):
+        if not finite:
+            values[~np.isfinite(residual_plane[rows])] = np.nan
+        plane[rows] += values
 
 
 @shares_param_docs
@@ -477,30 +580,45 @@ def primary_beam_corrected_plane(
         The corrected plane, at the dtype of the residual plane (``out`` when
         given).
     """
-    inside = (
-        np.isfinite(primary_beam_plane)
-        & (primary_beam_plane > 0.0)
-        & (primary_beam_plane >= primary_beam_limit)
-    )
     if out is None:
         out = np.empty(residual_plane.shape, dtype=residual_plane.dtype)
-    # the model divided by the primary beam inside the cutoff, zero outside
-    out.fill(0)
-    np.divide(model_plane, primary_beam_plane, out=out, where=inside)
-    convolve = kernel_ft is not None and out.any()
-    if convolve:
+
+    def divide(plane, outside):
+        _divide_by_primary_beam(
+            plane, primary_beam_plane, primary_beam_limit, outside, out
+        )
+
+    divide(model_plane, 0)
+    if kernel_ft is not None and out.any():
         # only the spectrum of the divided model is kept; ``out`` is reused
-        scaled = _clean_beam_spectrum(out, kernel_ft, workers, fft_backend)
+        spectrum = _clean_beam_spectrum(out, kernel_ft, workers, fft_backend)
+        of_model = _rows_of_inverse(spectrum, out.shape, workers, fft_backend)
     else:
-        scaled = out.copy()
-    out.fill(np.nan)
-    np.divide(residual_plane, primary_beam_plane, out=out, where=inside)
-    del inside
-    if convolve:
-        scaled = _inverse_rfft2(scaled, out.shape, workers, fft_backend)
+        of_model = [(slice(None), out.copy())]
+    divide(residual_plane, np.nan)
     # NaN outside the cutoff stays NaN
-    out += scaled
+    for rows, values in of_model:
+        out[rows] += values
     return out
+
+
+def _divide_by_primary_beam(
+    plane, primary_beam_plane, primary_beam_limit, outside, out
+):
+    """Write ``plane`` divided by the primary beam to ``out``, and ``outside`` where the
+    primary beam is not finite, not positive or below the cutoff."""
+
+    def divide(rows):
+        primary_beam = primary_beam_plane[rows]
+        inside = (
+            np.isfinite(primary_beam)
+            & (primary_beam > 0.0)
+            & (primary_beam >= primary_beam_limit)
+        )
+        out[rows] = outside
+        np.divide(plane[rows], primary_beam, out=out[rows], where=inside)
+
+    for_row_blocks(divide, out.shape)
 
 
 def elliptical_gaussian_uv_taper(u, v, major, minor, pa):
@@ -745,15 +863,6 @@ def _growth_factors(beam, restoring_beam, planes):
     ]
 
 
-def _primary_beam_inside(primary_beam_plane, primary_beam_limit):
-    """Pixels where the primary beam is finite, positive and not below the cutoff."""
-    return (
-        np.isfinite(primary_beam_plane)
-        & (primary_beam_plane > 0.0)
-        & (primary_beam_plane >= primary_beam_limit)
-    )
-
-
 def _restore_plane_to_beam(
     model_plane,
     residual_plane,
@@ -810,8 +919,8 @@ def _restore_plane_to_beam(
             spectrum += _clean_beam_spectrum(
                 model_plane, kernel_ft, workers, fft_backend
             )
-        apparent_plane[...] = _inverse_rfft2(
-            spectrum, apparent_plane.shape, workers, fft_backend
+        _inverse_rfft2(
+            spectrum, apparent_plane.shape, workers, fft_backend, apparent_plane
         )
         del spectrum
         if not finite:
@@ -821,56 +930,65 @@ def _restore_plane_to_beam(
     corrected_seconds = 0.0
     if corrected_plane is not None:
         start = time.time()
-        corrected_plane.fill(0)
-        np.divide(
+        _divide_by_primary_beam(
             model_plane,
             primary_beam_plane,
-            out=corrected_plane,
-            where=_primary_beam_inside(primary_beam_plane, primary_beam_limit),
+            primary_beam_limit,
+            0,
+            corrected_plane,
         )
         if kernel_ft is not None and corrected_plane.any():
-            corrected_plane[...] = convolve_with_clean_beam(
-                corrected_plane, kernel_ft, workers, fft_backend
+            convolve_with_clean_beam(
+                corrected_plane, kernel_ft, workers, fft_backend, corrected_plane
             )
-        quotient = np.full_like(corrected_plane, np.nan)
-        np.divide(
-            residual_plane,
-            primary_beam_plane,
-            out=quotient,
-            where=_primary_beam_inside(primary_beam_plane, primary_beam_limit),
-        )
+
+        def quotient(rows):
+            values = np.empty_like(corrected_plane[rows])
+            _divide_by_primary_beam(
+                residual_plane[rows],
+                primary_beam_plane[rows],
+                primary_beam_limit,
+                np.nan,
+                values,
+            )
+            return values
+
+        def finite_quotient(rows):
+            values = quotient(rows)
+            blank = ~np.isfinite(values)
+            corrected_plane[rows][blank] = np.nan
+            values[blank] = 0
+            return values
+
+        shape, dtype = corrected_plane.shape, corrected_plane.dtype
         if covariance_pixels.any():
-            blank = ~np.isfinite(quotient)
-            corrected_plane[blank] = np.nan
-            quotient[blank] = 0
-            del blank
-            spectrum = fft.rfft2(
-                quotient,
-                processing_function_threads=workers,
-                fft_backend=fft_backend,
+            spectrum = _half_spectrum(
+                finite_quotient, shape, shape, dtype, workers, fft_backend
             )
-            del quotient
             _multiply_by_correcting_transform(
-                spectrum, covariance_pixels, area_ratio, corrected_plane.shape[1]
+                spectrum, covariance_pixels, area_ratio, shape[1]
             )
-            corrected_plane += _inverse_rfft2(
-                spectrum, corrected_plane.shape, workers, fft_backend
-            )
+            for rows, values in _rows_of_inverse(spectrum, shape, workers, fft_backend):
+                corrected_plane[rows] += values
             del spectrum
         else:
-            quotient *= quotient.dtype.type(area_ratio)
-            corrected_plane += quotient
-            del quotient
+            for rows in _parts_of_rows(*shape, fft_backend):
+                corrected_plane[rows] += quotient(rows) * dtype.type(area_ratio)
         corrected_seconds = time.time() - start
     if apparent_plane is not None:
         if convolve_model:
-            apparent_plane[...] = convolve_with_clean_beam(
-                model_plane, kernel_ft, workers, fft_backend
+            convolve_with_clean_beam(
+                model_plane, kernel_ft, workers, fft_backend, apparent_plane
             )
         else:
             apparent_plane.fill(0)
-        apparent_plane += _residual_to_beam(
-            residual_plane, covariance_pixels, area_ratio, workers, fft_backend
+        _add_residual_to_beam(
+            apparent_plane,
+            residual_plane,
+            covariance_pixels,
+            area_ratio,
+            workers,
+            fft_backend,
         )
     return corrected_seconds
 
@@ -1109,8 +1227,8 @@ def restore_image_arrays(
                     if kernel_ft is None or not model_plane.any():
                         apparent_plane[...] = residual_plane
                     else:
-                        apparent_plane[...] = convolve_with_clean_beam(
-                            model_plane, kernel_ft, workers, fft_backend
+                        convolve_with_clean_beam(
+                            model_plane, kernel_ft, workers, fft_backend, apparent_plane
                         )
                         apparent_plane += residual_plane
                     apparent_seconds += time.time() - start

@@ -443,6 +443,24 @@ def test_an_aligned_plane_is_transformed_in_place(fft_backend, name):
     assert peak <= BOOKKEEPING
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_numpy_takes_the_steps_of_rfft2_in_the_memory_of_the_result(dtype):
+    """The rows, padded with zeros, and then the columns in place give the bits of rfft2.
+    In single precision numpy adds its double-precision copies of 8 lines."""
+    n = 512
+    plane = np.zeros((n, n), dtype)
+    plane[:, :500] = _real_plane(n, dtype)[:, :500]
+
+    def steps():
+        spectrum = fft.rfft(plane[:, :500], n=n, fft_backend="numpy")
+        return fft.fft(spectrum, axis=0, overwrite_x=True, fft_backend="numpy")
+
+    peak, got = _peak(steps)
+    np.testing.assert_array_equal(got, fft.rfft2(plane, fft_backend="numpy"))
+    copies = 2 * 8 * n * 16 if dtype == np.float32 else 0
+    assert peak <= got.nbytes + copies + BOOKKEEPING
+
+
 # The forms of the restore: a plane's rfft2 (also zero padded to s), irfft2 to a plane's
 # shape, ifft in place along the first axis and irfft along the last, both with
 # norm="forward".
@@ -756,8 +774,8 @@ def _restore_helpers(dtype, fft_backend):
         "convolve_with_clean_beam": lambda: restore.convolve_with_clean_beam(
             plane, kernel_ft, 1, fft_backend
         ),
-        "_residual_to_beam": lambda: restore._residual_to_beam(
-            plane, covariance, 1.3, 1, fft_backend
+        "_add_residual_to_beam": lambda: restore._add_residual_to_beam(
+            np.zeros_like(plane), plane, covariance, 1.3, 1, fft_backend
         ),
         "primary_beam_corrected_plane": lambda: restore.primary_beam_corrected_plane(
             primary_beam,

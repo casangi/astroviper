@@ -14,10 +14,15 @@ The tests build synthetic image datasets (no downloaded data) and check that
 
 from __future__ import annotations
 
+import tracemalloc
+
 import numpy as np
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.imaging.imaging_conclude import (
+    restore as restore_module,
+)
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     _inverse_rfft2,
     _multiply_by_correcting_transform,
@@ -601,6 +606,65 @@ def test_inverse_rfft2_is_irfft2_bit_for_bit(shape, dtype, workers):
     assert result.tobytes() == expected.tobytes()
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("library", ["numpy", "scipy"])
+def test_the_rows_in_parts_give_the_bits_of_whole_planes(library, dtype, monkeypatch):
+    """The clean beam and the convolution with it, on the grid of the image and on a larger
+    one, against the transforms of whole planes."""
+    import scipy.fft
+
+    of_planes = {"numpy": np.fft, "scipy": scipy.fft}[library]
+    monkeypatch.setattr(restore_module, "_SMALL_PLANE", 0)
+    monkeypatch.setattr(restore_module, "_PIXELS_AT_ONCE", 1)  # 64 rows at a time
+    shape, beam = (331, 210), (7.0, 4.5, 0.6)
+    plane = np.random.default_rng(8).standard_normal(shape).astype(dtype)
+    for grid in (shape, (352, 216)):
+        beam_plane = elliptical_gaussian_kernel(*grid, *beam, dtype)
+        expected = of_planes.rfft2(np.fft.ifftshift(beam_plane))
+        kernel_ft = clean_beam_kernel_ft(beam, *grid, 1.0, dtype, 1, library)
+        assert kernel_ft.tobytes() == expected.tobytes()
+
+        padded = np.zeros(grid, dtype)
+        padded[: shape[0], : shape[1]] = plane
+        spectrum = of_planes.rfft2(padded) * kernel_ft
+        expected = of_planes.irfft2(spectrum, s=grid)[: shape[0], : shape[1]]
+        result = convolve_with_clean_beam(plane, kernel_ft, 1, library)
+        if library == "scipy":
+            np.testing.assert_array_equal(result, expected)
+        else:  # numpy scales both steps of its inverse transform
+            np.testing.assert_allclose(result, expected, rtol=0, atol=1e-5)
+        in_place = plane.copy()
+        assert (
+            convolve_with_clean_beam(in_place, kernel_ft, 1, library, out=in_place)
+            is in_place
+        )
+        np.testing.assert_array_equal(in_place, result)
+
+
+def test_a_restoration_needs_two_half_spectra_beside_its_images(monkeypatch):
+    """That of the clean beam and that of the image, each as large as a plane of the grid.
+    The plane of the clean beam, the image with zeros beyond its edges and the convolution
+    exist only in parts."""
+    monkeypatch.setattr(restore_module, "_PIXELS_AT_ONCE", 1)  # 64 rows at a time
+    shape, beam = (1500, 1600), (6.0, 4.0, 0.3)
+    rng = np.random.default_rng(3)
+    images = rng.standard_normal((2, 1, 1, 1, *shape)).astype(np.float32)
+    primary_beam = np.linspace(0.05, 1.0, shape[1], dtype=np.float32)
+    primary_beam = np.broadcast_to(primary_beam, images[0].shape)
+    beams = np.broadcast_to(beam, (1, 1, 1, 3))
+    grid = clean_beam_grid(beam, shape, 1.0, images[1])
+    assert grid > shape
+    tracemalloc.start()
+    products, _ = restore_image_arrays(
+        *images, beams, 1.0, primary_beam=primary_beam, output="both"
+    )
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    of_images = sum(image.nbytes for image in products.values())
+    assert len(products) == 2
+    assert peak - of_images < 2.25 * grid[0] * grid[1] * 4
+
+
 @pytest.mark.parametrize("output", ["apparent", "primary_beam_corrected", "both"])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("consume_model", [False, True])
@@ -1038,18 +1102,16 @@ def test_corrected_restore_to_a_target_keeps_one_spectrum_besides_the_beam(
     memory than without a target on macOS."""
     import weakref
 
-    from astroviper.processing_functions import fft
-
     live, counts = [], []
-    rfft2 = fft.rfft2
+    half_spectrum = restore_module._half_spectrum
 
-    def counted(*args, **kwargs):
-        spectrum = rfft2(*args, **kwargs)
+    def counted(*args):
+        spectrum = half_spectrum(*args)
         live.append(weakref.ref(spectrum))
         counts.append(sum(ref() is not None for ref in live))
         return spectrum
 
-    monkeypatch.setattr(fft, "rfft2", counted)
+    monkeypatch.setattr(restore_module, "_half_spectrum", counted)
     for restoring_beam in (None, TARGET):
         live.clear()
         counts.clear()
