@@ -23,6 +23,12 @@ def make_residual_image(
     the image of a source, so that its PSF has what the residual image has. Only the
     cross-hands of the source are left out there.
 
+    A gridder with layers in w finishes the images of the correlations one by one. If there are
+    four, each goes into its Stokes planes at once
+    (:mod:`~astroviper.processing_functions.imaging.utils.stokes_planes`), and one complex
+    image is in memory at a time. Then ``T_grid`` has the time of all steps up to the flat
+    noise.
+
     Parameters
     ----------
     ps_xdt : xarray.DataTree or dict
@@ -73,6 +79,9 @@ def make_residual_image(
     from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
         transform_polarization_basis,
     )
+    from astroviper.processing_functions.imaging.gridders.gridder_base import (
+        LayeredGridder,
+    )
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
@@ -82,10 +91,19 @@ def make_residual_image(
     from astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image import (
         make_undeconvolved_image_single_field,
     )
+    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
+        is_four_correlation_basis,
+    )
     from astroviper.utils.io.image_store import SKY_CONVENTIONS
 
     if complex_dtype is None:
         complex_dtype = np.complex128
+    # An image is not complete if Measurement Sets with other correlations follow.
+    to_stokes = (
+        issubclass(GRIDDERS[gridder], LayeredGridder)
+        and is_four_correlation_basis(img_xds.polarization.values)
+        and len({tuple(ms_xds.polarization.values) for ms_xds in ps_xdt.values()}) == 1
+    )
 
     # Only the visibility grid, no grid of the weights.
     start = time.time()
@@ -100,34 +118,43 @@ def make_residual_image(
         fft_backend=fft_backend,
         complex_dtype=complex_dtype,
         gridder=gridder,
+        to_stokes=to_stokes,
         kernels=kernels,
     )
     timing = {"T_grid": time.time() - start}
 
     start = time.time()
-    GRIDDERS[gridder].uv_to_image(
-        img_xds,
-        image_params=image_params,
-        image_data_group_in_name=image_data_group_out_name,
-        image_data_group_out_name=image_data_group_out_name,
-        image_data_group_out_modified={"sky": "SKY_RESIDUAL"},
-        overwrite=True,
-        image_data_variables_keep=image_data_variables_keep or [],
-        processing_function_threads=processing_function_threads,
-        fft_backend=fft_backend,
-        complex_dtype=complex_dtype,
-        gcf_xds=gcf_xds,
-        kernels=kernels,
-    )
+    if not to_stokes:
+        GRIDDERS[gridder].uv_to_image(
+            img_xds,
+            image_params=image_params,
+            image_data_group_in_name=image_data_group_out_name,
+            image_data_group_out_name=image_data_group_out_name,
+            image_data_group_out_modified={"sky": "SKY_RESIDUAL"},
+            overwrite=True,
+            image_data_variables_keep=image_data_variables_keep or [],
+            processing_function_threads=processing_function_threads,
+            fft_backend=fft_backend,
+            complex_dtype=complex_dtype,
+            gcf_xds=gcf_xds,
+            kernels=kernels,
+        )
     timing["T_fft_grid"] = time.time() - start
 
     start = time.time()
+    residual_name = img_xds.attrs["data_groups"][image_data_group_out_name]["sky"]
+    if to_stokes:
+        # Only the labels and the other variables change their basis.
+        residual = img_xds[residual_name].variable
+        del img_xds[residual_name]
     transform_polarization_basis(
         img_xds,
         new_polarization_basis="stokes",
         overwrite=True,
         processing_function_threads=processing_function_threads,
     )
+    if to_stokes:
+        img_xds[residual_name] = residual
     timing["T_transform_pol"] = time.time() - start
 
     if normalization_xds is not None:
@@ -139,7 +166,6 @@ def make_residual_image(
             processing_function_threads=processing_function_threads,
         )
         # The model is made like the residual image and takes the attributes over.
-        residual_name = img_xds.attrs["data_groups"][image_data_group_out_name]["sky"]
         img_xds[residual_name].attrs.update(
             sky_convention=SKY_CONVENTIONS["sky_residual"], linear_polarization_axis="m"
         )

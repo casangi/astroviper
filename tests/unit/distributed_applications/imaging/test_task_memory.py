@@ -175,7 +175,8 @@ def test_the_pointings_that_reach_the_image_size_the_grid(gridder, single, dtype
     n_pixels = (25 + 25.15) / 0.5 * (30 + 45 + 25.15) / 0.5
     assert 0.8 * 108 * 216 < n_pixels < 108 * 216
     shapes = (1, 1, 4, 100, 120), dtype, (108, 216), (6, 1, 4)
-    of_image, _ = gridder_bytes(gridder, *shapes, processing_function_threads=2)
+    options = {"to_stokes": True, "processing_function_threads": 2}
+    of_image, _ = gridder_bytes(gridder, *shapes, **options)
     assert estimate["gridder"] == (0, of_image)
     assert estimate["tables of the beams"] == estimate["PSFs of the regions"] == (0, 0)
     assert (degridder, of_regions) == (0, None)

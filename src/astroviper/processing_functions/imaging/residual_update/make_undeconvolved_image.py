@@ -15,6 +15,7 @@ def make_undeconvolved_image_single_field(
     complex_dtype=None,
     gridder="anti_alias",
     *,
+    to_stokes=False,
     fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
@@ -97,6 +98,11 @@ def make_undeconvolved_image_single_field(
         ``image_params["fft_padding"]``. With the products of
         ``make_wide_field_products`` also ``"aw_projection"`` and
         ``"a_projection"``.
+    to_stokes : bool, optional
+        Whether the image gets Stokes planes, each correlation divided by its sum of
+        weights. Only for a gridder with layers in w, all four correlations, and
+        Measurement Sets with the same ones. The labels of ``img_xds`` do not change, and
+        ``uv_to_image`` of the gridder must not follow. Default: ``False``.
     fft_backend : str, optional
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
@@ -178,6 +184,7 @@ def make_undeconvolved_image_single_field(
             complex_dtype=complex_dtype,
             gridder=gridder,
             uv_sampling=False,
+            to_stokes=to_stokes,
             fft_backend=fft_backend,
             kernels=kernels,
         )

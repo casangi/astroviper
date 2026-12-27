@@ -8,8 +8,16 @@ from functools import cache
 from types import SimpleNamespace
 
 import numpy as np
+import xarray as xr
 
+from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
+    transform_polarization_basis,
+)
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
+    normalize_dft_image,
+)
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
+from astroviper.processing_functions.imaging.utils.stokes_planes import StokesPlanes
 from tests.unit.processing_functions.imaging.gridders.aw_projection.aw_projection_test_data import (
     make_case,
     make_table,
@@ -92,15 +100,22 @@ def grid_images(
     weight_factor=None,
     time_map=None,
     dtype=np.complex128,
+    to_stokes=False,
+    threads=THREADS,
     **options,
 ):
     """The images ``[n_time, n_plane, n_correlation, n_l, n_m]`` and their normalization.
-    ``weight_factor``, ``{name: [n_frequency]}``, multiplies the weights."""
+    ``weight_factor``, ``{name: [n_frequency]}``, multiplies the weights. With ``to_stokes``
+    the images are Stokes planes."""
     n_time = 1 if time_map is None else 2
     shape, dtype, *_ = case.gridder.grid_layout(
         case.img_xds, (n_time, n_plane, 4), False, 1.2, dtype
     )
-    grid, normalization = np.zeros(shape, dtype), np.zeros(shape[:3])
+    image, normalization = np.zeros(shape, dtype), np.zeros(shape[:3])
+    grid = image
+    if to_stokes:
+        image = image.real.copy()
+        grid = StokesPlanes(image, case.img_xds.polarization.values.tolist(), dtype)
     zeros, frequency_map = maps_of(case, ps_xdt)
     weights = {name: ms.WEIGHT_IMAGING.values for name, ms in ps_xdt.items()}
     if weight_factor:
@@ -110,9 +125,24 @@ def grid_images(
         }
     case.gridder.grid_measurement_sets(
         ps_xdt, case.img_xds, case.gcf_xds, weights, time_map or zeros, frequency_map,
-        np.arange(4), grid, normalization, case.group, 1.2, THREADS, **options,
+        np.arange(4), grid, normalization, case.group, 1.2, threads, **options,
     )  # fmt: skip
-    return grid, normalization
+    return image, normalization
+
+
+def as_stokes_planes(case, images, normalization):
+    """The images of :func:`grid_images`, each divided by its sum of weights, in Stokes
+    parameters: the steps of the imager for images of all correlations in memory."""
+    of_group = {"sky": "SKY", "visibility_normalization": "WEIGHT"}
+    dims = ("time", "frequency", "polarization", "l", "m")
+    img_xds = xr.Dataset(
+        {"SKY": (dims, images.copy()), "WEIGHT": (dims[:3], normalization)},
+        coords={"polarization": case.img_xds.polarization.values},
+        attrs={"data_groups": {"residual": of_group}},
+    )
+    normalize_dft_image(img_xds)
+    transform_polarization_basis(img_xds, "stokes")
+    return img_xds.SKY.values
 
 
 def degrid_model(case, ps_xdt, model, time_map=None, **options):

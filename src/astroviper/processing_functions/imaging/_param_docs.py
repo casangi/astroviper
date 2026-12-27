@@ -1231,6 +1231,12 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "make_undeconvolved_image_continuum_single_field.gridder": (
         _UNDECONVOLVED_IMAGE_GRIDDER_DOC
     ),
+    "to_stokes": (
+        "Whether the image gets Stokes planes, each correlation divided by its sum of\n"
+        "weights. Only for a gridder with layers in w, all four correlations, and\n"
+        "Measurement Sets with the same ones. The labels of ``img_xds`` do not change, and\n"
+        "``uv_to_image`` of the gridder must not follow. Default: ``False``."
+    ),
     "add_grid_single_field.gridder": (
         "Registry name of the gridder (a key of\n"
         ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):\n"

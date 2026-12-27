@@ -64,6 +64,11 @@ from astroviper.processing_functions.imaging.utils.image_blocks import (
 from astroviper.processing_functions.imaging.utils.plane_mapping import (
     checked_measurement_set_maps,
 )
+from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
+from astroviper.processing_functions.imaging.utils.stokes_planes import (
+    add_to_image,
+    images_of_planes,
+)
 from astroviper.utils.polarization_labels import polarization_index
 
 # Memory (bytes) for the uv planes of one call of a kernel with Jones matrices. A call reads
@@ -127,7 +132,9 @@ def aw_projection_image(
     Parameters
     ----------
     images : sequence of numpy.ndarray, [n_plane][n_l, n_m]
-        Changed in place. A real image gets the real part.
+        Changed in place. A real image gets the real part. An image that is no array, from
+        :func:`~astroviper.processing_functions.imaging.utils.stokes_planes.images_of_planes`,
+        gets the sum of all layers at once.
     plane_correlation_index : numpy.ndarray of int, [n_plane]
         Number (0 to 3) in ``RR, RL, LR, LL`` or ``XX, XY, YX, YY`` of each image.
     sample_sets : sequence of AWSamples
@@ -175,6 +182,12 @@ def aw_projection_image(
     for planes in batched(range(len(images)), len(uv_planes)):
         planes = list(planes)
         uv = uv_planes[: len(planes)]
+        sums = [
+            image
+            if isinstance(image, np.ndarray)
+            else np.zeros(image.shape, image.dtype)
+            for image in (images[plane] for plane in planes)
+        ]
         for w_layer in _all_w_layers(sample_sets):
             clear_planes(uv, processing_function_threads)
             for samples, shared in zip(sample_sets, arguments, strict=True):
@@ -195,12 +208,16 @@ def aw_projection_image(
                         **shared,
                     )
             _add_images_of_layer(
-                [images[plane] for plane in planes],
+                sums,
                 [ifft_uv_to_lm(uv_plane, **fft_options) for uv_plane in uv],
                 pixels,
                 w_layer,
                 processing_function_threads,
             )
+        if planes[-1] + 1 == len(images):
+            del uv, uv_planes
+        for plane in planes:
+            _add_sum_of_layers(images[plane], sums.pop(0), processing_function_threads)
 
 
 def aw_projection_predict(
@@ -374,7 +391,9 @@ def add_aw_projection_image(
                 )
             )
         make_images(
-            [grid[plane] for plane in planes],
+            images_of_planes(
+                grid, planes, np.array([normalization[plane] for plane in planes])
+            ),
             np.resize(sample_sets[0].correlation_index, len(planes)),
             sample_sets,
             img_xds,
@@ -1005,6 +1024,16 @@ def _add_images_of_layer(
                 )
 
     for_blocks_of_image(add, images[0].shape, layer_shape, processing_function_threads)
+
+
+def _add_sum_of_layers(image, image_sum, processing_function_threads):
+    """Add ``image_sum`` to an image that is no array. An array has the layers already."""
+    if not isinstance(image, np.ndarray):
+        for_row_blocks(
+            lambda rows: add_to_image(image, rows, image_sum[rows]),
+            image.shape,
+            processing_function_threads,
+        )
 
 
 def _set_images_of_layer(

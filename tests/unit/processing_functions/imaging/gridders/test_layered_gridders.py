@@ -25,6 +25,7 @@ from tests.unit.processing_functions.imaging.gridders.aw_projection.aw_projectio
 from tests.unit.processing_functions.imaging.gridders.layered_gridder_cases import (
     CASES,
     THREADS,
+    as_stokes_planes,
     assert_same,
     degrid_model,
     grid_images,
@@ -82,6 +83,27 @@ def test_the_ffts_leave_out_only_what_does_not_count(name, n_times_longer, monke
         assert_same(with_gaps, reference)
     rows, columns = np.max(left_out, axis=0)
     assert rows > 0.05 and (columns > 0.1) == (n_times_longer == 1.0), (rows, columns)
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("name", CASES)
+def test_each_correlation_goes_into_its_stokes_planes(
+    name, dtype, monkeypatch, one_uv_grid
+):
+    """One complex image at a time gives the bits of four in memory, for one and for three
+    Measurement Sets; also after a call of the kernel for three uv planes and one for the
+    last. The grid of w_projection has the same bits with one thread only."""
+    case = layered_case(name)
+    options = {"dtype": dtype, "threads": 1 if name == "w_projection" else THREADS}
+    for ps_xdt in (case.together, case.parts):
+        images, normalization = grid_images(case, ps_xdt, **options)
+        stokes, of_stokes = grid_images(case, ps_xdt, to_stokes=True, **options)
+        assert stokes.dtype == images.real.dtype and np.abs(stokes).max() > 0
+        np.testing.assert_array_equal(of_stokes, normalization)
+        np.testing.assert_array_equal(
+            stokes, as_stokes_planes(case, images, normalization)
+        )
+        monkeypatch.setattr(images_with_beams, "uv_planes_at_once", lambda *_: 3)
 
 
 # --------------------------------------------------------------------------

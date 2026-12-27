@@ -31,6 +31,7 @@ def gridder_bytes(
     has_jones_matrices=False,
     has_channel_factor=False,
     model_dtype=np.complex128,
+    to_stokes=False,
     processing_function_threads=1,
     kernels: str | dict | None = None,
 ):
@@ -71,6 +72,11 @@ def gridder_bytes(
     model_dtype : numpy.dtype or type, optional
         Type of the visibilities of the model before a prediction; complex128 (default) for
         new ones.
+    to_stokes : bool, optional
+        Whether the received images are the four Stokes planes and not those of the
+        correlations, as in the residual update
+        (:mod:`~astroviper.processing_functions.imaging.utils.stokes_planes`). Then the
+        complex images of the uv planes in memory count here.
     processing_function_threads : int, optional
         Threads of the gridder.
     kernels : str, dict or None, optional
@@ -134,6 +140,7 @@ def gridder_bytes(
             has_jones_matrices,
             has_channel_factor,
             np.dtype(model_dtype),
+            to_stokes,
             on_device,
         )
         kept = min(_KEPT_BYTES, preparation)
@@ -160,7 +167,8 @@ def _device_bytes(image_bytes, visibility_shape, *arrays):
 
 
 def _w_projection_bytes(
-    grid_shape, dtype, n_uv, visibility_shape, has_jones_matrices, has_factor, model, on_device,
+    grid_shape, dtype, n_uv, visibility_shape, has_jones_matrices, has_factor, model,
+    to_stokes, on_device,
 ):  # fmt: skip
     """The bytes of the arrays that are freed before the layers begin, of those that stay, and
     of the layers of an image and of a prediction (``w_projection_image`` and
@@ -190,7 +198,8 @@ def _w_projection_bytes(
 
 
 def _aw_projection_bytes(
-    grid_shape, dtype, n_uv, visibility_shape, has_jones_matrices, has_factor, model, on_device,
+    grid_shape, dtype, n_uv, visibility_shape, has_jones_matrices, has_factor, model,
+    to_stokes, on_device,
 ):  # fmt: skip
     """As :func:`_w_projection_bytes`, for ``aw_projection_image`` and
     ``aw_projection_predict``."""
@@ -221,9 +230,11 @@ def _aw_projection_bytes(
     of_layer = n_plane * math.prod(n_uv) * plane_dtype.itemsize
     of_layer += 2 * 520 * min(n_sample, 2**14)
     # The weights times the factor of the channels; the visibilities, also of one Taylor term.
-    weights = 8 * n_visibility if has_factor else 0
+    of_image = 8 * n_visibility if has_factor else 0
+    if to_stokes:
+        of_image += n_plane * math.prod(grid_shape[-2:]) * plane_dtype.itemsize
     predicted = 16 * n_visibility * (2 if has_factor else 1)
-    return preparation, held, of_layer + weights, of_layer + predicted
+    return preparation, held, of_layer + of_image, of_layer + predicted
 
 
 # The kernel that makes the images, and the function for its memory.

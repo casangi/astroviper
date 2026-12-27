@@ -490,11 +490,12 @@ class LayeredCall:
                 self._transform_to_image(there, number)
             if has_samples:
                 self.writes = True
-                there.adder.add(there.image, image)
             self.finish_image(there, plane)
+            if has_samples:
+                there.adder.add(there.image, image)
 
     def finish_image(self, there, plane):
-        """Called after the last layer of an image."""
+        """Called after the last layer of an image, before its pixels go to main memory."""
 
     def _grid_batch(self, there, samples, batch, plane, number):
         """Adds the samples of a batch to the uv grid."""
@@ -610,6 +611,9 @@ class Adder:
         from astroviper.processing_functions.imaging.utils.row_blocks import (
             for_row_blocks,
         )
+        from astroviper.processing_functions.imaging.utils.stokes_planes import (
+            add_to_image,
+        )
 
         def copy(i):
             """Begins the copy of the rows with the number i into their buffer."""
@@ -624,14 +628,10 @@ class Adder:
             if i + 1 < len(self._rows):
                 following = copy(i + 1)
             copied.synchronize()
-            of_image = image[rows]
 
-            def add(block, of_image=of_image, buffer=buffer):
-                np.add(
-                    of_image[block],
-                    buffer[block],
-                    out=of_image[block],
-                    casting="same_kind",
-                )
+            def add(block, first=rows.start, buffer=buffer):
+                values = buffer[block]
+                of_image = slice(first + block.start, first + block.start + len(values))
+                add_to_image(image, of_image, values)
 
             for_row_blocks(add, buffer.shape, self._threads)

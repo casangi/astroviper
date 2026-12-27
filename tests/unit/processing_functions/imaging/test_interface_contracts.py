@@ -788,11 +788,11 @@ def _cube_residual_update(stages, beam_models=False):
         group = image.attrs["data_groups"][DISTINCT["image_data_group_out_name"]]
         group["sky"] = "SKY_RESIDUAL"
 
-    gridder = SimpleNamespace(
-        make_gcf_xds=stages.recorder(Gridder.make_gcf_xds, _Token("gcf_xds")),
-        uv_to_image=stages.recorder(Gridder.uv_to_image, make_residual_image),
-    )
-    stages.monkeypatch.setitem(GRIDDERS, DISTINCT["gridder"], gridder)
+    class RecordingGridder:
+        make_gcf_xds = stages.recorder(Gridder.make_gcf_xds, _Token("gcf_xds"))
+        uv_to_image = stages.recorder(Gridder.uv_to_image, make_residual_image)
+
+    stages.monkeypatch.setitem(GRIDDERS, DISTINCT["gridder"], RecordingGridder)
     if beam_models:
         parts = ("direct_sum", "degridder_table", "degridder", "degridder_error")
         timing = {f"T_{part}": 0.01 * i for i, part in enumerate(parts, 1)}

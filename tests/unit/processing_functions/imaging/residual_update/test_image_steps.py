@@ -1,5 +1,7 @@
 """The steps of a residual update that go over all pixels of the image, in threads."""
 
+import tracemalloc
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -12,8 +14,17 @@ from astroviper.processing_functions.imaging.gridders.direct_fourier_transform i
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 from astroviper.processing_functions.imaging.residual_update import predict_sky_model
+from astroviper.processing_functions.imaging.residual_update.make_residual_image import (
+    make_residual_image,
+)
 from astroviper.processing_functions.imaging.utils import row_blocks
 from tests.unit.processing_functions.imaging import mosaic_test_data as data
+from tests.unit.processing_functions.imaging.gridders.layered_gridder_cases import (
+    THREADS,
+    as_stokes_planes,
+    grid_images,
+    layered_case,
+)
 
 DIMS = ("time", "frequency", "polarization", "l", "m")
 
@@ -130,3 +141,64 @@ def test_measurement_sets_share_the_search_for_the_pixels(monkeypatch):
         np.testing.assert_allclose(
             mosaic.ms_xdt.VISIBILITY_MODEL, exact, rtol=0.0, atol=1e-11
         )
+
+
+def _residual_image(case, ps_xdt, img_xds, threads=THREADS):
+    """``SKY_RESIDUAL`` in single precision, with its labels and attributes."""
+    img_xds = img_xds.copy()
+    img_xds.attrs = img_xds.attrs | {"data_groups": {"residual": {}}}
+    make_residual_image(
+        {name: ms_xds.copy() for name, ms_xds in ps_xdt.items()},
+        img_xds,
+        {"fft_padding": 1.2},
+        case.gcf_xds,
+        case.group,
+        processing_function_threads=threads,
+        complex_dtype=np.complex64,
+        gridder=case.gridder.name,
+    )
+    return img_xds.SKY_RESIDUAL
+
+
+@pytest.mark.parametrize("name", ["w_projection", "round beam"])
+def test_the_residual_image_of_measurement_sets_with_different_correlations(name):
+    """The gridder takes those with the same order together. If all have one order, the image
+    of a correlation is complete at once and goes into its Stokes planes: the same bits as
+    with the four images in memory. This must not be done for the image of some sets."""
+    case = layered_case(name)
+    threads = 1 if name == "w_projection" else THREADS
+    options = {"dtype": np.complex64, "threads": threads}
+    expected = as_stokes_planes(case, *grid_images(case, case.parts, **options))
+    residual = _residual_image(case, case.parts, case.img_xds, threads)
+    np.testing.assert_array_equal(residual, expected)
+
+    first, *others = case.parts
+    reordered = {first: case.parts[first].isel(polarization=[3, 1, 2, 0])}
+    reordered |= {name: case.parts[name] for name in others}
+    of_groups = _residual_image(case, reordered, case.img_xds, threads)
+    atol = 1e-5 * np.abs(expected).max()
+    np.testing.assert_allclose(of_groups, expected, rtol=0, atol=atol)
+    for image in (residual, of_groups):
+        assert image.polarization.values.tolist() == ["I", "Q", "U", "V"]
+        assert image.attrs == {"type": "sky"}
+
+
+def test_the_residual_image_takes_the_memory_of_one_correlation():
+    """The Stokes planes of two channels, a padded uv plane, the sum of the layers of one
+    image, and the factors of the pixels of a quadrant. Complex images of all correlations
+    would take 32 bytes more for each pixel."""
+    case = layered_case("w_projection")
+    n = 1000
+    axis = np.arange(n) - n // 2
+    cell = np.abs(np.diff(case.img_xds.l.values[:2])) * case.img_xds.sizes["l"] / n
+    img_xds = case.img_xds.isel(l=np.zeros(n, int), m=np.zeros(n, int))
+    img_xds = img_xds.assign_coords(l=-cell * axis, m=cell * axis)
+    _residual_image(case, case.parts, case.img_xds)  # the tables that stay in memory
+    tracemalloc.start()
+    try:
+        residual = _residual_image(case, case.parts, img_xds)
+        added = tracemalloc.get_traced_memory()[1] / n**2
+    finally:
+        tracemalloc.stop()
+    assert residual.nbytes == 32 * n**2
+    assert added < 32 + 16 * 1.2**2 + 16 + 10 + 16

@@ -1,6 +1,7 @@
 import numpy as np
 import xarray as xr
 
+from astroviper.processing_functions.imaging.utils.stokes_planes import StokesPlanes
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
@@ -173,6 +174,7 @@ def add_grid_single_field(
     complex_dtype,
     gridder,
     uv_sampling,
+    to_stokes=False,
     fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
@@ -261,6 +263,11 @@ def add_grid_single_field(
         ``fft_padding``, or ``"aw_projection"`` or ``"a_projection"``, which give
         each visibility the beams of its antennas and need the products of
         :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`.
+    to_stokes : bool, optional
+        Whether the image gets Stokes planes, each correlation divided by its sum of
+        weights. Only for a gridder with layers in w, all four correlations, and
+        Measurement Sets with the same ones. The labels of ``img_xds`` do not change, and
+        ``uv_to_image`` of the gridder must not follow. Default: ``False``.
     uv_sampling : bool
         ``True`` grids the weights with the gridder's ``grid_uv_sampling``
         into the roles of its ``grid_uv_sampling_roles``, ``False`` the
@@ -343,6 +350,7 @@ def add_grid_single_field(
         overwrite=overwrite,
         fft_padding=fft_padding,
         complex_dtype=complex_dtype,
+        to_stokes=to_stokes,
         description=(
             "Added UV sampling grid to img_xds with add_uv_sampling_grid_single_field."
             if uv_sampling
@@ -350,6 +358,12 @@ def add_grid_single_field(
             "add_visibility_grid_single_field."
         ),
     )
+    if to_stokes:
+        grid = StokesPlanes(
+            grid,
+            img_xds.polarization.values.tolist(),
+            np.complex128 if complex_dtype is None else complex_dtype,
+        )
     grid_measurement_sets(
         gridder,
         ps_xdt,
@@ -445,6 +459,7 @@ def accumulation_arrays(
     fft_padding,
     complex_dtype,
     description,
+    to_stokes=False,
 ):
     """The arrays of ``img_xds`` that a gridder accumulates into.
 
@@ -479,6 +494,8 @@ def accumulation_arrays(
         Complex precision of the grid; ``None`` for ``numpy.complex128``.
     description : str
         Description of the output data group.
+    to_stokes : bool, optional
+        Whether the grid is for Stokes planes, which are real.
 
     Returns
     -------
@@ -526,6 +543,8 @@ def accumulation_arrays(
         fft_padding=fft_padding,
         complex_dtype=np.complex128 if complex_dtype is None else complex_dtype,
     )
+    if to_stokes:
+        dtype = np.empty(0, dtype).real.dtype
     dims = (*leading_dims, *spatial_dims)
     if grid_name not in img_xds:
         if plane_dim not in img_xds.coords and plane_dim != "frequency":

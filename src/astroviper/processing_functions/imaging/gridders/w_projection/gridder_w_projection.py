@@ -81,6 +81,10 @@ from astroviper.processing_functions.imaging.utils.plane_mapping import (
     checked_measurement_set_maps,
 )
 from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
+from astroviper.processing_functions.imaging.utils.stokes_planes import (
+    add_to_image,
+    images_of_planes,
+)
 
 # The part of the range of the kernel that ``n - 1`` takes, and the smallest padding
 # along w (see the module docstring).
@@ -334,7 +338,7 @@ class GridderWProjection(LayeredGridder):
 
             make_images = resolve(kernels, "w_image", "w_projection_image")
         make_images(
-            [grid[plane] for plane in planes],
+            images_of_planes(grid, planes, normalization_of_planes),
             normalization_of_planes,
             correlation,
             [
@@ -624,7 +628,9 @@ def w_projection_image(
     )
     layers = _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign=-1)
     padded = np.empty(n_uv, dtype=np.complex128)
-    image_sum = np.empty(images[0].shape, dtype=np.result_type(images[0], np.float64))
+    image_sum = np.empty(
+        images[0].shape, dtype=np.result_type(images[0].dtype, np.float64)
+    )
 
     for plane, image in enumerate(images):
         parts = _samples_of_plane(sample_sets, plane, correlation[plane])
@@ -659,8 +665,13 @@ def w_projection_image(
                 screen,
                 processing_function_threads,
             )
-        image += image_sum
+        # An image that is no array needs the complete normalization with its pixels.
         normalization[plane] += plane_normalization[0, 0, 0]
+        for_row_blocks(
+            lambda rows, image=image: add_to_image(image, rows, image_sum[rows]),
+            image.shape,
+            processing_function_threads,
+        )
 
 
 def w_projection_predict(

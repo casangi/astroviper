@@ -10,6 +10,7 @@ from astroviper.processing_functions.imaging.utils.fft_sizing import (
     beam_grid_size,
     padded_grid_size,
 )
+from astroviper.processing_functions.imaging.utils.stokes_planes import StokesPlanes
 from tests.unit.processing_functions.imaging.gridders.layered_gridder_cases import (
     layered_case,
 )
@@ -38,6 +39,7 @@ def measured_and_estimated(name, n_pixels, dtype, n_polarization, options):
     """The peaks of an image and of a prediction, and their estimates, in bytes."""
     options = {"n_time": 2, "n_term": 1, "model_dtype": np.complex128, **options}
     kernels, n_term = options.get("kernels"), options["n_term"]
+    to_stokes = options.get("to_stokes", False)
     case = layered_case(name)
     img_xds = with_pixels(case.img_xds, n_pixels)
     ms_xds = case.parts["low channels"].isel(
@@ -51,6 +53,10 @@ def measured_and_estimated(name, n_pixels, dtype, n_polarization, options):
     )
     # Ones: the pages of new zeros take no memory.
     grid, normalization = np.ones(shape, dtype), np.zeros(shape[:3])
+    images = grid
+    if to_stokes:
+        correlations = img_xds.polarization.values.tolist()
+        images = StokesPlanes(np.ones(shape, grid.real.dtype), correlations, dtype)
     ps_xdt = {"ms": ms_xds}
     maps = (
         {"ms": np.zeros(visibility_shape[0], int)},
@@ -64,7 +70,7 @@ def measured_and_estimated(name, n_pixels, dtype, n_polarization, options):
     def grid_images():
         weights = {"ms": ms_xds.WEIGHT_IMAGING.values}
         case.gridder.grid_measurement_sets(
-            ps_xdt, img_xds, case.gcf_xds, weights, *maps, grid, normalization,
+            ps_xdt, img_xds, case.gcf_xds, weights, *maps, images, normalization,
             case.group, 1.2, THREADS, **keywords,
         )  # fmt: skip
 
@@ -91,6 +97,7 @@ def measured_and_estimated(name, n_pixels, dtype, n_polarization, options):
         has_jones_matrices=name == "Jones matrices",
         has_channel_factor=n_term > 1,
         model_dtype=options["model_dtype"],
+        to_stokes=to_stokes,
         processing_function_threads=THREADS,
         kernels=kernels,
     )
@@ -114,6 +121,7 @@ def measured_and_estimated(name, n_pixels, dtype, n_polarization, options):
         ("round beam", 2400, np.complex128, 2, {"n_term": 2}),
         ("Jones matrices", 600, np.complex128, 1, {}),
         ("Jones matrices", 1500, np.complex64, 4, {"kernels": "aw=fast"}),
+        ("round beam", 2400, np.complex64, 4, {"to_stokes": True}),
         ("w_projection", 2400, np.complex128, 1, {"kernels": "w_image=gpu"}),
         (
             "w_projection", 1200, np.complex64, 4,

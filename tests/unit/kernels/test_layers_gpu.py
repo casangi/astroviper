@@ -294,6 +294,11 @@ def test_the_gridders_run_it(device, name, tmp_path):
         for value in (kernels, None)
     )
     assert_agrees(actual, expected)
+    # One correlation at a time in the Stokes planes, in the bits of the images on the device.
+    stokes = layered.grid_images(
+        case, case.parts, dtype=np.complex64, to_stokes=True, kernels=kernels
+    )
+    assert_same_bits(stokes, (layered.as_stokes_planes(case, *actual[:2]), actual[1]))
     (trace,) = tmp_path.iterdir()
     kernel = "w_image" if name == W else "aw_image"
     lines = [json.loads(line) for line in trace.read_text().splitlines()]

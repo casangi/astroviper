@@ -347,6 +347,7 @@ def _beam_bytes(ps_xdt, img_xds, config, mode, visibility_shape):
                 n_uv,
                 visibility_shape,
                 has_jones_matrices=n_element > 0,
+                to_stokes=img_xds.sizes["polarization"] == 4,
                 processing_function_threads=threads,
                 kernels=config["kernels"],
             )

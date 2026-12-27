@@ -398,7 +398,8 @@ def test_the_parallelism_counts_the_tables_of_the_beams(
     # 7 times of 28 baselines have one channel, and 5 times of 15 baselines two.
     visibilities = (7 * 28 + 5 * 15, 2, 4)
     shapes = (1, 1, 4, 48, 64), np.complex64, n_uv, visibilities
-    of_image, _ = gridder_bytes("aw_projection", *shapes, has_jones_matrices=True)
+    options = {"has_jones_matrices": True, "to_stokes": True}
+    of_image, _ = gridder_bytes("aw_projection", *shapes, **options)
     of_degridder = degridder_bytes(img_xds, center, models, 1e-3, visibilities, 2)
     # The products of the Jones matrices take 0.1 GiB. Two sky models have at most 12 bytes
     # for each pixel of the four planes.

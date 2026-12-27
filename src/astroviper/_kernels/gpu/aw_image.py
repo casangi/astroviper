@@ -185,7 +185,10 @@ class _BeamCall(_layers.LayeredCall):
         self.arguments = kernel_arguments(sample_sets, img_xds, gcf_xds, n_uv)
         for samples, arguments in zip(sample_sets, self.arguments, strict=True):
             _check(is_image, samples, arguments, n_uv)
-        self.n_uv, self.dtype = tuple(n_uv), np.result_type(images[0], np.complex64)
+        self.n_uv, self.dtype = (
+            tuple(n_uv),
+            np.result_type(images[0].dtype, np.complex64),
+        )
         self.correlation = [int(c) for c in plane_correlation_index]
         shared = self.arguments[0]
         # The tables that the samples use, and the order of their elements on the device: those
