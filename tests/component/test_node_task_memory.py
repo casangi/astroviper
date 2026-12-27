@@ -224,13 +224,8 @@ RESTORING_BEAM = [6.0 * ARCSEC, 5.0 * ARCSEC, np.deg2rad(30.0)]
 #                                            calls add nothing
 #   finalize_image_products      4.25 + 0.65 flat-sky model and residual and
 #                                            one plane of division scratch
-#   restore_finalized_image      7.0 + 0.5   restored and primary beam
-#                                            corrected images of two planes
-#                                            each and the FFT convolution;
-#                                            the same with a restoring beam
-#                                            (its clean beam, a spectrum and
-#                                            the residual taken to it; 7.00
-#                                            measured on macOS arm64 only)
+#   restore_finalized_image      3.0 + 0.5   peak above phase entry when
+#                                            producing both restored images
 #   calculate_plane_statistics   3.2 + 0.5   plane statistics temporaries
 #   write_result_chunk           2.0 + 0.5   the Blosc output buffer of one
 #                                            variable (its two planes are one
@@ -273,7 +268,7 @@ PHASES = [
     (
         "astroviper.processing_functions.imaging.imaging_conclude.finalize_image",
         "restore_finalized_image",
-        7.5,
+        3.5,
     ),
     (
         "astroviper.processing_functions.image_analysis.plane_statistics",
