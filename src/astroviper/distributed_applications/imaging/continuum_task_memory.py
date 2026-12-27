@@ -18,8 +18,12 @@ from astroviper.distributed_applications.imaging.task_memory import (
 )
 
 _GIB = 1024**3
-# A process with the libraries, before its first task.
-_PROCESS_BYTES = int(0.3 * _GIB)
+# A worker with the libraries that its first task loads. Between the nodes of a run they had 309
+# to 327 MB.
+_PROCESS_BYTES = int(0.32 * _GIB)
+# Each further thread of a worker: its heap in the C library, and what it holds while the first
+# tasks of all threads load the tables of astropy at the same time.
+_THREAD_BYTES = 48_000_000
 # The most that the C library kept of arrays below 32 MB after they were freed, for images of
 # 1024 and 2048 pixels. In the workers of a cluster it keeps nothing: Dask starts them with a
 # setting for it (MALLOC_TRIM_THRESHOLD_).
@@ -55,7 +59,7 @@ class _Cluster:
     thread_info : dict or None
         As for the applications.
     process_bytes : int
-        The memory of a worker process without its tasks.
+        The memory of a worker process with one thread, without its tasks.
     """
 
     def __init__(self, thread_info, process_bytes):
@@ -67,7 +71,8 @@ class _Cluster:
             (1, thread_info["memory_per_thread"])
         ] * int(thread_info["n_threads"])
         self.n_threads = sum(n_threads for n_threads, _ in self.workers)
-        self.process_bytes = process_bytes
+        most_threads = max(n_threads for n_threads, _ in self.workers)
+        self.process_bytes = process_bytes + (most_threads - 1) * _THREAD_BYTES
 
     def tasks_at_a_time(self, n_tasks):
         """The most of ``n_tasks`` that a worker has at the same time."""
@@ -351,8 +356,10 @@ def continuum_stage_bytes(img_xds, config, n_correlations, n_planes_at_once=None
 
     Notes
     -----
-    The list of the pixels of the sky model is not counted, because its length is not known
-    before the run: up to 50 bytes for each of its pixels, Stokes planes and Taylor terms.
+    Two sizes are not known before the run. The list of the pixels of the sky model is not
+    counted: up to 50 bytes for each of its pixels, Stokes planes and Taylor terms. And the
+    major axis of the clean beam counts as 10 pixels. If it has many more and a region is only a
+    few beams wide, the functions of a region need more memory.
     """
     from astroviper.processing_functions.imaging.config_check.common import (
         imaging_weighting_scope,

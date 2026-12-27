@@ -23,9 +23,13 @@ STAGES = (
     "model update",
     "conclusion",
 )
-# A process of these runs before the image, and the number that the module has for it.
-PROCESS = 296 * MB
-OF_PROCESS = int(0.3 * GIB)
+# The smallest worker of a Dask cluster, with one thread, between two nodes.
+PROCESS = 309 * MB
+
+
+def of_process(n_threads=1):
+    """What the module has for a worker without its tasks."""
+    return int(0.32 * GIB) + (n_threads - 1) * 48 * MB
 
 
 def image(n_pixels, stokes="IQUV", width=38):
@@ -58,7 +62,7 @@ def config(n_terms=2, has_regions=True, **options):
     }
 
 
-# The largest resident memory in MB above PROCESS of one task in each of STAGES, of runs of
+# The largest resident memory in MB of one task in each of STAGES, above its process, of runs of
 # image_continuum_single_field with few visibilities and the setting of Dask's workers
 # (MALLOC_TRIM_THRESHOLD_).
 PEAKS = [
@@ -126,7 +130,7 @@ def test_the_estimates_are_upper_limits_near_the_peaks(
             assert stage not in estimates
             continue
         assert peak * MB <= estimates[stage], stage
-        assert OF_PROCESS + estimates[stage] <= 1.3 * (PROCESS + peak * MB), stage
+        assert of_process() + estimates[stage] <= 1.3 * (PROCESS + peak * MB), stage
 
 
 def measurement_set(n_time, n_baseline, n_channel):
@@ -178,7 +182,8 @@ def divided(workers, ps_xdt, img_xds, n_image_channel=16, **options):
         }
         for j in range(n_image_channel)
     ]
-    workers = [(n, (size + OF_PROCESS) / GIB) for n, size in workers]
+    beside = of_process(max(n for n, _ in workers))
+    workers = [(n, (size + beside) / GIB) for n, size in workers]
     thread_info = {
         "n_threads": sum(n for n, _ in workers),
         "memory_per_thread": min(size / n for n, size in workers),
@@ -254,7 +259,7 @@ def test_the_tasks_and_blocks_of_a_residual_update(
         of_stage = stages.loc["residual update"]
         assert of_stage.n_tasks == n_tasks
         assert of_stage.tasks_at_a_time == n_tasks / n_worker
-        assert (stages.estimated_bytes <= OF_PROCESS + worker[1]).all()
+        assert (stages.estimated_bytes <= of_process(worker[0]) + worker[1]).all()
 
 
 def test_a_model_update_has_the_memory_of_a_worker(simple_sizes):
@@ -264,7 +269,7 @@ def test_a_model_update_has_the_memory_of_a_worker(simple_sizes):
         division, stages = simple_sizes([(2, memory * GB)], **options)
         assert division["n_planes_at_once"] == n_planes
         found = stages.loc["model update", "estimated_bytes"]
-        assert found == OF_PROCESS + (3 + n_planes) * GB
+        assert found == of_process(2) + (3 + n_planes) * GB
 
 
 def test_a_thread_without_a_worker_has_its_own_memory(simple_sizes):
@@ -284,7 +289,7 @@ def test_a_requested_number_of_tasks(simple_sizes, caplog):
     found = stages.loc["residual update"]
     assert found.tasks_at_a_time == 8
     # The sums of the tasks that are ready, a GB each, wait for others.
-    expected = OF_PROCESS + (8 * 12 + 4) * GB
+    expected = of_process(8) + (8 * 12 + 4) * GB
     np.testing.assert_allclose(found.estimated_bytes, expected, rtol=1e-3)
     # The setup takes the data of an image channel at once.
     division, _ = simple_sizes([(8, 40 * GB)], **many)
@@ -293,7 +298,7 @@ def test_a_requested_number_of_tasks(simple_sizes, caplog):
 
 
 def test_a_worker_that_is_too_small_is_an_error(simple_sizes):
-    with pytest.raises(ValueError, match="a worker, 4.12 GiB, is too small") as error:
+    with pytest.raises(ValueError, match="a worker, 4.18 GiB, is too small") as error:
         simple_sizes([(2, 4.1 * GB)])
     message = str(error.value)
     # In the smallest blocks. The model update with one plane at once just fits.
@@ -316,7 +321,18 @@ def test_a_worker_that_is_too_small_is_an_error(simple_sizes):
 def test_what_a_process_has_beside_its_tasks(simple_sizes, options, n_bytes):
     _, stages = simple_sizes([(1, 13 * GB)], **options)
     found = stages.loc["conclusion", "estimated_bytes"]
-    assert found == OF_PROCESS + n_bytes + GB
+    assert found == of_process() + n_bytes + GB
+
+
+@pytest.mark.parametrize("n_pixels, peak", [(88, 648.6), (701, 726.9)])
+def test_a_new_worker_with_four_threads(n_pixels, peak):
+    """The first tasks of its threads load the tables of astropy at the same time. ``peak`` is
+    that of the whole worker in MB, in its first four tasks, measured."""
+    ps_xdt = {"first": measurement_set(6, 36, 8)}
+    _, stages = divided([(4, 2 * GB)], ps_xdt, image(n_pixels), n_image_channel=8)
+    of_setup = stages.loc["setup"]
+    assert of_setup.tasks_at_a_time == 4
+    assert peak * MB <= of_setup.estimated_bytes <= 1.3 * peak * MB
 
 
 @pytest.mark.parametrize("n_pixels, peak", [(1024, 75.8), (2048, 302.3)])
@@ -338,8 +354,8 @@ def test_the_weights_of_the_whole_band(n_pixels, peak):
         )
         of_stage = stages.loc["weights of the whole band"]
         assert of_stage.n_tasks == 8
-        estimates[scheduler] = of_stage.estimated_bytes - OF_PROCESS - beside
+        estimates[scheduler] = of_stage.estimated_bytes - of_process() - beside
     assert peak * MB <= estimates["threads"]
-    assert OF_PROCESS + estimates["threads"] <= 1.3 * (PROCESS + peak * MB)
+    assert of_process() + estimates["threads"] <= 1.3 * (PROCESS + peak * MB)
     # 5 copies fewer, each with 8 bytes for a pixel.
     assert estimates["threads"] - estimates["distributed"] == 5 * 8 * n_pixels**2
