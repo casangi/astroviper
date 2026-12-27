@@ -1033,8 +1033,10 @@ def _spy_on_the_loop(monkeypatch, on_record=None, on_model_update=None):
             seen["residuals"].append(img_xds["SKY_RESIDUAL"].values.copy())
             return out
 
-    def record(img_xds, image_data_group_in_name, cycle_control_params):
-        rd = original_record(img_xds, image_data_group_in_name, cycle_control_params)
+    def record(img_xds, image_data_group_in_name, cycle_control_params, **threads):
+        rd = original_record(
+            img_xds, image_data_group_in_name, cycle_control_params, **threads
+        )
         if on_record is not None:
             on_record(rd, len(seen["records"]))
         seen["events"].append("check")

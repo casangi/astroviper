@@ -4,11 +4,13 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.image_analysis import image_statistics
 from astroviper.processing_functions.image_analysis.statistics import (
     _array_statistics,
     create_statistics_state,
     finalize_statistics_state,
 )
+from astroviper.utils import pairwise_sum
 
 VALUE_NAMES = (
     "min",
@@ -65,14 +67,39 @@ def test_grouped_statistics_match_numpy(dtype, shape, with_nan):
     np.testing.assert_array_equal(samples, original)
 
 
-@pytest.mark.parametrize("values", [[], [1.0, -5.0, 5.0], [5.0, -5.0, 1.0]])
-def test_prefiltered_plane_path(values):
-    """The fast path for already filtered planes keeps empty and tie semantics."""
-    samples = np.asarray(values)
-    summary = _array_statistics.summarize_samples(samples, assume_valid=True)
-    result = _array_statistics.finalize_summary(summary, VALUE_NAMES, samples=samples)
-    for name, expected in _numpy_reference(samples).items():
-        np.testing.assert_allclose(result[name], expected)
+@pytest.mark.parametrize("processing_function_threads", [1, 3])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_a_plane_in_blocks_has_the_bits_of_its_pixels(
+    dtype, processing_function_threads, monkeypatch
+):
+    """The values have 16 orders of magnitude, so that sums in another order have other bits.
+    The sums of all blocks and threads are those of all pixels at once, and the first one of
+    equal pixels counts."""
+    monkeypatch.setattr(pairwise_sum, "_PART_VALUES", 128)
+    monkeypatch.setattr(image_statistics, "SCAN_BLOCK_ELEMENTS", 500)
+    rng = np.random.default_rng(12)
+    n_other = 0
+    for number in range(40):
+        shape = rng.integers(1, 90, 2)
+        plane = rng.normal(size=shape) * 10.0 ** rng.uniform(-8, 8, shape)
+        plane = plane.astype(dtype)
+        plane[rng.random(shape) < 0.3 * (number % 3)] = np.nan
+        plane[rng.random(shape) < 0.01] = 1e9
+        plane[rng.random(shape) < 0.01] = -1e9
+        selected = rng.random(shape) < number / 40 if number % 4 else None
+        is_used = ~np.isnan(plane)
+        if selected is not None:
+            is_used &= selected
+        expected = _array_statistics.summarize_samples(plane[is_used])
+        found = _array_statistics.summarize_plane(
+            plane,
+            None if selected is None else selected.__getitem__,
+            processing_function_threads,
+        )
+        for name, value in expected.items():
+            np.testing.assert_array_equal(found[name], value, err_msg=name)
+        n_other += sum(plane[is_used].tolist()) != expected["sum"]
+    assert n_other > 20
 
 
 def test_backend_requires_samples_and_known_names():

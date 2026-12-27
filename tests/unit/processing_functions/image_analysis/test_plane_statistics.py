@@ -1,5 +1,7 @@
 """Unit tests for the per-plane (l, m) image statistics."""
 
+import tracemalloc
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -309,24 +311,17 @@ def test_to_dataframe_long_format():
     assert plane_statistics_to_dataframe({}).empty
 
 
-def test_shared_backend_receives_one_plane_at_a_time(monkeypatch):
-    """Keep temporary numerical buffers bounded by one spatial plane."""
-    from astroviper.processing_functions.image_analysis.statistics import (
-        _array_statistics,
-    )
-
-    original = _array_statistics.summarize_samples
-    shapes = []
-
-    def record(samples, **kwargs):
-        shapes.append(samples.shape)
-        return original(samples, **kwargs)
-
-    monkeypatch.setattr(_array_statistics, "summarize_samples", record)
-    image = _make_image(n_freq=4, n_pol=2, n_lm=16)
-    calculate_plane_statistics(image)
-    assert shapes
-    assert all(len(shape) == 1 and shape[0] <= 16 * 16 for shape in shapes)
+def test_blocks_and_threads_of_large_planes():
+    """The threads do not change a bit, and no plane is copied in double precision."""
+    image = _make_image(n_freq=2, n_pol=2, n_lm=1500)
+    tracemalloc.start()
+    expected = calculate_plane_statistics(image)
+    assert tracemalloc.get_traced_memory()[1] < 0.5 * 8 * 1500**2
+    tracemalloc.stop()
+    for threads in (2, 5):
+        found = calculate_plane_statistics(image, processing_function_threads=threads)
+        for name, statistics in expected.items():
+            xr.testing.assert_identical(found[name], statistics)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])

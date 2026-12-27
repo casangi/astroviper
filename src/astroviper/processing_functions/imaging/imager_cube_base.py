@@ -451,12 +451,17 @@ class ImagerCube(Imager):
 
     @staticmethod
     @abstractmethod
-    def residual_imaging_dict(img_xds, image_data_group_in_name, cycle_control_params):
+    def residual_imaging_dict(
+        img_xds,
+        image_data_group_in_name,
+        cycle_control_params,
+        processing_function_threads=1,
+    ):
         """Record the statistics of the residual for the stop test of cycle control.
 
         Parameters
         ----------
-        img_xds, image_data_group_in_name, cycle_control_params
+        img_xds, image_data_group_in_name, cycle_control_params, processing_function_threads
             As for
             :func:`~astroviper.processing_functions.imaging.utils.cycle_control.build_residual_imaging_dict`.
 

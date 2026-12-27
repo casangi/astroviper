@@ -21,7 +21,7 @@ class PairwiseSum:
 
     def __init__(self, n):
         self._n = n
-        self._sizes = _sizes_of_parts(n)
+        self._sizes = sizes_of_parts(n)
         self._sums = []
         self._part = np.empty(min(n, _PART_VALUES))
         self._n_filled = 0
@@ -60,19 +60,48 @@ class PairwiseSum:
         n_added = sum(self._sizes[: len(self._sums)]) + self._n_filled
         if n_added != self._n:
             raise ValueError(f"Got {n_added} of {self._n} values.")
-        return _sum_of_halves(self._n, iter(self._sums)) if self._n else 0.0
+        return sum_of_parts(self._n, self._sums)
+
+
+def sizes_of_parts(n):
+    """How many values each part of an array has whose sum can be calculated on its own.
+
+    Parameters
+    ----------
+    n : int
+        Number of values of the whole array.
+
+    Returns
+    -------
+    list of int
+        In the order of the array.
+    """
+    if n <= _PART_VALUES:
+        return [n] if n else []
+    return [size for half in _halves(n) for size in sizes_of_parts(half)]
+
+
+def sum_of_parts(n, sums):
+    """The sum of an array, as ``numpy.sum`` rounds it, from the sums of its parts.
+
+    Parameters
+    ----------
+    n : int
+        Number of values of the whole array.
+    sums : sequence of float
+        ``numpy.sum`` of each part of :func:`sizes_of_parts`.
+
+    Returns
+    -------
+    float
+    """
+    return _sum_of_halves(n, iter(sums)) if n else 0.0
 
 
 def _halves(n):
     """How NumPy divides ``n`` values: the first half is a multiple of 8."""
     first = n // 2 // 8 * 8
     return first, n - first
-
-
-def _sizes_of_parts(n):
-    if n <= _PART_VALUES:
-        return [n] if n else []
-    return [size for half in _halves(n) for size in _sizes_of_parts(half)]
 
 
 def _sum_of_halves(n, sums):

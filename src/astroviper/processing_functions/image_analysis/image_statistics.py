@@ -4,7 +4,9 @@ plane images.
 """
 
 import math
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 import numpy as np
 
@@ -124,6 +126,7 @@ def image_residual_entropy(
     max_snr=6.0,
     mask=None,
     primary_beam_limit=0.0,
+    processing_function_threads=1,
 ):
     """
     Entropy of the residual image, per plane.
@@ -169,6 +172,8 @@ def image_residual_entropy(
     primary_beam_limit : float, optional
         Used only for an image whose noise ends with its primary beam.
         Default 0: all pixels that a beam reaches.
+    processing_function_threads : int, optional
+        Threads for the blocks of rows of a plane. The result does not depend on it.
 
     Returns
     -------
@@ -192,6 +197,7 @@ def image_residual_entropy(
     bin moves inward. The histogram is filled in blocks of rows: no array of
     the size of the image is allocated.
     """
+    n_threads = max(1, processing_function_threads)
     data_group = image_xds.attrs["data_groups"][data_group_name]
     residual = image_xds[data_group["sky"]].values
     if mask is None:
@@ -214,54 +220,92 @@ def image_residual_entropy(
         )
     )
     n_flux = 2 * edge
+    # Every thread fills a histogram of its own.
+    n_cells = spatial_bins * spatial_bins * n_flux
+    n_fillers = min(n_threads, max(1, MAX_ENTROPY_CELLS // (4 * n_cells)))
+    # The sum of the squares has the rounding of these blocks.
     rows_per_block = max(1, (1 << 20) // n_m)
+    blocks = [slice(row, row + rows_per_block) for row in range(0, n_l, rows_per_block)]
+    n_rows = _rows_per_block(residual)
+    small_blocks = [slice(row, row + n_rows) for row in range(0, n_l, n_rows)]
 
-    def pixels_that_count(index, start):
-        block = np.s_[start : start + rows_per_block]
-        counted = np.isfinite(residual[index][block])
+    def pixels_that_count(index, rows):
+        counted = np.isfinite(residual[index][rows])
         if primary_beam is not None:
             counted &= primary_beam_support(
-                primary_beam[index][block], primary_beam_limit
+                primary_beam[index][rows], primary_beam_limit
             )
         return counted
 
+    def values_and_peak(index, block):
+        """The pixels of a block that count, in double precision, and the largest absolute
+        one of them inside the mask, 0 without a pixel."""
+        rows_of_block = range(n_l)[block]
+        values, peak, n_values = np.empty(len(rows_of_block) * n_m), 0.0, 0
+        for row in rows_of_block[::n_rows]:
+            rows = slice(row, min(row + n_rows, rows_of_block.stop))
+            counted = pixels_that_count(index, rows)
+            found = residual[index][rows][counted]
+            values[n_values : n_values + found.size] = found
+            n_values += found.size
+            if mask is not None:
+                found = found[mask[index][rows][counted].astype(bool, copy=False)]
+            if found.size:
+                peak = max(peak, float(found.max()), -float(found.min()))
+        return values[:n_values], peak
+
+    def count_cells(index, bins_of_unit, rows):
+        """How many pixels of some rows each cell has."""
+        counted = pixels_that_count(index, rows)
+        flux = np.floor(residual[index][rows][counted] * bins_of_unit).astype(np.int64)
+        np.clip(flux, -edge, edge - 1, out=flux)
+        cell = (l_bin[rows, None] * spatial_bins + m_bin[None, :])[counted]
+        return np.bincount(cell * n_flux + flux + edge, minlength=n_cells)
+
     for index in np.ndindex(plane_shape):
-        plane = residual[index]
         sum_squares = 0.0
         peak = 0.0
         n_finite = 0
-        for start in range(0, n_l, rows_per_block):
-            rows = plane[start : start + rows_per_block]
-            finite = pixels_that_count(index, start)
-            values = rows[finite].astype(float)
+        # OpenBLAS built with OpenMP returns wrong products when threads of one process
+        # call it at once. So only this thread does.
+        for values, peak_of_block in _in_turn(
+            partial(values_and_peak, index), blocks, n_threads
+        ):
             n_finite += values.size
             sum_squares += float(np.dot(values, values))
-            if mask is not None:
-                searched = mask[index][start : start + rows_per_block][finite]
-                values = values[searched.astype(bool)]
-            if values.size:
-                peak = max(peak, float(values.max()), -float(values.min()))
+            peak = max(peak, peak_of_block)
         if n_finite == 0 or sum_squares <= 0.0:
             continue
         rms = np.sqrt(sum_squares / n_finite)
         snr[index] = peak / rms
         if snr[index] > max_snr:
             continue
-        counts = np.zeros(spatial_bins * spatial_bins * n_flux, dtype=np.int64)
-        for start in range(0, n_l, rows_per_block):
-            rows = plane[start : start + rows_per_block]
-            finite = pixels_that_count(index, start)
-            flux = np.floor(rows[finite] * (flux_bins / rms)).astype(np.int64)
-            np.clip(flux, -edge, edge - 1, out=flux)
-            cell = (
-                l_bin[start : start + rows_per_block, None] * spatial_bins
-                + m_bin[None, :]
-            )[finite]
-            counts += np.bincount(cell * n_flux + flux + edge, minlength=counts.size)
+
+        counts = np.zeros(n_cells, dtype=np.int64)
+        for of_block in _in_turn(
+            partial(count_cells, index, flux_bins / rms), small_blocks, n_fillers
+        ):
+            counts += of_block
         fraction = counts[counts > 0] / n_finite
         entropy[index] = float(-(fraction * np.log(fraction)).sum())
 
     return entropy, snr
+
+
+def _in_turn(function, items, n_threads):
+    """What a function returns for each item, one after the other. Threads work ahead, but
+    not more than ``n_threads`` results are in memory at once."""
+    if n_threads <= 1:
+        yield from map(function, items)
+        return
+    with ThreadPoolExecutor(n_threads) as pool:
+        ahead = deque()
+        for item in items:
+            if len(ahead) == n_threads:
+                yield ahead.popleft().result()
+            ahead.append(pool.submit(function, item))
+        while ahead:
+            yield ahead.popleft().result()
 
 
 # ----------------------------------------------------------------------------
@@ -282,18 +326,40 @@ def _rows_per_block(plane):
     return max(1, SCAN_BLOCK_ELEMENTS // max(1, plane.shape[-1]))
 
 
+def in_threads(function, items, processing_function_threads=1):
+    """
+    What a function returns for each of some items.
+
+    Parameters
+    ----------
+    function : callable
+        Takes one of ``items``.
+    items : sequence
+    processing_function_threads : int, optional
+        Number of threads, at most one for each item. With one the calls come when the
+        results are taken.
+
+    Returns
+    -------
+    iterable
+        In the order of ``items``.
+    """
+    n_threads = min(processing_function_threads, len(items))
+    if n_threads <= 1:
+        return map(function, items)
+    with ThreadPoolExecutor(n_threads) as pool:
+        return list(pool.map(function, items))
+
+
 def _of_blocks(function, plane, processing_function_threads=1):
     """What ``function`` returns for each block of rows of a plane, which it gets as a slice,
     in the order of the rows."""
     n_rows = _rows_per_block(plane)
     blocks = [slice(row, row + n_rows) for row in range(0, plane.shape[0], n_rows)]
-    if processing_function_threads <= 1:
-        return map(function, blocks)
-    with ThreadPoolExecutor(processing_function_threads) as pool:
-        return list(pool.map(function, blocks))
+    return in_threads(function, blocks, processing_function_threads)
 
 
-def _threads_of_a_plane(cube, processing_function_threads):
+def threads_of_a_plane(cube, processing_function_threads):
     """The threads for the blocks of one plane while the others go to the other planes."""
     return max(1, processing_function_threads // max(1, math.prod(cube.shape[:-2])))
 
@@ -311,9 +377,9 @@ def for_planes(function, cube, processing_function_threads=1):
     processing_function_threads : int, optional
         Number of threads. A number below 1 gives one thread.
     """
-    with ThreadPoolExecutor(max(1, processing_function_threads)) as pool:
-        # The list raises the errors of the threads.
-        list(pool.map(function, np.ndindex(cube.shape[:-2])))
+    planes = list(np.ndindex(cube.shape[:-2]))
+    for _ in in_threads(function, planes, processing_function_threads):
+        pass
 
 
 def plane_peak_abs_signed(plane, mask=None, processing_function_threads=1):
@@ -355,13 +421,121 @@ def plane_peak_abs_signed(plane, mask=None, processing_function_threads=1):
     return signed
 
 
-def plane_extrema(plane, mask=None):
+def pixels_selected_by(selected):
+    """
+    How to ask for the selected pixels of a part of a plane.
+
+    Parameters
+    ----------
+    selected : numpy.ndarray of bool or callable
+        Array of the shape of the plane. Or a function which takes an index of the plane, for
+        example a slice of rows, and returns this part of such an array: so a condition on
+        other images needs no array of the size of the plane.
+
+    Returns
+    -------
+    callable
+        Such a function.
+    """
+    return selected if callable(selected) else selected.__getitem__
+
+
+# About how many pixels tell where the middle value of a plane is (plane_median).
+_MEDIAN_SAMPLES = 1 << 16
+
+
+def plane_median(
+    plane, selected=None, center=None, dtype=None, processing_function_threads=1
+):
+    """
+    Median of a plane, or of the distances of its values from a number, without a copy of
+    the plane.
+
+    A regular sample of the plane gives two limits around the middle value. Blocks of rows
+    count what is below them and keep what is between them, 2 % of the plane. If the sample
+    was not like the plane, a second scan has wider limits.
+
+    Parameters
+    ----------
+    plane : numpy.ndarray
+        2-D image plane. Pixels that are not a number are ignored.
+    selected : numpy.ndarray of bool or callable, optional
+        Only these pixels count (:func:`pixels_selected_by`).
+    center : float, optional
+        The median of ``np.abs(plane - center)``.
+    dtype : numpy.dtype or type, optional
+        Precision of the distances and of the mean of the two middle values. Default: that
+        of the plane.
+    processing_function_threads : int, optional
+        The result does not depend on it.
+
+    Returns
+    -------
+    float
+        ``numpy.median`` of the pixels that count, to the last bit, and a zero without a
+        sign. NaN without any pixel.
+    """
+    dtype = plane.dtype if dtype is None else dtype
+
+    def values_of(pixels):
+        """The values of some pixels, and which of them count."""
+        values = plane[pixels]
+        if center is not None:
+            values = np.abs(np.asarray(values, dtype=dtype) - center)
+        counts = ~np.isnan(values)
+        if selected is not None:
+            counts &= pixels_selected_by(selected)(pixels)
+        return values, counts
+
+    if plane.size <= SCAN_BLOCK_ELEMENTS:
+        values, counts = values_of(...)
+        values = values[counts].astype(dtype, copy=False)
+        return float(np.median(values)) + 0.0 if values.size else np.nan
+
+    step = max(1, int(math.sqrt(plane.size / _MEDIAN_SAMPLES)))
+    values, counts = values_of((slice(None, None, step),) * 2)
+    sample = np.sort(values[counts])
+    del values, counts
+    low, high = -np.inf, np.inf
+    # The middle of the plane is at most a few times this far from that of the sample.
+    reach = int(3 * math.sqrt(sample.size)) + 1
+    if sample.size > 2 * reach:
+        middle = sample.size // 2
+        low, high = sample[middle - reach], sample[middle + reach]
+
+    def between_limits(rows):
+        values, counts = values_of(rows)
+        is_below = values < low
+        is_below &= counts
+        n_below, n = np.count_nonzero(is_below), np.count_nonzero(counts)
+        counts &= ~is_below
+        counts &= values <= high
+        return n, n_below, values[counts]
+
+    while True:
+        n_of, n_below_of, between = zip(
+            *_of_blocks(between_limits, plane, processing_function_threads),
+            strict=True,
+        )
+        n, n_below = sum(n_of), sum(n_below_of)
+        if not n:
+            return np.nan
+        between = np.concatenate(between)
+        # Where the two middle values are, the same one of an odd number.
+        first, last = (n - 1) // 2 - n_below, n // 2 - n_below
+        if first >= 0 and last < between.size:
+            break
+        low, high = (-np.inf, high) if first < 0 else (low, np.inf)
+    between.partition((first, last))
+    middle = between[[first, last] if first != last else [first]]
+    return float(np.mean(middle.astype(dtype, copy=False))) + 0.0
+
+
+def plane_extrema(plane, mask=None, processing_function_threads=1):
     """
     Smallest and largest value of a plane, without a copy of the plane.
 
-    Not a number propagates, as with ``plane.min()``. With a mask the results are
-    those of ``np.where(mask, plane, 0)``: a selected pixel that is not a number
-    gives NaN, and a plane with no selected pixel gives 0.
+    Not a number propagates, as with ``plane.min()`` and ``plane.max()``.
 
     Parameters
     ----------
@@ -369,26 +543,34 @@ def plane_extrema(plane, mask=None):
         2-D image plane.
     mask : numpy.ndarray, optional
         Array of the same shape; only pixels where ``mask`` is nonzero count.
+    processing_function_threads : int, optional
 
     Returns
     -------
     smallest, largest : float
-        Computed block by block.
+        ``(inf, -inf)`` when no pixel counts.
     """
-    # Half a block: the system gives memory for larger arrays page by page, each time anew.
-    rows = max(1, _rows_per_block(plane) // 2)
-    extrema = [] if mask is None else [0.0]
-    for start in range(0, plane.shape[0], rows):
-        block = plane[start : start + rows]
+
+    def of_block(rows):
+        values = plane[rows]
         if mask is not None:
-            block = block[mask[start : start + rows] != 0]
-            if not block.size:
-                continue
-        extrema += [block.min(), block.max()]
-    return float(np.min(extrema)), float(np.max(extrema))
+            counts = mask[rows] != 0
+            if not counts.all():
+                values = values[counts]
+        if not values.size:
+            return np.inf, -np.inf
+        return values.min(), values.max()
+
+    # Half a block: the system gives memory for larger arrays page by page, each time anew.
+    n_rows = max(1, _rows_per_block(plane) // 2)
+    blocks = [slice(row, row + n_rows) for row in range(0, plane.shape[0], n_rows)]
+    smallest, largest = np.float64(np.inf), np.float64(-np.inf)
+    for low, high in in_threads(of_block, blocks, processing_function_threads):
+        smallest, largest = np.minimum(smallest, low), np.maximum(largest, high)
+    return float(smallest), float(largest)
 
 
-def plane_abs_max(plane, mask=None):
+def plane_abs_max(plane, mask=None, processing_function_threads=1):
     """
     Largest absolute value of a plane, without a copy of the plane.
 
@@ -402,6 +584,7 @@ def plane_abs_max(plane, mask=None):
         2-D image plane.
     mask : numpy.ndarray, optional
         Array of the same shape; only pixels where ``mask`` is nonzero count.
+    processing_function_threads : int, optional
 
     Returns
     -------
@@ -409,8 +592,11 @@ def plane_abs_max(plane, mask=None):
         ``np.abs(plane).max()``, or ``np.where(mask, np.abs(plane), 0).max()``
         with a mask, computed block by block.
     """
-    smallest, largest = plane_extrema(plane, mask)
-    return max(abs(smallest), abs(largest))
+    smallest, largest = plane_extrema(plane, mask, processing_function_threads)
+    if smallest > largest:  # no pixel counts
+        return 0.0
+    # Of a plane of zeros it is 0.0, not -0.0.
+    return max(largest, -smallest) + 0.0
 
 
 def plane_abs_sum(plane):
@@ -434,7 +620,7 @@ def plane_abs_sum(plane):
     return float(total)
 
 
-def cube_plane_abs_max(cube):
+def cube_plane_abs_max(cube, mask=None, processing_function_threads=1):
     """
     Largest absolute value of every plane of a cube, without a copy of the
     cube.
@@ -443,17 +629,24 @@ def cube_plane_abs_max(cube):
     ----------
     cube : numpy.ndarray
         Array whose last two axes are the image plane.
+    mask : numpy.ndarray, optional
+        Array of the same shape, as :func:`plane_abs_max` takes it.
+    processing_function_threads : int, optional
 
     Returns
     -------
     numpy.ndarray
-        ``np.abs(cube).max(axis=(-2, -1))`` as float64, computed plane by
-        plane and block by block.
+        :func:`plane_abs_max` of each plane as float64, for example
+        ``np.abs(cube).max(axis=(-2, -1))``.
     """
     plane_shape = cube.shape[:-2]
     result = np.empty(plane_shape, dtype=np.float64)
     for index in np.ndindex(plane_shape):
-        result[index] = plane_abs_max(cube[index])
+        result[index] = plane_abs_max(
+            cube[index],
+            None if mask is None else mask[index],
+            processing_function_threads,
+        )
     return result
 
 
@@ -474,7 +667,7 @@ RESIDUAL_STATISTICS = (
 MAD_SAMPLES = 1_000_000
 
 
-def _mad_step(n_pixels):
+def mad_step(n_pixels):
     """Every how many rows and columns the subsample of a plane has a pixel."""
     return max(1, math.ceil(math.sqrt(n_pixels / MAD_SAMPLES)))
 
@@ -562,7 +755,7 @@ def plane_residual_statistics(
         for sums in _of_blocks(central_sums, plane, processing_function_threads):
             central += sums
     m2, m3, m4 = central / n if n else (np.nan,) * 3
-    step = _mad_step(plane.size)
+    step = mad_step(plane.size)
     sample = np.asarray(plane[::step, ::step], dtype=np.float64)
     outside = pixels_that_count(sample, np.s_[::step, ::step])
     outside &= False if mask is None else ~(mask[::step, ::step] > 0.5)
@@ -615,7 +808,7 @@ def cube_residual_statistics(
         :data:`RESIDUAL_STATISTICS`.
     """
     result = {name: np.empty(cube.shape[:-2]) for name in RESIDUAL_STATISTICS}
-    of_each = _threads_of_a_plane(cube, processing_function_threads)
+    of_each = threads_of_a_plane(cube, processing_function_threads)
 
     def of_plane(index):
         stats = plane_residual_statistics(
@@ -649,7 +842,7 @@ def residual_statistics_bytes(cube_shape, processing_function_threads=1):
         Bytes.
     """
     plane = cube_shape[-2:]
-    step = _mad_step(math.prod(plane))
+    step = mad_step(math.prod(plane))
     n_plane = math.prod(cube_shape[:-2])
     planes = min(max(1, processing_function_threads), n_plane)
     of_each = max(1, processing_function_threads // max(1, n_plane))

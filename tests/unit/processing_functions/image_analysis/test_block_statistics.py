@@ -77,18 +77,75 @@ class TestPeakAbsSigned:
         )
 
 
+class TestPlaneMedian:
+    def test_has_the_bits_of_numpy(self, plane, mask):
+        """The middle values are found also where the sample of the plane misses them: it takes
+        every fourth row and column."""
+        plane[::3, 7] = np.nan
+        steep = np.sort(plane, axis=None).reshape(plane.shape)
+        sample_is_low, sample_is_high = plane.copy(), plane.copy()
+        sample_is_low[::4, ::4] = -20.0
+        sample_is_high[::4, ::4] = 20.0
+        equal = np.round(plane)
+        few = np.zeros_like(mask)
+        few[1000, :9] = True
+        for values in (plane, steep, sample_is_low, sample_is_high, equal):
+            for dtype in (np.float32, np.float64):
+                of_type = values.astype(dtype)
+                for selected in (None, mask, few):
+                    used = ~np.isnan(of_type)
+                    if selected is not None:
+                        used &= selected
+                    median = np.median(of_type[used])
+                    distances = np.abs(of_type[used] - float(median))
+                    for threads in (1, 3):
+                        assert (
+                            imgstats.plane_median(
+                                of_type, selected, processing_function_threads=threads
+                            )
+                            == median
+                        )
+                        assert imgstats.plane_median(
+                            of_type,
+                            selected,
+                            float(median),
+                            processing_function_threads=threads,
+                        ) == np.median(distances)
+
+    def test_precision_of_the_result(self):
+        """The two middle pixels are neighbouring numbers in single precision."""
+        plane = np.ones((1000, 1000), dtype=np.float32)
+        plane[::2] = 1 + 2**-23
+        assert imgstats.plane_median(plane) == np.median(plane) == 1.0
+        assert imgstats.plane_median(plane, dtype=np.float64) == 1 + 2**-24
+
+    def test_no_pixel_and_a_small_plane(self, plane):
+        assert np.isnan(imgstats.plane_median(plane, np.zeros(plane.shape, bool)))
+        assert np.isnan(imgstats.plane_median(np.full((3, 2), np.nan)))
+        assert imgstats.plane_median(plane[:3, :3]) == np.median(plane[:3, :3])
+
+    def test_takes_no_copy_of_the_plane(self):
+        plane = np.random.default_rng(8).standard_normal((3000, 3000), np.float32)
+        tracemalloc.start()
+        imgstats.plane_median(plane, None, imgstats.plane_median(plane))
+        assert tracemalloc.get_traced_memory()[1] < 0.15 * plane.nbytes
+        tracemalloc.stop()
+
+
 class TestAbsMaxAndSum:
     def test_extrema(self, plane, mask):
-        assert imgstats.plane_extrema(plane) == (-9.0, 8.5)
-        assert imgstats.plane_extrema(plane + 10.0) == (1.0, 18.5)
-        selected = np.where(mask, plane, 0.0)
-        assert imgstats.plane_extrema(plane, mask) == (selected.min(), selected.max())
-        # With a mask 0 counts, too.
-        assert imgstats.plane_extrema(plane + 10.0, mask)[0] == 0.0
-        assert imgstats.plane_extrema(plane - 10.0, mask)[1] == 0.0
-        plane[2099, 599] = np.nan
-        mask[2099, 599] = True
-        assert np.isnan(imgstats.plane_extrema(plane, mask)).all()
+        """The selected pixels are positive and the others are not, so a zero in the place of
+        an unselected pixel would show."""
+        plane = plane - 20.0
+        plane[mask] += 40.0
+        for threads in (1, 3):
+            found = imgstats.plane_extrema(plane, mask, threads)
+            assert found == (plane[mask].min(), plane[mask].max())
+            assert found[0] > 0
+            assert imgstats.plane_extrema(plane) == (plane.min(), plane.max())
+        assert imgstats.plane_extrema(plane, np.zeros_like(mask)) == (np.inf, -np.inf)
+        plane[7, 7] = np.nan
+        assert np.isnan(imgstats.plane_extrema(plane)).all()
 
     def test_abs_max(self, plane):
         assert imgstats.plane_abs_max(plane) == np.abs(plane).max()
@@ -117,9 +174,17 @@ class TestAbsMaxAndSum:
     def test_cube_plane_abs_max(self):
         rng = np.random.default_rng(5)
         cube = rng.standard_normal((1, 3, 2, 300, 4000))
-        np.testing.assert_array_equal(
-            imgstats.cube_plane_abs_max(cube), np.abs(cube).max(axis=(-2, -1))
-        )
+        mask = rng.random(cube.shape) < 0.5
+        mask[0, 1] = False
+        cube[0, 2, 1, 299, 3999] = np.nan  # in the last block
+        for used, of_planes in (
+            (None, np.abs(cube).max(axis=(-2, -1))),
+            (mask, np.where(mask, np.abs(cube), 0).max(axis=(-2, -1))),
+        ):
+            for threads in (1, 3):
+                np.testing.assert_array_equal(
+                    imgstats.cube_plane_abs_max(cube, used, threads), of_planes
+                )
 
 
 class TestHogbomPeakCube:

@@ -3034,7 +3034,10 @@ def _clean_mask(img_xds, image_data_group_in_name, primary_beam_limit, use_mask=
 
 
 def build_residual_imaging_dict(
-    img_xds, image_data_group_in_name, cycle_control_params
+    img_xds,
+    image_data_group_in_name,
+    cycle_control_params,
+    processing_function_threads=1,
 ):
     """Seed a per-plane ``imaging_dict`` of peak-residual/masksum stats
     straight from the current residual image, no deconvolution involved.
@@ -3063,6 +3066,8 @@ def build_residual_imaging_dict(
         The entropy of the residual
         is worked out with ``entropy_max_snr``, ``entropy_spatial_bins`` and
         ``entropy_flux_bins``.
+    processing_function_threads : int, optional
+        The result does not depend on it.
 
     Returns
     -------
@@ -3093,7 +3098,9 @@ def build_residual_imaging_dict(
     residual_data_group = img_xds.attrs["data_groups"][image_data_group_in_name]
     residual = img_xds[residual_data_group["sky"]].values
     # plane by plane and block by block: no copy of the residual cube
-    plane_peak_nomask = imgstats.cube_plane_abs_max(residual)  # (ntime, nfreq, npol)
+    plane_peak_nomask = imgstats.cube_plane_abs_max(
+        residual, processing_function_threads=processing_function_threads
+    )
     ntime, nfreq, npol = plane_peak_nomask.shape
     primary_beam_limit = cycle_control_params.get("primary_beam_limit", 0.0)
     mask = _clean_mask(img_xds, image_data_group_in_name, primary_beam_limit)
@@ -3103,10 +3110,12 @@ def build_residual_imaging_dict(
             img_xds, data_group_name=image_data_group_in_name
         )
     else:
-        plane_peak = np.empty_like(plane_peak_nomask)
-        for index in np.ndindex(plane_peak.shape):
-            plane_peak[index] = imgstats.plane_abs_max(residual[index], mask[index])
-        masksum = mask.sum(axis=(-2, -1))
+        plane_peak = imgstats.cube_plane_abs_max(
+            residual, mask, processing_function_threads
+        )
+        masksum = np.empty(plane_peak.shape, dtype=int)
+        for index in np.ndindex(masksum.shape):
+            masksum[index] = np.count_nonzero(mask[index])
     # A model update cleans all regions of a mosaic down to one level, that of the region
     # with the largest sidelobe.
     max_sidelobe_name = residual_data_group.get(
@@ -3130,10 +3139,12 @@ def build_residual_imaging_dict(
             max_snr=entropy_max_snr,
             mask=mask,
             primary_beam_limit=primary_beam_limit,
+            processing_function_threads=processing_function_threads,
         )
         residual_statistics = imgstats.cube_residual_statistics(
             residual,
             mask,
+            processing_function_threads,
             primary_beam=primary_beam_of_noise(img_xds, image_data_group_in_name),
             primary_beam_limit=primary_beam_limit,
         )

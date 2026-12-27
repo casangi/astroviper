@@ -16,6 +16,7 @@ Tests cover:
 import itertools
 import re
 import unittest
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -3412,6 +3413,25 @@ class TestResidualEntropyInImagingDict(unittest.TestCase):
             for field, value in plane_residual_statistics(plane).items():
                 np.testing.assert_equal(fields[field], [value])
         self.assertEqual(record[Key(time=0, chan=1, pol=1)]["max_in_mask"], [50.0])
+
+    def test_threads_do_not_change_the_record(self):
+        """Each plane has many blocks of rows."""
+        from astroviper.processing_functions.image_analysis import image_statistics
+
+        img_xds, params = self._img_xds(), {"gain": 0.1}
+        pools = mock.patch.object(
+            image_statistics,
+            "ThreadPoolExecutor",
+            wraps=image_statistics.ThreadPoolExecutor,
+        )
+        with mock.patch.object(image_statistics, "SCAN_BLOCK_ELEMENTS", 100):
+            expected = build_residual_imaging_dict(img_xds, "residual", params)
+            with pools as pool:
+                record = build_residual_imaging_dict(img_xds, "residual", params, 3)
+        np.testing.assert_equal(record, expected)
+        # the peaks, the values and the histograms of the planes and their statistics
+        self.assertGreaterEqual(len(pool.call_args_list), 4 + 4 + 3 + 1)
+        self.assertEqual({call.args for call in pool.call_args_list}, {(3,)})
 
     def test_record_cycle_time(self):
         from astroviper.processing_functions.imaging.utils.cycle_control import (

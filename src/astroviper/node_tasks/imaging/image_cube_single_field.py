@@ -658,7 +658,11 @@ def _concat_image_statistics(statistics_chunks):
 
 
 def _add_residual_entropy(
-    statistics, chunk_xds, cycle_control_params, primary_beam_limit
+    statistics,
+    chunk_xds,
+    cycle_control_params,
+    primary_beam_limit,
+    processing_function_threads,
 ):
     """Add ``entropy``, the entropy of the residual of every plane, to the
     image statistics of the residual (``report_statistics``)."""
@@ -679,6 +683,7 @@ def _add_residual_entropy(
         flux_bins=flux_bins,
         max_snr=max_snr,
         primary_beam_limit=primary_beam_limit,
+        processing_function_threads=processing_function_threads,
     )
     statistics["sky_residual"]["entropy"] = (
         ("time", "frequency", "polarization"),
@@ -2686,10 +2691,15 @@ def run_cube_imaging_task(
             chunk_xds,
             image_data_variables=statistics_variables,
             primary_beam_limit=primary_beam_limit,
+            processing_function_threads=processing_function_threads,
         )
         if report_statistics:
             _add_residual_entropy(
-                statistics, chunk_xds, cycle_control_params, primary_beam_limit
+                statistics,
+                chunk_xds,
+                cycle_control_params,
+                primary_beam_limit,
+                processing_function_threads,
             )
             if sensitivities:
                 _add_sensitivity(statistics, sensitivities)

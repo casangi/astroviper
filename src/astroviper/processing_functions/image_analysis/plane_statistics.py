@@ -5,11 +5,11 @@ Every statistic is reduced over the two sky axes of each
 for a cube of shape ``(time, frequency, polarization, l, m)`` has shape
 ``(time, frequency, polarization)``.
 Numerical calculations use the same NumPy backend as image statistics; masks
-and one-plane-at-a-time execution remain specific to this wrapper.
+and the execution in blocks of rows remain specific to this wrapper.
 """
 
 # Statistics computed for every plane over its valid (non-NaN) pixels, in the
-# order ``_plane_statistics_1d`` returns them. ``peak`` is the signed value of
+# order ``_statistics_of_plane`` returns them. ``peak`` is the signed value of
 # the pixel with the largest absolute value (the CLEAN "peak residual"),
 # ``rms`` is ``sqrt(mean(x**2))``, ``std`` the standard deviation about the
 # mean, ``mad_sigma`` the median absolute deviation scaled to a Gaussian sigma
@@ -46,34 +46,51 @@ DEFAULT_STATISTICS_VARIABLES = (
 )
 
 
-def _plane_statistics_1d(values, median_samples):
-    """Return the :data:`PLANE_STATISTIC_NAMES` values of one plane's valid pixels.
+def _statistics_of_plane(plane, selected=None, processing_function_threads=1):
+    """The :data:`PLANE_STATISTIC_NAMES` values of the valid pixels of one plane.
 
     Parameters
     ----------
-    values : numpy.ndarray
-        1-D float64 array of the plane's non-NaN pixels (after any masking).
-    median_samples : numpy.ndarray
-        1-D float64 array of the pixels of ``values`` in the regular
-        subsample; ``median`` and ``mad_sigma`` are taken on them, or on
-        ``values`` when the subsample holds none.
+    plane : numpy.ndarray, [n_l, n_m]
+        Its NaN pixels are left out.
+    selected : numpy.ndarray of bool, [n_l, n_m], or callable, optional
+        Only these pixels
+        (:func:`~astroviper.processing_functions.image_analysis.image_statistics.pixels_selected_by`).
+    processing_function_threads : int, optional
 
     Returns
     -------
     list of float
-        One value per entry of :data:`PLANE_STATISTIC_NAMES`; all NaN (and
-        ``n_pixels = 0``) when ``values`` is empty.
+        One value per entry of :data:`PLANE_STATISTIC_NAMES`, in double precision; all NaN
+        (and ``n_pixels = 0``) when no pixel is left.
     """
+    import numpy as np
+
+    from astroviper.processing_functions.image_analysis.image_statistics import (
+        mad_step,
+        pixels_selected_by,
+        plane_median,
+    )
     from astroviper.processing_functions.image_analysis.statistics import (
         _array_statistics,
     )
 
-    summary = _array_statistics.summarize_samples(values, assume_valid=True)
     result = _array_statistics.finalize_summary(
-        summary,
-        PLANE_STATISTIC_NAMES,
-        samples=median_samples if median_samples.size else values,
+        _array_statistics.summarize_plane(plane, selected, processing_function_threads),
+        [name for name in PLANE_STATISTIC_NAMES if name not in ("median", "mad_sigma")],
     )
+    in_sample = (slice(None, None, mad_step(plane.size)),) * 2
+    sample = (
+        plane[in_sample],
+        None if selected is None else pixels_selected_by(selected)(in_sample),
+    )
+    settings = None, np.float64, processing_function_threads
+    median = plane_median(*sample, *settings)
+    if np.isnan(median):  # the sample has none of the pixels
+        sample = plane, selected
+        median = plane_median(*sample, *settings)
+    result["median"] = median
+    result["mad_sigma"] = 1.4826 * plane_median(*sample, median, *settings[1:])
     return [float(result[name]) for name in PLANE_STATISTIC_NAMES]
 
 
@@ -82,6 +99,7 @@ def calculate_plane_statistics(
     image_data_variables=DEFAULT_STATISTICS_VARIABLES,
     mask_name=None,
     primary_beam_limit=0.2,
+    processing_function_threads=1,
 ):
     """Compute NaN-ignoring per-plane statistics of the image-domain variables.
 
@@ -93,7 +111,7 @@ def calculate_plane_statistics(
     throughout. If the noise of the images ends with their primary beam
     (:func:`~astroviper.processing_functions.image_analysis.make_mask.primary_beam_of_noise`),
     all pixels are those with a primary beam of at least ``primary_beam_limit``.
-    Each plane is processed on its own so no full-cube copy is made.
+    Each plane is processed in blocks of rows, so no copy of it is made.
     The ``median`` and ``mad_sigma`` of a plane of ``n`` pixels are taken on
     every ``ceil(sqrt(n / MAD_SAMPLES))``-th pixel along ``l`` and ``m``
     (:data:`~astroviper.processing_functions.image_analysis.image_statistics.MAD_SAMPLES`,
@@ -127,6 +145,9 @@ def calculate_plane_statistics(
         fallback mask, and for images whose noise ends with their primary beam,
         matching the cycle control's ``primary_beam_limit``.
         Default 0.2. ``None`` disables both.
+    processing_function_threads : int, optional
+        The planes of an image share them, and then the blocks of rows of each plane. The
+        result does not depend on it.
 
     Returns
     -------
@@ -150,7 +171,8 @@ def calculate_plane_statistics(
     import xarray as xr
 
     from astroviper.processing_functions.image_analysis.image_statistics import (
-        MAD_SAMPLES,
+        for_planes,
+        threads_of_a_plane,
     )
     from astroviper.processing_functions.image_analysis.make_mask import (
         primary_beam_of_noise,
@@ -183,14 +205,28 @@ def calculate_plane_statistics(
         mask_source = mask_name
     else:
         # Fallback (e.g. a max_iter=0 run, where no MASK is ever made): the
-        # pixels that the deconvolver's make_mask would take. Evaluated per
-        # plane in the loop below, so no full boolean cube is allocated.
+        # pixels that the deconvolver's make_mask would take. Evaluated for a
+        # few rows at a time, so no full boolean cube is allocated.
         if primary_beam_name in img_xds and primary_beam_limit is not None:
             primary_beam = (
                 img_xds[primary_beam_name].transpose(*plane_dims_order, "l", "m").values
             )
             mask_present = True
             mask_source = f"{primary_beam_name} >= {primary_beam_limit}"
+
+    def selected(index, primary_beam, mask=None):
+        """The pixels of a plane that a primary beam reaches and that are in a mask, for
+        ``pixels_selected_by``."""
+        if primary_beam is None:
+            return None if mask is None else mask[index]
+
+        def of_part(pixels):
+            support = primary_beam_support(
+                primary_beam[index][pixels], primary_beam_limit
+            )
+            return support if mask is None else support & mask[index][pixels]
+
+        return of_part
 
     plane_dims = plane_dims_order
     coords = {dim: img_xds.coords[dim] for dim in plane_dims}
@@ -206,47 +242,21 @@ def calculate_plane_statistics(
         if variable_name not in img_xds:
             continue
         data = img_xds[variable_name].transpose(*plane_dims, "l", "m").values
-        n_time, n_freq, n_pol = data.shape[:3]
-        out = np.full((len(stat_names), n_time, n_freq, n_pol), np.nan)
-        step = max(
-            1, int(np.ceil(np.sqrt(data.shape[-2] * data.shape[-1] / MAD_SAMPLES)))
-        )
+        out = np.full((len(stat_names), *data.shape[:3]), np.nan)
+        of_each = threads_of_a_plane(data, processing_function_threads)
 
-        for t in range(n_time):
-            for f in range(n_freq):
-                for p in range(n_pol):
-                    plane = data[t, f, p]
-                    valid = ~np.isnan(plane)
-                    if beam_of_noise is not None:
-                        valid &= primary_beam_support(
-                            beam_of_noise[t, f, p], primary_beam_limit
-                        )
-                    sample = plane[::step, ::step]
-                    sample_valid = valid[::step, ::step]
-                    # Flatten to float64 once; a single-precision image stays
-                    # single on the dataset, only this plane's copy is promoted.
-                    all_values = plane[valid].astype(np.float64, copy=False)
-                    out[: len(PLANE_STATISTIC_NAMES), t, f, p] = _plane_statistics_1d(
-                        all_values, sample[sample_valid].astype(np.float64, copy=False)
-                    )
-                    if mask_present:
-                        mask_plane = (
-                            mask_values[t, f, p]
-                            if mask_values is not None
-                            else primary_beam_support(
-                                primary_beam[t, f, p], primary_beam_limit
-                            )
-                        )
-                        masked_values = plane[valid & mask_plane].astype(
-                            np.float64, copy=False
-                        )
-                        sample_masked = sample_valid & mask_plane[::step, ::step]
-                        out[len(PLANE_STATISTIC_NAMES) :, t, f, p] = (
-                            _plane_statistics_1d(
-                                masked_values,
-                                sample[sample_masked].astype(np.float64, copy=False),
-                            )
-                        )
+        def of_plane(index, data=data, out=out, of_each=of_each):
+            found = _statistics_of_plane(
+                data[index], selected(index, beam_of_noise), of_each
+            )
+            if mask_present:
+                beam = beam_of_noise if primary_beam is None else primary_beam
+                found += _statistics_of_plane(
+                    data[index], selected(index, beam, mask_values), of_each
+                )
+            out[(slice(len(found)), *index)] = found
+
+        for_planes(of_plane, data, processing_function_threads)
         if not mask_present:
             out[
                 len(PLANE_STATISTIC_NAMES) + PLANE_STATISTIC_NAMES.index("n_pixels")

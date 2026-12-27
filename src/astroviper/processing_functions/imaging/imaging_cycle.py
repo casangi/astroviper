@@ -1508,6 +1508,7 @@ def imaging_cycle(
             img_xds,
             image_data_group_in_name="residual",
             cycle_control_params=cycle_control_params,
+            processing_function_threads=processing_function_threads,
         )
         record_cycle_time(residual_imaging_dict, "t_residual_update", t_residual_update)
         record_gridded_prediction(residual_imaging_dict, setup_products)

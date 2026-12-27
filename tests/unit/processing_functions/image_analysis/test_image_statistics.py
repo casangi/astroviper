@@ -252,6 +252,39 @@ def test_the_entropy_of_an_image_that_is_empty_where_no_beam_reaches():
     assert np.isnan(found[0]).all()
 
 
+def test_threads_do_not_change_a_bit_of_the_entropy():
+    """The sum of the squares has the order of its three blocks of rows."""
+    rng = np.random.default_rng(14)
+    cube = rng.standard_normal((1, 1, 2, 1500, 1500)).astype(np.float32)
+    cube[0, 0, 0, 100:900, ::7] = np.nan
+    mask = rng.random(cube.shape) < 0.3
+    img_xds = _img_xds(cube, mask).astype(np.float32)
+    img_xds.attrs["data_groups"] = {"residual": {"sky": "SKY_RESIDUAL", "mask": "MASK"}}
+    expected = image_residual_entropy(img_xds, "residual")
+    direct = _direct_entropy(cube[0, 0, 1].astype(float))
+    assert expected[0][0, 0, 1] == pytest.approx(direct, abs=1e-12)
+    assert np.isfinite(expected).all()
+    for threads in (2, 5):
+        found = image_residual_entropy(
+            img_xds, "residual", processing_function_threads=threads
+        )
+        np.testing.assert_array_equal(found, expected)
+
+
+def test_threads_that_work_ahead_keep_few_results():
+    started, taken, most = [], [], 0
+
+    def work(number):
+        started.append(number)
+        return number
+
+    for number in image_statistics._in_turn(work, range(40), 3):
+        most = max(most, len(started) - len(taken))
+        taken.append(number)
+    assert taken == list(range(40))
+    assert most <= 4  # the one that is used and three ahead
+
+
 class TestResidualStatistics:
     """plane_residual_statistics, cube_residual_statistics, cube_flux_by_sign."""
 

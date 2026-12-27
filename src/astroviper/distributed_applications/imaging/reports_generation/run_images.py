@@ -312,16 +312,14 @@ def robust_rms(plane, pixels=None):
     """
     import xarray as xr
 
-    from astroviper.processing_functions.image_analysis.image_statistics import (
-        MAD_SAMPLES,
-    )
+    from astroviper.processing_functions.image_analysis.image_statistics import mad_step
     from astroviper.processing_functions.image_analysis.statistics import (
         create_statistics_state,
         statistics_mad_sigma,
     )
 
     plane = np.asarray(plane)
-    step = max(1, int(np.ceil(np.sqrt(plane.size / MAD_SAMPLES))))
+    step = mad_step(plane.size)
     sample = plane[::step, ::step]
     if pixels is not None:
         sample = np.where(pixels[::step, ::step], sample, np.nan)

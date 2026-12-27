@@ -356,7 +356,12 @@ class ImagerCubeSingleField(ImagerCube):
         )
 
     @staticmethod
-    def residual_imaging_dict(img_xds, image_data_group_in_name, cycle_control_params):
+    def residual_imaging_dict(
+        img_xds,
+        image_data_group_in_name,
+        cycle_control_params,
+        processing_function_threads=1,
+    ):
         """:meth:`~astroviper.processing_functions.imaging.imager_cube_base.ImagerCube.residual_imaging_dict` by :func:`~astroviper.processing_functions.imaging.utils.cycle_control.build_residual_imaging_dict`."""
         from astroviper.processing_functions.imaging.utils import (
             build_residual_imaging_dict,
@@ -366,6 +371,7 @@ class ImagerCubeSingleField(ImagerCube):
             img_xds,
             image_data_group_in_name=image_data_group_in_name,
             cycle_control_params=cycle_control_params,
+            processing_function_threads=processing_function_threads,
         )
 
     @staticmethod
