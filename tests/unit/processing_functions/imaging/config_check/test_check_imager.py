@@ -10,6 +10,7 @@ from astroviper.processing_functions.imaging.config_check import (
 )
 from astroviper.processing_functions.imaging.config_check.common import (
     configured_imager,
+    continuum_imaging_mode,
     makes_channel_images,
 )
 from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
@@ -57,6 +58,12 @@ def test_a_mode_is_supported_when_an_imager_of_it_is_registered(monkeypatch):
     check_imager("continuum_mvc_mosaic", imaging_kind="continuum")
     config = {"continuum_mode": "mvc"}
     assert configured_imager(config, mode=mosaic) is _ImagerContinuumMosaic
+
+
+def test_the_mode_of_a_continuum_imager():
+    assert continuum_imaging_mode("continuum_mvc_wide_field") == CONTINUUM_SINGLE_FIELD
+    with pytest.raises(ValueError, match="imager must be one of"):
+        continuum_imaging_mode("cube_mosaic")
 
 
 @pytest.mark.parametrize(

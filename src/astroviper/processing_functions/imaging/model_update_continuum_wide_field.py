@@ -951,9 +951,9 @@ def _check(
 ):
     """The checks of the configuration."""
     from astroviper.processing_functions import fft
-    from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
-        check_model_update,
+    from astroviper.processing_functions.imaging.config_check import check_model_update
+    from astroviper.processing_functions.imaging.config_check.common import (
+        continuum_imaging_mode,
     )
     from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
@@ -973,4 +973,6 @@ def _check(
     }
     if auto_mask_params is not None:
         config["auto_mask_params"] = auto_mask_params
-    check_model_update(config, mode=CONTINUUM_SINGLE_FIELD, require_complete=True)
+    check_model_update(
+        config, mode=continuum_imaging_mode(imager), require_complete=True
+    )

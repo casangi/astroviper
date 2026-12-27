@@ -338,21 +338,25 @@ def continuum_wide_field_setup(
         For parameters or data that do not fit. If ``img_xds`` does not have one frequency
         or an image channel is too wide, before anything is changed.
     """
+    from astroviper.processing_functions.imaging.config_check.common import (
+        continuum_imaging_mode,
+    )
+
+    mode = continuum_imaging_mode(imager)
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
             check_model_update,
             check_residual_update,
         )
 
-        check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
+        check_residual_update(locals(), mode=mode)
         check_model_update(
             {
                 "imager": imager,
                 "image_params": image_params,
                 "cycle_control_params": cycle_control_params or {},
             },
-            mode=CONTINUUM_SINGLE_FIELD,
+            mode=mode,
         )
 
     import pandas as pd
@@ -381,6 +385,7 @@ def continuum_wide_field_setup(
         img_xds,
         {**locals(), "visibility_prediction_params": {"predict": "dft"}},
         log_warnings=log_warnings,
+        mode=mode,
     )
     # A residual update chooses how it predicts.
     del measurement_equation["prediction"]
@@ -752,11 +757,13 @@ def residual_update_continuum_wide_field(
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
             check_residual_update,
         )
+        from astroviper.processing_functions.imaging.config_check.common import (
+            continuum_imaging_mode,
+        )
 
-        check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
+        check_residual_update(locals(), mode=continuum_imaging_mode(imager))
 
     import time
 
