@@ -1688,7 +1688,8 @@ def asp_clean(
           With fewer than 100 sampled pixels (no mask, or one that covers
           the image, for example), or a noise of 0 there (a residual that is
           mostly 0 outside the mask), nothing is cleaned below
-          ``threshold_per_cycle``. Default ``True``.
+          ``threshold_per_cycle``. A component of a significant scale is at
+          least half as wide as this scale. Default ``True``.
         - ``asp_significance`` : float, the significance the smoothed
           residual must reach instead, when ``> 0``. It also needs the noise
           of the residual measured as for ``asp_scale_significance``: without

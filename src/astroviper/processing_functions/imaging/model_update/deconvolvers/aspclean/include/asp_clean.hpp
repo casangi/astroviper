@@ -134,6 +134,9 @@ struct AspResult {
 //     residual while it is as significant as the threshold is at scale 0 (or
 //     as `asp_significance` times its noise when that is > 0), subtracting
 //     asp_significance_gain (when > 0, else the gain) of each such component.
+//     A fit that ends below half of the significant scale is replaced by this
+//     scale with the amplitude that fits: a narrower component would leave the
+//     smoothed residual as it is.
 //     Each noise is sampled outside the mask and a border of 3 * scale size
 //     + 1 pixels (the outermost row and column at scale 0), one pixel in every
 //     max(1, nx * ny / 400000); with fewer than 100 samples it is +inf in

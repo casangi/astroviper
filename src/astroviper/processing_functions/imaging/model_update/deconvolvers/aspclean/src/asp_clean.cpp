@@ -401,6 +401,9 @@ private:
     std::vector<double> noiseScale_;   // noise of residual (*) scale s
     double maxSignificance_ = 0.0;     // of the last all-scale search
     bool lastSearchAllScales_ = false; // the last search covered every scale
+    // The last search took its scale for the significance, with the peak below
+    // the threshold.
+    bool takenForSignificance_ = false;
 
     // --- derived / state ---
     double psfWidth_ = 0.0;
@@ -1091,6 +1094,7 @@ private:
         // smoothed residual (|max| / noise of its scale) is cleaned next while
         // it reaches the significance limit.
         lastSearchAllScales_ = nInitScales_ > 1;
+        takenForSignificance_ = false;
         if (options_.asp_scale_significance && nInitScales_ > 1 && !noiseScale_.empty()) {
             maxSignificance_ = 0.0;
             int sigScale = -1;
@@ -1101,6 +1105,7 @@ private:
                 if (sig > maxSignificance_) { maxSignificance_ = sig; sigScale = s; }
             }
             if (std::abs(maxima[0]) < threshold_ && sigScale > 0 && significanceReached()) {
+                takenForSignificance_ = true;
                 optimumScale = sigScale;
                 strengthOptimum = maxima[sigScale];
                 posI = posMaxI[sigScale];
@@ -1164,12 +1169,28 @@ private:
 
         double amp = x[0] * rescale;
         double scale = std::fabs(x[1]);
-        // The fit can widen a Gaussian past the scale the search tested: cut
-        // it back; the amplitude that fits is where the gradient, linear in
-        // the amplitude, vanishes.
+        const double tested = initScaleSizes_[optimumScale];
+        // The amplitude that fits with a given scale is where the gradient,
+        // linear in the amplitude, vanishes.
+        const auto amplitudeOf = [&](double sigma) {
+            std::vector<double> gradAt0(2), gradAt1(2);
+            obj({0.0, sigma}, gradAt0);
+            obj({1.0, sigma}, gradAt1);
+            return gradAt0[0] / (gradAt0[0] - gradAt1[0]) * rescale;
+        };
+        // The fit can widen a Gaussian past the scale the search tested: then it
+        // is cut back.
         const double least = options_.asp_min_mask_coverage;
-        if (maskCoverage(posI, posJ, scale) < least) {
-            const double tested = initScaleSizes_[optimumScale];
+        if (takenForSignificance_ && scale < 0.5 * tested) {
+            // The peak is below the threshold, and what is left to clean is the
+            // emission of the tested scale. The fit can end at a much narrower
+            // Gaussian or at a point. That would take the residual of one pixel
+            // away and leave the emission: the next search would find the same
+            // place again, and the model update would not end.
+            scale = tested;
+            amp = amplitudeOf(tested);
+            timing_.t_fit += lap(clock);
+        } else if (maskCoverage(posI, posJ, scale) < least) {
             double lo = tested < scale && maskCoverage(posI, posJ, tested) >= least ? tested : 0.0;
             double hi = scale;
             for (int step = 0; step < 12; ++step) {
@@ -1180,10 +1201,7 @@ private:
                     lo = mid;
             }
             scale = lo;
-            std::vector<double> gradAt0(2), gradAt1(2);
-            obj({0.0, scale}, gradAt0);
-            obj({1.0, scale}, gradAt1);
-            amp = gradAt0[0] / (gradAt0[0] - gradAt1[0]) * rescale;
+            amp = amplitudeOf(scale);
             timing_.t_fit += lap(clock);
         }
         if (scale < 0.4) {

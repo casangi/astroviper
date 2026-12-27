@@ -68,6 +68,9 @@ import pytest
 from astroviper._kernels import impl, resolve
 from tests.unit.kernels import fp_env
 from tests.unit.kernels.conftest import OPTIONS
+from tests.unit.processing_functions.imaging.model_update.deconvolvers.test_aspclean import (
+    noisier_on_the_mask,
+)
 
 ext = pytest.importorskip(
     "astroviper._kernels.fast.aspclean._aspclean_fast_ext",
@@ -802,6 +805,28 @@ def test_exact_ties_of_the_peak_search(peaks, masked):
 def test_options(options):
     inputs = _scene("tight")
     _check(inputs, **(CORAL | RECORD | options))
+
+
+@pytest.mark.parametrize(
+    "seed, beside, significance, coverage",
+    [(277, 0.5, 2.0, 0.5), (505, 0.3, 3.0, 0.995)],
+)
+def test_a_component_of_a_significant_scale_keeps_a_width(
+    seed, beside, significance, coverage
+):
+    """Planes in which the fit of a significant scale ends at a point."""
+    residual, psf, mask = noisier_on_the_mask(seed, beside)
+    threshold = 1.01 * np.abs(residual[mask > 0]).max()
+    options = {
+        "asp_scale_significance": True,
+        "asp_significance": significance,
+        "asp_significance_gain": 0.3,
+        "asp_min_mask_coverage": coverage,
+    }
+    _, _, result = _check(
+        _plane(psf, residual, mask, threshold, 300), **options, **RECORD
+    )
+    assert 0 < result["iterations_performed"] < 100
 
 
 @pytest.mark.parametrize("threads", [0, -3, 2, 3, 12, 24])

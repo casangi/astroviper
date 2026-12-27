@@ -1224,6 +1224,25 @@ class TestResolvedSource:
 # ---------------------------------------------------------------------------
 
 
+def noisier_on_the_mask(seed, beside):
+    """Noise of narrow structure that is ``beside`` times as strong beside the mask as on it, so
+    that a smoothed residual can be significant although no pixel is.
+
+    Returns
+    -------
+    residual, psf, mask : numpy.ndarray, [n_l, n_m]
+    """
+    n_l, n_m = 40, 56
+    l_index, m_index = np.mgrid[:n_l, :n_m]
+    r = np.hypot(l_index - n_l // 2, m_index - n_m // 2)
+    psf = np.exp(-(r**2) / (2 * 1.5**2)) * np.cos(0.55 * r)
+    white = np.random.default_rng(seed).standard_normal((n_l, n_m))
+    spectrum = np.fft.rfft2(white) * np.fft.rfft2(np.fft.ifftshift(psf))
+    noise = np.fft.irfft2(spectrum, s=white.shape)
+    mask = (r < 13).astype(float)
+    return noise / noise.std() * np.where(mask > 0, 1.0, beside), psf, mask
+
+
 class TestRingCleaning:
     """The options of the kernel that clean Asp's ring residuals:
     components shaped by the residual (Ma, Zhang & Zhang 2026, A&A 713, A164)
@@ -1496,6 +1515,33 @@ class TestRingCleaning:
         assert np.max(np.abs(resid + _linear_convolution(model, psf) - dirty)) < (
             1e-9 * np.abs(dirty).max()
         )
+
+    @pytest.mark.parametrize(
+        "seed, beside, significance, coverage",
+        [(277, 0.5, 2.0, 0.5), (505, 0.3, 3.0, 0.995)],
+    )
+    def test_a_component_of_a_significant_scale_keeps_a_width(
+        self, seed, beside, significance, coverage
+    ):
+        """With every pixel below the threshold only smoothed residuals are left to
+        clean. In these planes the fit of one of them ends at a point. When this
+        point was the component, it took the residual of one pixel away again and
+        again, the smoothed residual stayed, and the model update went on to its
+        limit of iterations."""
+        residual, psf, mask = noisier_on_the_mask(seed, beside)
+        out, _, _ = self._clean(
+            psf,
+            residual,
+            mask,
+            1.01 * np.abs(residual[mask > 0]).max(),
+            asp_scale_significance=True,
+            asp_significance=significance,
+            asp_significance_gain=0.3,
+            asp_min_mask_coverage=coverage,
+        )
+        assert out["stop_code"] == 2  # the threshold
+        assert 0 < out["timing"]["n_significance_components"]
+        assert out["iterations_performed"] < 100
 
     def test_significance_gain(self):
         """The components cleaned below the threshold for their significance
