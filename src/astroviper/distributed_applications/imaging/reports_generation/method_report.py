@@ -302,7 +302,7 @@ def method_rows(images, parameters, is_deconvolved=True):
     Returns
     -------
     list of tuple of str
-        The quantity and its value.
+        The quantity and its value, which is empty if there is nothing to tell.
     """
     gridder = parameters.get("gridder", "anti_alias")
     weights = parameters.get("imaging_weights_params") or {}
@@ -311,9 +311,10 @@ def method_rows(images, parameters, is_deconvolved=True):
         weighting = weighting.replace("briggs", "Briggs", 1)
         if "robust" in weights:
             weighting = f"{weighting}, robust {weights['robust']:g}"
-    deconvolver = deconvolver_text(parameters)
+    deconvolver, levels = deconvolver_text(parameters), _levels_text(parameters)
     if not is_deconvolved:
         deconvolver = mask = "none"
+        levels = ""
     elif parameters.get("clean_mask") is not None:
         mask = f"given: {parameters['clean_mask']}"
     elif parameters.get("auto_mask_params") is not None:
@@ -329,8 +330,29 @@ def method_rows(images, parameters, is_deconvolved=True):
         ("Transform", _GRIDDER_NAMES.get(gridder, str(gridder))),
         ("Weights", weighting),
         ("Deconvolver", deconvolver),
+        ("Levels of a model update", levels),
         ("Clean mask", mask),
     ]
+
+
+def _levels_text(parameters):
+    """Down to which parts of the largest residual one model update cleans, in words."""
+    from astroviper.processing_functions.imaging.utils.cycle_control import (
+        complete_cycle_control_params,
+    )
+
+    controls = complete_cycle_control_params(
+        parameters.get("cycle_control_params") or {},
+        wide_field=parameters.get("beam_models") is not None,
+        deconvolver=parameters.get("deconvolver", "hogbom"),
+    )
+    if controls.get("refinement_fraction") is None:
+        return "one level"
+    return (
+        f"two: at least {controls['min_psf_fraction']:g} of the largest residual for new "
+        f"sources, {controls['refinement_fraction']:g} for the point sources that the "
+        "model has"
+    )
 
 
 def correction_rows(

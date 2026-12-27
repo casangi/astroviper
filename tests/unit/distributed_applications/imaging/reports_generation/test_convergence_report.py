@@ -181,6 +181,59 @@ def test_problems_and_the_end_of_the_deconvolution_in_words():
     )
 
 
+def test_channels_that_changed_their_course_and_diverged_windows():
+    """Channels that went on with one level or got an earlier sky model back stand in one
+    row each, and the windows of a mosaic that diverged are counted for each plane."""
+
+    def of_a_channel(values):
+        return lambda pol, channel: values.get(channel)
+
+    images = report_of(images_of_a_run(6, "IQ")).images
+    record = deconvolution_record(
+        6,
+        "IQ",
+        one_level_after=of_a_channel({2: 12, 5: 1}),
+        n_model_updates_kept=of_a_channel(dict.fromkeys(range(6), 9)),
+    )
+    rows = dict(convergence_report.work_rows({"deconvolution": record}, images))
+    assert rows["Went on with one level"] == (
+        "channel 2 after 12 model updates and channel 5 after 1 model update: the fit of "
+        "the model had got worse"
+    )
+    assert rows["Best model taken back"].endswith(
+        "channel 4 that after 9 model updates and 1 other: the later ones fitted worse"
+    )
+    # Without channels to tell apart.
+    images = report_of(images_of_a_run(1, "IQ")).images
+    record = deconvolution_record(1, "IQ", one_level_after=lambda *_: 3)
+    rows = dict(convergence_report.work_rows({"deconvolution": record}, images))
+    assert rows["Went on with one level"].startswith("after 3 model updates: ")
+    assert "Best model taken back" not in rows
+
+    for of_windows, counts in (([0, 2, 1], [3, np.nan]), ([0, 0, 0], None)):
+        record = deconvolution_record(
+            1,
+            "IQ",
+            n_diverged_windows=lambda pol, _, found=of_windows: (
+                [0] * 3 if pol else found
+            ),
+        )
+        run = report_of(images_of_a_run(1, "IQ"), {"deconvolution": record})
+        document = RecordedReport()
+        run.add_convergence(document)
+        table = table_with(document, "why it ended")
+        captions = [
+            options.get("caption") or ""
+            for name, _, options in document.calls
+            if name == "table"
+        ]
+        is_told = any("A window is a part of the mosaic" in text for text in captions)
+        assert is_told == ("windows that diverged" in table) == (counts is not None)
+        if counts is not None:
+            found = table["windows that diverged"].astype(float)
+            np.testing.assert_array_equal(found, counts)
+
+
 def test_a_mask_without_a_pixel_has_no_statistics():
     """The record has 0 for the statistics of its pixels: the tables have no value."""
     record = deconvolution_record(

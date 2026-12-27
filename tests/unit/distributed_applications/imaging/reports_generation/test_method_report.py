@@ -59,10 +59,44 @@ from tests.utils.reports import RecordedReport
 )
 def test_method_in_words(parameters, expected):
     images = types.SimpleNamespace(primary_beam_limit=LIMIT, axis="frequency")
-    assert dict(method_report.method_rows(images, parameters)) == expected
+    levels = {"Levels of a model update": "one level"}
+    rows = dict(method_report.method_rows(images, parameters))
+    assert rows == {**expected, **levels}
     of_the_data = dict(method_report.method_rows(images, parameters, False))
-    nothing = {"Deconvolver": "none", "Clean mask": "none"}
+    nothing = {
+        "Deconvolver": "none",
+        "Levels of a model update": "",
+        "Clean mask": "none",
+    }
     assert of_the_data == {**expected, **nothing}
+
+
+@pytest.mark.parametrize(
+    "controls, more, expected",
+    [
+        (
+            {"threshold": 1e-3},
+            {},
+            "two: at least 0.5 of the largest residual for new sources, 0.1 for the point "
+            "sources that the model has",
+        ),
+        (
+            {"refinement_fraction": 0.05, "min_psf_fraction": 0.3},
+            {},
+            "two: at least 0.3 of the largest residual for new sources, 0.05 for the point "
+            "sources that the model has",
+        ),
+        ({"threshold": 0.0}, {}, "one level"),
+        ({"threshold": 1e-3, "refinement_fraction": None}, {}, "one level"),
+        ({"threshold": 1e-3}, {"deconvolver": "asp"}, "one level"),
+    ],
+)
+def test_levels_of_a_model_update(controls, more, expected):
+    """With beam models two levels are the default of Hogbom, if there is a threshold."""
+    parameters = {"beam_models": [], "cycle_control_params": controls, **more}
+    images = types.SimpleNamespace(primary_beam_limit=LIMIT, axis="frequency")
+    rows = dict(method_report.method_rows(images, parameters))
+    assert rows["Levels of a model update"] == expected
 
 
 @pytest.mark.parametrize(

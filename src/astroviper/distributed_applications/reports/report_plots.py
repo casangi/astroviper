@@ -2610,8 +2610,10 @@ def plot_cycle_convergence(planes, title, subtitle=None, unit="Jy/beam"):
         ``"peak"``, the largest absolute residual inside of the mask at the start of
         each model update and, last, of the final residual; ``"cycle_threshold"``, the
         level of each model update; ``"threshold"``, the threshold of the run or None;
-        ``"iterations"`` and ``"model_flux"`` of each model update; and optionally
-        ``"mask_pixels"``, the number of the pixels of the mask of each of them.
+        ``"iterations"`` and ``"model_flux"`` of each model update; and optionally for
+        each of them ``"refinement_threshold"``, the lower level for the point sources
+        that the model has already, and ``"mask_pixels"``, the number of the pixels of
+        the mask.
     title : str
     subtitle : str, optional
     unit : str, optional
@@ -2718,6 +2720,11 @@ def plot_cycle_convergence(planes, title, subtitle=None, unit="Jy/beam"):
     ]
     if any(len(plane["cycle_threshold"]) for plane in planes):
         explanation.append("Dashed steps: level to which a model update cleans.")
+    if any(np.isfinite(_refinement_levels(plane)).any() for plane in planes):
+        explanation.append(
+            "Dash-dotted steps: the lower level, to which it cleans the point sources that "
+            "the model has already (refinement_threshold_per_cycle)."
+        )
     if any(plane.get("threshold") for plane in planes):
         explanation.append("Dotted: threshold of the run.")
     explanation.append(
@@ -2777,17 +2784,20 @@ def _draw_largest_residuals(ax, planes, looks, look_of, unit):
         look = looks[plane[look_of]]
         cycles = np.arange(peak.size)
         _draw_line(ax, cycles, np.where(peak > 0, peak, np.nan) * factor, look)
-        steps = np.asarray(plane["cycle_threshold"], dtype=np.float64) * factor
         levels = {"color": look["color"], "alpha": min(look.get("alpha", 0.8), 0.8)}
-        if steps.size:
-            ax.step(
-                np.arange(steps.size + 1),
-                np.append(steps, steps[-1]),
-                where="post",
-                linestyle="--",
-                linewidth=0.7,
-                **levels,
-            )
+        for steps, dashes in (
+            (np.asarray(plane["cycle_threshold"], dtype=np.float64), "--"),
+            (_refinement_levels(plane), "-."),
+        ):
+            if np.isfinite(steps).any():
+                ax.step(
+                    np.arange(steps.size + 1),
+                    np.append(steps, steps[-1]) * factor,
+                    where="post",
+                    linestyle=dashes,
+                    linewidth=0.7,
+                    **levels,
+                )
         threshold = plane.get("threshold")
         if threshold is not None and threshold > 0:
             ax.axhline(threshold * factor, linestyle=":", linewidth=1.2, **levels)
@@ -2797,6 +2807,16 @@ def _draw_largest_residuals(ax, planes, looks, look_of, unit):
     ax.set_xlim(left=-0.03 * ax.get_xlim()[1])
     ax.set_xlabel("Imaging cycle")
     ax.set_ylabel(f"|Residual| ({name})")
+
+
+def _refinement_levels(plane):
+    """The lower level of each model update of a plane of :func:`plot_cycle_convergence`,
+    NaN where it has one level."""
+    level = np.asarray(plane["cycle_threshold"], dtype=np.float64)
+    lower = np.asarray(plane.get("refinement_threshold", ()), dtype=np.float64)
+    if lower.shape != level.shape:
+        return np.full(level.shape, np.nan)
+    return np.where(lower < level, lower, np.nan)
 
 
 def _draw_model_updates(ax, planes, looks, look_of, kind):

@@ -2035,6 +2035,32 @@ def test_cycle_convergence_of_one_channel():
     assert figure_texts(figure)[-1] == "Stokes I"
 
 
+def test_cycle_convergence_with_two_levels():
+    """The lower level of a model update is drawn where it is another one, and named."""
+    plane = {
+        "stokes": "I",
+        "channel": "channel 0",
+        "peak": [1.0, 0.1, 0.01, 1e-3],
+        "cycle_threshold": [0.5, 0.05, 1e-3],
+        "refinement_threshold": [0.1, 0.01, 1e-3],
+        "threshold": 1e-3,
+        "iterations": [20, 20, 20],
+        "model_flux": [0.9, 1.0, 1.0],
+    }
+    figure = plot_cycle_convergence([plane], "The imaging cycles")
+    _check(figure, 3)
+    _, higher, lower, _ = figure.axes[0].lines
+    np.testing.assert_allclose(higher.get_ydata(), [0.5, 0.05, 1e-3, 1e-3])
+    np.testing.assert_allclose(lower.get_ydata(), [0.1, 0.01, np.nan, np.nan])
+    assert [higher.get_linestyle(), lower.get_linestyle()] == ["--", "-."]
+    assert "(refinement_threshold_per_cycle)" in " ".join(figure_texts(figure))
+    for one_level in (plane["cycle_threshold"], []):
+        plane["refinement_threshold"] = one_level
+        figure = plot_cycle_convergence([plane], "The imaging cycles")
+        assert len(figure.axes[0].lines) == 3
+        assert "refinement" not in " ".join(figure_texts(figure))
+
+
 def test_cycle_convergence_of_equal_planes_with_a_growing_mask():
     """Lines that lie on each other are both seen, and the mask has a panel."""
     planes = [

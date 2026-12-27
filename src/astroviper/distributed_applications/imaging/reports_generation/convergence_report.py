@@ -347,6 +347,9 @@ def _add_cycles(document, record, threshold, stokes, images):
                 "channel": channel,
                 "peak": np.append(np.abs(start), _magnitude(row["peakres_final"])),
                 "cycle_threshold": _list(row.get("threshold_per_cycle"))[:n_updates],
+                "refinement_threshold": _list(
+                    row.get("refinement_threshold_per_cycle")
+                )[:n_updates],
                 "threshold": _of_plane(threshold, row, stokes),
                 "iterations": _list(row.get("iter_done"))[:n_updates],
                 "model_flux": _list(row.get("model_flux"))[:n_updates],
@@ -523,10 +526,23 @@ def _deconvolution_table(record, threshold, noise, stokes):
         "why it ended": [_why(row) for row in rows],
         "imaging cycles": pd.array(record["n_cycles"], dtype="Int64"),
         "iterations": pd.array(record["iter_total"], dtype="Int64"),
+        # No column for a run without them.
+        "windows that diverged": pd.array(
+            [n or pd.NA for n in _diverged_windows(record)], dtype="Int64"
+        ),
         **columns_in_one_unit(residuals),
     }
     frame = pd.DataFrame(columns).set_index(record.index)
     return frame.dropna(axis="columns", how="all")
+
+
+def _diverged_windows(record):
+    """In how many windows of a mosaic the deconvolver diverged, for each plane, all model
+    updates together."""
+    return [
+        int(np.nansum(_list(value)))
+        for value in record.get("n_diverged_windows", [None] * len(record))
+    ]
 
 
 def _model_table(record, parts, area):
@@ -607,7 +623,14 @@ def _add_record(document, record, parameters, threshold, noise, stokes, parts):
         caption=f"{which} The largest residual without its sign: in the {area} at the start "
         f"of the first model update and at the end{empty}, and in the whole image at the "
         "end. The noise is the robust rms of the residual."
-        f"{_threshold_text(parameters, threshold)}",
+        f"{_threshold_text(parameters, threshold)}"
+        + (
+            " A window is a part of the mosaic that a model update cleans alone. Of one "
+            "that diverged only the components up to its smallest residual are in the "
+            "model."
+            if any(_diverged_windows(shown))
+            else ""
+        ),
     )
     document.table(
         _model_table(shown, parts, area),
@@ -868,6 +891,7 @@ def work_rows(return_dict, images):
             text += ", of all channels"
         rows.append(("Iterations", text))
         rows.append(("Why it ended", _reasons_text(record)))
+        rows += _changed_course_rows(record, images)
     timing = return_dict.get("timing_distributed_application") or {}
     if timing.get("T_total") is not None:
         text = duration_text(float(timing["T_total"]))
@@ -875,6 +899,49 @@ def work_rows(return_dict, images):
         if tasks is not None:
             text += f", {len(tasks)} node task{'s' if len(tasks) != 1 else ''}"
         rows.append(("Run time", text))
+    return rows
+
+
+# At most so many channels are named in a row of the summary.
+_MAX_NAMED_CHANNELS = 5
+
+
+def _changed_course_rows(record, images):
+    """The channels that went on with one level of the cleaning, or got an earlier sky model
+    back, because the residual visibilities had got larger."""
+    rows = []
+    for field, quantity, text, why in (
+        (
+            "one_level_after",
+            "Went on with one level",
+            "after {}",
+            "the fit of the model had got worse",
+        ),
+        (
+            "n_model_updates_kept",
+            "Best model taken back",
+            "that after {}",
+            "the later ones fitted worse",
+        ),
+    ):
+        if field not in record:
+            continue
+        found = record.groupby("chan")[field].first().dropna().astype(int)
+        if found.empty:
+            continue
+        texts = [
+            text.format(f"{number} model update{'s' * (number != 1)}")
+            for number in found
+        ]
+        if images.axis == "frequency" and images.n_channels > 1:
+            texts = [
+                f"channel {channel} {of_channel}"
+                for channel, of_channel in zip(found.index, texts, strict=True)
+            ]
+        others = len(texts) - _MAX_NAMED_CHANNELS
+        if others > 0:
+            texts[_MAX_NAMED_CHANNELS:] = [f"{others} other{'s' * (others > 1)}"]
+        rows.append((quantity, f"{and_text(texts)}: {why}"))
     return rows
 
 
