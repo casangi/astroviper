@@ -647,7 +647,7 @@ def test_beam_and_psf_retention_is_default_but_optional(
 
 
 @pytest.mark.parametrize("mode", ["cube", "mfs", "mvc"])
-def test_impossible_target_stops_at_first_psf_fit(
+def test_impossible_target_is_rejected_after_psf_fits_before_cleaning(
     tmp_path, observation, mode, monkeypatch
 ):
     import importlib
@@ -663,11 +663,11 @@ def test_impossible_target_stops_at_first_psf_fit(
             "astroviper.processing_functions.imaging.imaging_setup.fit_point_spread_function_continuum"
         )
     original_fit = fit_module.point_spread_function_gaussian_fit
-    fits = []
+    fitted_frequencies = []
 
     def fitted(image, *args, **kwargs):
         result = original_fit(image, *args, **kwargs)
-        fits.append(True)
+        fitted_frequencies.append(image.frequency.item())
         image.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[...] = [3e-5, 2e-5, 0.0]
         return result
 
@@ -696,7 +696,13 @@ def test_impossible_target_stops_at_first_psf_fit(
             applications.imaging.image_continuum_single_field(
                 deconvolver="mtmfs", continuum_mode=mode, **arguments
             )
-    assert fits == [True]
+    if mode == "cube":
+        np.testing.assert_array_equal(
+            sorted(fitted_frequencies),
+            sorted(arguments["image_params"]["frequency_coords"]),
+        )
+    else:
+        assert len(fitted_frequencies) == 1
 
 
 @pytest.mark.usefixtures("requires_xradio_staged_weight_io")
