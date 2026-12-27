@@ -610,6 +610,8 @@ def imaging_cycle(
     timing_df : pandas.DataFrame
         One-row frame with a ``T_*`` column per processing function plus
         ``task_id``, ``n_channels`` and ``n_cycles`` (the model updates).
+        ``T_correct_sky_by_primary_beam`` measures ``finalize_image_products``
+        on every run. ``T_restore`` measures restoration and is zero when disabled.
         With ``exact_psf_subtraction`` (and ``max_iter > 0``) it also holds
         ``T_prep_subtraction_psf``, the time of the PSF of twice the image
         size, which ``T_prep`` includes.
@@ -903,8 +905,7 @@ def imaging_cycle(
     # Every run publishes flat-sky model and residual planes. The convolution
     # and its timing are optional.
     timing["T_restore"] = 0.0
-    timing["T_correct_sky_by_primary_beam"] = 0.0
-    restore_return_df = IMAGERS[imager].imaging_conclude(
+    conclude_timing = IMAGERS[imager].imaging_conclude(
         img_xds,
         cycle_control_params,
         model_exists,
@@ -917,7 +918,7 @@ def imaging_cycle(
         defer_beam_fallback=defer_beam_fallback,
         input_checked=True,
     )
-    accumulate_timing(timing, restore_return_df)
+    accumulate_timing(timing, conclude_timing)
 
     timing["task_id"] = task_id
     timing["n_channels"] = img_xds.sizes["frequency"]

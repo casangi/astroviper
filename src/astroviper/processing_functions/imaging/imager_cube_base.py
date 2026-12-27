@@ -410,6 +410,7 @@ class ImagerCube(Imager):
 
         Returns
         -------
-        timing_df : pandas.DataFrame or None
-            One-row timing frame of the restore; ``None`` without it.
+        timing_df : pandas.DataFrame
+            One row with ``T_correct_sky_by_primary_beam`` for finalizing the
+            image products and ``T_restore`` when restoration runs.
         """

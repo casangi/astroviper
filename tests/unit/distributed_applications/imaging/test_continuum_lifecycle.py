@@ -66,6 +66,14 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
             "restoration_output": restoration_output,
         },
     )
+    finalization_timing = result["timing_finalization"]
+    assert finalization_timing.T_correct_sky_by_primary_beam.item() > 0
+    assert ("T_restore" in finalization_timing) == restore
+    if restore:
+        assert (
+            finalization_timing.T_restore.item()
+            == result["timing_restore"].T_restore.item()
+        )
     assert calls == ([] if prepared else ["prepare"]) + (["restore"] if restore else [])
     xr.testing.assert_identical(model, model_snapshot)
     np.testing.assert_allclose(result["image"].SKY_MODEL, model.SKY_MODEL / 0.5)

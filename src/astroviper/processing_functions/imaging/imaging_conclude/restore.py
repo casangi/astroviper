@@ -1793,7 +1793,7 @@ def restore_continuum_image(
     Returns
     -------
     pandas.DataFrame
-        One-row restoration timing frame.
+        Separate elapsed times for image product finalization and restoration.
         Spectral diagnostics are calculated only by the separate analysis tool.
     """
 

@@ -650,7 +650,8 @@ def test_registered_imager_finalizes_without_restoring(mode, imager_name):
         timing = imager.imaging_conclude(image, deconvolver="mtmfs", restore=False)
         intrinsic = intrinsic.rename(taylor_term="frequency_polynomial")
         residual = residual.rename(taylor_term="frequency_polynomial")
-    assert timing is None
+    assert list(timing.columns) == ["T_correct_sky_by_primary_beam"]
+    assert timing.T_correct_sky_by_primary_beam.item() > 0
     assert image.SKY_MODEL.dims == intrinsic.dims
     np.testing.assert_allclose(image.SKY_MODEL, intrinsic, atol=1e-15)
     np.testing.assert_allclose(image.SKY_RESIDUAL, residual, atol=1e-15)

@@ -3668,8 +3668,6 @@ def continuum_finalize_node(
 
     import time
 
-    import pandas as pd
-
     finalization_start = time.time()
 
     from astroviper.utils.data_group_tools import modify_data_groups_xds
@@ -3736,7 +3734,7 @@ def continuum_finalize_node(
     )
     if "public_frequency_attrs" in input_params:
         img_xds.frequency.attrs = dict(input_params["public_frequency_attrs"])
-    restore_timing_df = imager.imaging_conclude(
+    finalization_timing = imager.imaging_conclude(
         img_xds,
         restore=input_params.get("restore", False),
         restoration_output=input_params.get(
@@ -3755,8 +3753,8 @@ def continuum_finalize_node(
         input_checked=checked,
     )
     input_data["timing_restore"] = (
-        restore_timing_df.reset_index(drop=True)
-        if restore_timing_df is not None
+        finalization_timing[["T_restore"]].reset_index(drop=True)
+        if input_params.get("restore", False)
         else None
     )
     input_data["image"] = img_xds
@@ -3766,11 +3764,9 @@ def continuum_finalize_node(
     # state object as well as installing it in the output image.
     input_data["model_xds"] = img_xds[["SKY_MODEL"]]
 
-    finalization_timing = pd.DataFrame(
-        {
-            "T_image_cube_task": [time.time() - finalization_start],
-            "T_primary_beam_taylor": [T_primary_beam_taylor],
-        }
+    finalization_timing = finalization_timing.assign(
+        T_image_cube_task=time.time() - finalization_start,
+        T_primary_beam_taylor=T_primary_beam_taylor,
     )
     _add_task_execution_metadata(finalization_timing, finalization_start)
     input_data["timing_finalization"] = finalization_timing

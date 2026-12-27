@@ -3075,10 +3075,13 @@ def image_continuum_single_field(
         ``residual_converged``
             Final cycle control state and convergence result.
         ``timing_node_tasks``, ``timing_model_update``, ``timing_psf_fit``,
-        ``timing_restore``, ``timing_graphs`` and
+        ``timing_finalization``, ``timing_restore``, ``timing_graphs`` and
         ``timing_distributed_application``
-            Node, model-update, PSF-fit, restoration, graph, and driver timing
-            records. Optional cache mappings may also be present for the
+            Node and driver timing records. ``timing_finalization`` records
+            ``T_correct_sky_by_primary_beam`` for image product finalization and
+            ``T_restore`` when restoration runs. ``timing_restore`` holds just the
+            restoration measurement, or ``None`` when disabled.
+            Optional cache mappings may also be present for the
             selected memory policies.
         ``compute_resources``
             What the graphs ran on, see

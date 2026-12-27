@@ -1,7 +1,7 @@
 """Public flat-sky image products shared by cube, MFS, and MVC workflows."""
 
 import copy
-import time
+from time import perf_counter
 
 import numpy as np
 import xarray as xr
@@ -428,7 +428,7 @@ def restore_finalized_image(
                 img_xds.m.values[1] - img_xds.m.values[0],
             ],
         )
-    start = time.time()
+    start = perf_counter()
     out = img_xds.copy(deep=False)
     out.attrs = copy.deepcopy(img_xds.attrs)
     rg, mg = image_data_group_in_residual_name, image_data_group_in_model_name
@@ -587,7 +587,7 @@ def restore_finalized_image(
     for coordinate in img_xds.coords:
         if coordinate in out.coords:
             out[coordinate].attrs = copy.deepcopy(img_xds[coordinate].attrs)
-    return out, pd.DataFrame({"T_restore": [time.time() - start]})
+    return out, pd.DataFrame({"T_restore": [perf_counter() - start]})
 
 
 def public_continuum_layout(img_xds):
@@ -718,7 +718,9 @@ def conclude_image(
     image_data_group_out_restore_name="restored",
     defer_beam_fallback=False,
 ):
-    """Finalize the imager-owned dataset in place and return its optional restore timing."""
+    """Finalize the imager-owned dataset in place and time finalization and restoration separately."""
+    import pandas as pd
+
     apparent_inputs = (
         {} if restore and restoration_output in ("apparent", "both") else None
     )
@@ -749,6 +751,7 @@ def conclude_image(
                     abs(float(img_xds.l.values[1] - img_xds.l.values[0])),
                 )
 
+    start = perf_counter()
     result = finalize_image_products(
         img_xds,
         prepare_sky=prepare_sky,
@@ -759,7 +762,7 @@ def conclude_image(
         image_data_group_in_model_name=image_data_group_in_model_name,
         apparent_inputs=apparent_inputs,
     )
-    timing = None
+    finalization_seconds = perf_counter() - start
     if restore:
         consume_cube_inputs = continuum_mode is None and result is not img_xds
         result, timing = restore_finalized_image(
@@ -776,6 +779,9 @@ def conclude_image(
             consume_cube_inputs=consume_cube_inputs,
             cube_owner=img_xds if consume_cube_inputs else None,
         )
+    else:
+        timing = pd.DataFrame(index=[0])
+    timing["T_correct_sky_by_primary_beam"] = finalization_seconds
     if continuum_mode is not None:
         result = public_continuum_layout(result)
 
