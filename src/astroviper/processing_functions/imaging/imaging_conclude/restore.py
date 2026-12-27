@@ -1779,6 +1779,8 @@ def restore_continuum_image(
         before convolution: channel-wise division for cubes, coupled triangular
         polynomial division for MFS, and common-beam division for MVC. MVC reconstructs
         apparent coefficients using the frequency-dependent beam polynomial.
+        Stokes Q, U, and V receive only a scalar primary-beam correction, which
+        leaves instrumental polarization leakage uncorrected.
         Only requested restored products are allocated. Spectral diagnostics require
         the separate ``spectral_products`` analysis tool.
     restoring_beam : array_like or None, optional

@@ -1258,6 +1258,8 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "before convolution: channel-wise division for cubes, coupled triangular\n"
         "polynomial division for MFS, and common-beam division for MVC. MVC reconstructs\n"
         "apparent coefficients using the frequency-dependent beam polynomial.\n"
+        "Stokes Q, U, and V receive only a scalar primary-beam correction, which\n"
+        "leaves instrumental polarization leakage uncorrected.\n"
         "Only requested restored products are allocated. Spectral diagnostics require\n"
         "the separate ``spectral_products`` analysis tool."
     ),
