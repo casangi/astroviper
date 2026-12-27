@@ -8,6 +8,9 @@ from astroviper.utils.task_records import (
     write_task_kill_switch_log,
 )
 
+# Dimensions of an image variable.
+_IMAGE_DIMS = ("time", "frequency", "polarization", "l", "m")
+
 
 def _log_task_io_failure(
     phase, error, task_id, image_store, data_selection, task_coords
@@ -275,17 +278,23 @@ class _ImageChunkAccumulator:
     adds no memory at all. A wider chunk gets one buffer per frequency-
     dependent variable (data variables and non-index coordinates such as
     ``velocity``), allocated at the chunk's channel count when the first result
-    arrives, into which every channel is copied straight away; of the first
+    arrives. Every channel is moved into the buffers straight away, one variable
+    after the other: a copied variable is taken out of the result, so that its
+    memory is free before the next one is copied. Of the first
     result only the coordinates, attrs and static (frequency-independent)
-    variables are kept as the template, so at most one channel's arrays are
-    alive next to the chunk buffer. The ``frequency`` coordinate is the task's
+    variables are kept as the template. The ``frequency`` coordinate is the task's
     own.
+
+    An image that shows one plane for all polarizations in every channel, such as
+    the primary beam, has one plane of each channel in the buffer, too. The zeros of
+    a sky model with few sources are not written, so that they need no memory.
     """
 
-    def __init__(self, chunk_img_xds, start, n_channels):
+    def __init__(self, chunk_img_xds, start, n_channels, processing_function_threads=1):
         self.start = int(start)
         self.stop = self.start + int(n_channels)
         self._n = int(n_channels)
+        self._threads = processing_function_threads
         frequency = chunk_img_xds.coords["frequency"].isel(
             frequency=slice(self.start, self.stop)
         )
@@ -293,6 +302,7 @@ class _ImageChunkAccumulator:
         self._filled = 0
         self._single = None  # the result itself, for a one-channel chunk
         self._buffers = None  # {name: (dims, ndarray, attrs)}
+        self._shapes = None  # {name: shape of the variable in the chunk}
         self._coord_names = None
         self._template = None  # first result minus its frequency-dependent arrays
 
@@ -300,9 +310,20 @@ class _ImageChunkAccumulator:
     def complete(self):
         return self._filled == self._n
 
+    def _in_chunk(self, var, shape):
+        return tuple(
+            self._n if dim == "frequency" else size
+            for dim, size in zip(var.dims, shape, strict=True)
+        )
+
     def insert(self, channel_xds, chan_index):
-        """Take chunk-local channel ``chan_index`` (consecutive) from ``channel_xds``."""
+        """Take chunk-local channel ``chan_index`` (consecutive) from ``channel_xds``,
+        which loses its images if the chunk has several channels."""
         import numpy as np
+
+        from astroviper.processing_functions.imaging.utils.shared_planes import (
+            one_of_shared_planes,
+        )
 
         if channel_xds.sizes.get("frequency") != 1:
             raise ValueError(
@@ -319,43 +340,73 @@ class _ImageChunkAccumulator:
             self._filled = 1
             return
         if self._buffers is None:
-            self._buffers = {}
+            self._buffers, self._shapes = {}, {}
             for name, var in channel_xds.variables.items():
                 if name == "frequency" or "frequency" not in var.dims:
                     continue
-                shape = tuple(
-                    self._n if dim == "frequency" else size
-                    for dim, size in zip(var.dims, var.shape, strict=True)
-                )
+                self._shapes[name] = self._in_chunk(var, var.shape)
+                shape = self._shapes[name]
+                if var.dims == _IMAGE_DIMS:
+                    shape = self._in_chunk(var, one_of_shared_planes(var.values).shape)
                 self._buffers[name] = (
                     var.dims,
-                    np.empty(shape, dtype=var.dtype),
+                    np.zeros(shape, dtype=var.dtype),
                     dict(var.attrs),
                 )
             self._coord_names = set(channel_xds.coords)
             self._template = channel_xds.drop_vars(list(self._buffers) + ["frequency"])
-        local = self._filled
-        for name, (dims, buffer, _attrs) in self._buffers.items():
-            if name not in channel_xds.variables:
-                raise RuntimeError(
-                    f"channel {chan_index} result is missing variable {name!r} "
-                    "present for the chunk's first channel"
-                )
-            var = channel_xds.variables[name]
-            if var.dims != dims:
-                raise RuntimeError(
-                    f"channel {chan_index} variable {name!r} has dims {var.dims}, "
-                    f"the chunk's first channel had {dims}"
-                )
-            index = [slice(None)] * len(dims)
-            index[dims.index("frequency")] = slice(local, local + 1)
-            buffer[tuple(index)] = var.values
+        for name in list(self._buffers):
+            self._move(channel_xds, chan_index, name)
         self._filled += 1
 
+    def _move(self, channel_xds, chan_index, name):
+        """Copy one variable of a channel into its buffer and take it out of the channel."""
+        import numpy as np
+
+        from astroviper.processing_functions.imaging.utils.row_blocks import (
+            copy_plane_into_zeros,
+        )
+        from astroviper.processing_functions.imaging.utils.shared_planes import (
+            one_of_shared_planes,
+        )
+
+        dims, buffer, attrs = self._buffers[name]
+        if name not in channel_xds.variables:
+            raise RuntimeError(
+                f"channel {chan_index} result is missing variable {name!r} "
+                "present for the chunk's first channel"
+            )
+        var = channel_xds.variables[name]
+        if var.dims != dims:
+            raise RuntimeError(
+                f"channel {chan_index} variable {name!r} has dims {var.dims}, "
+                f"the chunk's first channel had {dims}"
+            )
+        if dims == _IMAGE_DIMS:
+            values = one_of_shared_planes(var.values)
+            if values.shape[2] > buffer.shape[2]:
+                # The planes of the channels before were equal, and these are not.
+                buffer = np.broadcast_to(buffer, self._shapes[name]).copy()
+                self._buffers[name] = (dims, buffer, attrs)
+            in_buffer = buffer[:, self._filled : self._filled + 1]
+            values = np.broadcast_to(values, in_buffer.shape)
+            for plane in np.ndindex(in_buffer.shape[:3]):
+                copy_plane_into_zeros(in_buffer[plane], values[plane], self._threads)
+        else:
+            index = [slice(None)] * len(dims)
+            index[dims.index("frequency")] = slice(self._filled, self._filled + 1)
+            buffer[tuple(index)] = var.values
+        if name in channel_xds.data_vars:
+            del channel_xds[name]
+
     def assemble(self):
-        """The finished chunk as one dataset (the result itself for one channel)."""
+        """The finished chunk as one dataset (the result itself for one channel).
+
+        An image with one plane for all polarizations is a read-only view.
+        """
         import copy
 
+        import numpy as np
         import xarray as xr
 
         if not self.complete:
@@ -370,6 +421,8 @@ class _ImageChunkAccumulator:
         data_vars = dict(self._template.data_vars)
         for name, (dims, buffer, attrs) in self._buffers.items():
             target = coords if name in self._coord_names else data_vars
+            if buffer.shape != self._shapes[name]:
+                buffer = np.broadcast_to(buffer, self._shapes[name])
             target[name] = (dims, buffer, attrs)
         return xr.Dataset(
             data_vars, coords=coords, attrs=copy.deepcopy(self._template.attrs)
@@ -2577,7 +2630,10 @@ def run_cube_imaging_task(
             )
         if accumulator is None:
             accumulator = _ImageChunkAccumulator(
-                img_xds, chan_index, min(chunk_channels, n_chan - chan_index)
+                img_xds,
+                chan_index,
+                min(chunk_channels, n_chan - chan_index),
+                processing_function_threads,
             )
         weight_of_data = None
         if beam_models is not None and uv_grid is not None and not use_whole_chunk:

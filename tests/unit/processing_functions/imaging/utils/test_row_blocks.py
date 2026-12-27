@@ -4,7 +4,10 @@ import numpy as np
 import pytest
 
 from astroviper.processing_functions.imaging.utils import row_blocks
-from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
+from astroviper.processing_functions.imaging.utils.row_blocks import (
+    copy_plane_into_zeros,
+    for_row_blocks,
+)
 
 
 # The threads, the pixels of a block by default and for this call, and the number of blocks of
@@ -52,3 +55,26 @@ def test_the_error_of_a_block_is_raised(n_row):
 
     with pytest.raises(ValueError, match="row 0"):
         for_row_blocks(refuse, (n_row, 5), 2, block_pixels=5)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, bool])
+@pytest.mark.parametrize("threads", [1, 3])
+def test_a_plane_copied_into_zeros_has_the_same_bits(dtype, threads, monkeypatch):
+    """Rows without a value, with a few and with many of them, -0.0 and NaN."""
+    monkeypatch.setattr(row_blocks, "_BLOCK_PIXELS", 5 * 40)
+    rng = np.random.default_rng(4)
+    plane = rng.normal(size=(60, 40))
+    plane[rng.random(plane.shape) > np.repeat([0.0, 0.02, 0.5, 1.0], 15)[:, None]] = 0
+    plane[20, 3], plane[21, 7] = -0.0, np.nan
+    plane = plane.astype(dtype)
+    copied = np.zeros_like(plane)
+    copy_plane_into_zeros(copied, plane, threads)
+    assert copied.tobytes() == plane.tobytes()
+
+
+def test_only_the_values_of_a_sparse_plane_are_written():
+    """A plane that is not zero before shows where nothing was written."""
+    plane, target = np.zeros((300, 400), np.float32), np.ones((300, 400), np.float32)
+    plane[[2, 299], [5, 399]] = 3.0
+    copy_plane_into_zeros(target, plane)
+    np.testing.assert_array_equal(target, np.where(plane == 0, 1, plane))

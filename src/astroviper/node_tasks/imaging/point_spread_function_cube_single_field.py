@@ -362,6 +362,7 @@ def point_spread_function_cube_single_field(
     import xarray as xr
 
     from astroviper.node_tasks.imaging.image_cube_single_field import (
+        _ImageChunkAccumulator,
         chunk_task_coords,
         select_image_channel,
         select_processing_set_channel,
@@ -404,7 +405,9 @@ def point_spread_function_cube_single_field(
 
     n_chan = img_xds.sizes["frequency"]
     frequency_maps = visibility_to_image_frequency_maps(ps_xdt, img_xds)
-    psf_channels = []
+    psf_channels = _ImageChunkAccumulator(
+        img_xds, 0, n_chan, processing_function_threads
+    )
     statistics_channels = []
     timing_frames = []
     T_weight_statistics = 0.0
@@ -468,10 +471,11 @@ def point_spread_function_cube_single_field(
         ]
         if "beam_params" in psf_chan.dims:
             psf_chan = psf_chan.rename({"beam_params": "beam_params_label"})
-        psf_channels.append(
+        psf_channels.insert(
             psf_chan.assign_coords(
                 beam_params_label=img_chan["beam_params_label"].values
-            )
+            ),
+            chan_index,
         )
         psf_chan = None
         clear_cached_accessors(img_chan)
@@ -486,7 +490,7 @@ def point_spread_function_cube_single_field(
     clear_cached_accessors(img_xds)
     img_xds = None
 
-    psf_xds = xr.concat(psf_channels, dim="frequency")
+    psf_xds = psf_channels.assemble()
     psf_channels = None
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         without_frequency_mapping_metadata,

@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
+
 # Pixels of an image that one thread takes at a time: they fit into the cache of a core.
 _BLOCK_PIXELS = 1 << 16
 
@@ -54,3 +56,20 @@ def copy_planes(to_planes, from_planes, processing_function_threads=1):
         to_planes[..., rows, :] = from_planes[..., rows, :]
 
     for_row_blocks(copy, to_planes.shape[-2:], processing_function_threads)
+
+
+def copy_plane_into_zeros(to_plane, from_plane, processing_function_threads=1):
+    """Copy the pixels of one plane into a plane of zeros, in rows with threads. Of a sky
+    model with few pixels that are not 0 only these are written: the system gives the memory
+    of ``numpy.zeros`` page by page, and only the pages that are written."""
+    bits = from_plane.view(f"i{from_plane.itemsize}")  # -0.0 is not 0.
+
+    def copy(rows):
+        n_pixels = np.count_nonzero(bits[rows])
+        if 16 * n_pixels > bits[rows].size:
+            to_plane[rows] = from_plane[rows]
+        elif n_pixels:
+            pixels = np.flatnonzero(bits[rows])
+            to_plane[rows].reshape(-1)[pixels] = from_plane[rows].reshape(-1)[pixels]
+
+    for_row_blocks(copy, to_plane.shape, processing_function_threads)

@@ -712,6 +712,44 @@ def test_chunk_accumulator_places_channels_and_keeps_static_parts():
     assert out.attrs["n"] == 1  # attrs come from the chunk's first channel
 
 
+def test_chunk_accumulator_keeps_one_plane_for_equal_polarizations():
+    """While all channels have it. A channel with other planes gives all channels their
+    own ones."""
+    chunk = _chunk_image()
+    for n_equal in (3, 1):
+        accumulator = _ImageChunkAccumulator(chunk, start=0, n_channels=3)
+        for chan in range(3):
+            result = _channel_result(chunk, chan)
+            values = np.arange(8.0).reshape(1, 1, 2, 2, 2) + 10 * chan
+            if chan < n_equal:
+                values = np.broadcast_to(values[:, :, :1], values.shape)
+            result["BEAM"] = result.SKY.dims, values
+            accumulator.insert(result, chan)
+        out = accumulator.assemble()
+        assert out.BEAM.shape == (1, 3, 2, 2, 2)
+        assert (out.BEAM.values.strides[2] == 0) == (n_equal == 3)
+        assert out.SKY.values.flags.writeable
+        for chan in range(3):
+            shown = [0, 0] if chan < n_equal else [0, 1]
+            expected = np.arange(8.0).reshape(2, 2, 2)[shown] + 10 * chan
+            np.testing.assert_array_equal(out.BEAM.values[0, chan], expected)
+
+
+def test_chunk_accumulator_frees_each_image_after_its_copy():
+    """So the images of the last channel are not in memory twice."""
+    chunk = _chunk_image()
+    accumulator = _ImageChunkAccumulator(chunk, start=0, n_channels=2)
+    for chan in range(2):
+        result = _channel_result(chunk, chan)
+        result["OTHER"] = result.SKY + 5
+        arrays = [weakref.ref(result[name].values) for name in ("SKY", "OTHER")]
+        accumulator.insert(result, chan)
+        assert [array() for array in arrays] == [None, None]
+        assert list(result.data_vars) == ["STATIC"]
+    out = accumulator.assemble()
+    np.testing.assert_array_equal(out.OTHER.values[0, :, 0, 0, 0], [5, 6])
+
+
 def test_chunk_accumulator_single_channel_is_the_result_itself():
     chunk = _chunk_image()
     accumulator = _ImageChunkAccumulator(chunk, start=2, n_channels=1)
