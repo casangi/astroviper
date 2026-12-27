@@ -183,7 +183,6 @@ dmypy.json
 .pyre/
 
 # AI related
-AGENTS.md
 CLAUDE.md
 HANDOFF.md
 SUMMARY.md

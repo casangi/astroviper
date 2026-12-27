@@ -14,13 +14,36 @@ import xarray as xr
 from astropy import units as u
 from xradio.image import make_empty_aperture_image
 
-from astroviper.processing_functions.imaging.fft_normalize_prolate_spheriodal_gridder import (
+from astroviper.processing_functions.imaging.normalization.fourier_transform import (
     fft_lm_to_uv,
     ifft_uv_to_lm,
 )
 
 _sky = "SKY"
 _beam = "BEAM_FIT_PARAMS_SKY"
+
+
+def rename_beam_to_convention(xds):
+    """The image with its beam under the names that feather reads.
+
+    XRADIO also opens images whose beams are ``BEAM`` (with the coordinate
+    ``beam_param``) or ``BEAM_FIT_PARAMS``.
+
+    Parameters
+    ----------
+    xds : xarray.Dataset
+
+    Returns
+    -------
+    xarray.Dataset
+        ``xds`` with the beam as ``BEAM_FIT_PARAMS_SKY`` and its coordinate as
+        ``beam_params_label``.
+    """
+    if "BEAM" in xds:
+        xds = xds.rename({"BEAM": _beam, "beam_param": "beam_params_label"})
+    if "BEAM_FIT_PARAMS" in xds:
+        xds = xds.rename({"BEAM_FIT_PARAMS": _beam})
+    return xds
 
 
 def _compute_u_v(xds):
@@ -108,6 +131,9 @@ def feather_core(
     axes: tuple = ("l", "m"),
     fft_backend: str = "scipy",
     processing_function_threads: int = 1,
+    *,
+    kernels: str | dict | None = None,
+    input_checked: bool = False,
 ) -> xr.Dataset:
     """Combine a single-dish and an interferometer image with the feather algorithm.
 
@@ -131,12 +157,16 @@ def feather_core(
         Single-dish scaling factor ``s`` applied in the feather combination.
     axes : tuple of str, default ("l", "m")
         Names of the two spatial axes the 2-D FFT is applied over.
-    fft_backend : {"scipy", "pyfftw"}, default "scipy"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT backend forwarded to :func:`fft_lm_to_uv` / :func:`ifft_uv_to_lm`.
-        ``scipy`` is always available and faster on typical feather cube sizes;
-        ``"pyfftw"`` selects the FFTW-backed backend.
     processing_function_threads : int, default 1
         Number of FFT worker threads.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+    input_checked : bool, optional
+        Skip the configuration checks of ``sdfactor``, ``axes`` and
+        ``fft_backend`` already made by the calling layer. Default ``False``.
 
     Returns
     -------
@@ -147,13 +177,34 @@ def feather_core(
 
     Raises
     ------
+    TypeError, ValueError
+        Unless ``input_checked``: ``sdfactor`` is not a finite real scalar,
+        ``axes`` are not two distinct axis names, or ``fft_backend`` is not one
+        of the three.
+    ImportError
+        Unless ``input_checked``: the library ``fft_backend`` names is not
+        installed.
     RuntimeError
         If either input is missing its ``BEAM_FIT_PARAMS_SKY`` variable.
     """
+    if not input_checked:
+        from astroviper.processing_functions.imaging.config_check.param_check_feather import (
+            check_feather_combination,
+        )
+
+        check_feather_combination(sdfactor, axes, fft_backend)
     if _beam not in int_xds.data_vars:
         raise RuntimeError("Unable to find BEAM data variable in interferometer image.")
     if _beam not in sd_xds.data_vars:
         raise RuntimeError("Unable to find BEAM data variable in single dish image.")
+
+    lm_to_uv = fft_lm_to_uv
+    uv_to_lm = ifft_uv_to_lm
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        lm_to_uv = resolve(kernels, "fft", "fft_lm_to_uv")
+        uv_to_lm = resolve(kernels, "fft", "ifft_uv_to_lm")
 
     fft_plane = (
         sd_xds[_sky].dims.index(axes[0]),
@@ -163,13 +214,13 @@ def feather_core(
     # Transform both images to the uv (aperture) plane. fft_lm_to_uv keeps the
     # full-precision complex aperture; the FFT is done in complex128 regardless
     # of the input dtype.
-    int_ap = fft_lm_to_uv(
+    int_ap = lm_to_uv(
         int_xds[_sky].values,
         fft_plane,
         processing_function_threads=processing_function_threads,
         fft_backend=fft_backend,
     )
-    sd_ap = fft_lm_to_uv(
+    sd_ap = lm_to_uv(
         sd_xds[_sky].values,
         fft_plane,
         processing_function_threads=processing_function_threads,
@@ -201,7 +252,7 @@ def feather_core(
     # The inverse transform is complex; the sky image is its real part (the
     # imaginary part is negligible for real emission).
     feather_npary = np.real(
-        ifft_uv_to_lm(
+        uv_to_lm(
             term,
             fft_plane,
             processing_function_threads=processing_function_threads,

@@ -1,0 +1,207 @@
+"""The interfaces of the deconvolvers.
+
+A deconvolver runs the model update, which cleans the residual into the model
+in place, and gives the residual that the restore adds to the restored model.
+"""
+
+from abc import abstractmethod
+
+from astroviper.utils.interface import Interface
+
+
+class Deconvolver(metaclass=Interface):
+    """Base class of the two families of deconvolvers.
+
+    An interface class (:class:`~astroviper.utils.interface.Interface`): the
+    constants declare a deconvolver, and its static methods are called through
+    the class. Here and in the family bases the methods raise
+    ``NotImplementedError``.
+
+    Attributes
+    ----------
+    name : str or None
+        Registry key of the deconvolver.
+    model_basis : str or None
+        What the model holds: ``"pixels"`` (an image per plane) or
+        ``"taylor_terms"`` (the Taylor terms of a continuum image).
+    imaging_kinds : tuple of str
+        The imaging kinds that use the deconvolver: ``"cube"``,
+        ``"continuum"`` or both.
+    label : str or None
+        Name of the deconvolver in log messages and descriptions.
+    n_taylor_terms_range : tuple of int
+        The smallest and the largest number of Taylor terms of a continuum
+        image that the deconvolver updates.
+    own_controls : tuple of str
+        The keys of ``cycle_control_params`` that this deconvolver reads and
+        that are not common to all deconvolvers.
+    records_iteration_history : bool
+        Whether it supports ``record_iteration_history``.
+    subtracts_double_size_psf : bool
+        Whether it supports ``exact_psf_subtraction``.
+    peak_residual_can_rise : bool
+        Whether a healthy model update can raise the peak residual, so that a
+        higher peak after a residual update is no sign of divergence.
+
+    Notes
+    -----
+    The deconvolvers form two families, by :attr:`model_basis`. The base class
+    of each declares the family's ``deconvolve``, its signature and its return
+    structure: :class:`DeconvolverPixels` for ``"pixels"`` (``hogbom``,
+    ``hogbom_many_threads`` and ``asp``) and :class:`DeconvolverTaylorTerms`
+    for ``"taylor_terms"`` (``mtmfs``). :meth:`prepare_restoration` has one
+    contract in both.
+    """
+
+    name = None
+    model_basis = None
+    imaging_kinds = ()
+    label = None
+    n_taylor_terms_range = (1, 1)
+    own_controls = ()
+    records_iteration_history = False
+    subtracts_double_size_psf = False
+    peak_residual_can_rise = False
+
+    @staticmethod
+    @abstractmethod
+    def prepare_restoration(residual_da, psf_da):
+        """Give the residual that the restore adds to the restored model.
+
+        Parameters
+        ----------
+        residual_da : xarray.DataArray
+            The residual of the model updates; not changed.
+        psf_da : xarray.DataArray
+            Its point spread function.
+
+        Returns
+        -------
+        xarray.DataArray
+            The residual to restore: ``residual_da`` itself for ``"pixels"``,
+            a new array for ``"taylor_terms"``.
+        """
+
+
+class DeconvolverPixels(Deconvolver):
+    """Base class of the deconvolvers whose model is an image per plane.
+
+    :func:`~astroviper.processing_functions.imaging.model_update.deconvolve.deconvolve`
+    calls them on the planes of an image cube, in continuum imaging on Taylor
+    term zero as one frequency plane.
+    """
+
+    model_basis = "pixels"
+
+    @staticmethod
+    def prepare_restoration(residual_da, psf_da):
+        """:meth:`Deconvolver.prepare_restoration`: the residual itself."""
+        return residual_da
+
+    @staticmethod
+    @abstractmethod
+    def deconvolve(
+        residual_cube,
+        psf_cube,
+        model_cube,
+        deconvolve_params=None,
+        processing_function_threads=1,
+        mask_cube=None,
+        *,
+        kernels: str | dict | None = None,
+        input_checked=False,
+    ):
+        """Run one model update: clean the residual into the model, in place.
+
+        Parameters
+        ----------
+        residual_cube : numpy.ndarray
+            Residual ``(time, frequency, polarization, l, m)``, updated in
+            place.
+        psf_cube : numpy.ndarray
+            Point spread function of the residual's ``(time, frequency)``
+            planes, with the residual's polarizations or one.
+        model_cube : numpy.ndarray
+            Model, shaped like the residual; the components are added to it
+            in place.
+        deconvolve_params : dict or None, optional
+            Iteration controls.
+        processing_function_threads : int, optional
+            Threads of the C++ kernel.
+        mask_cube : numpy.ndarray or None, optional
+            Clean mask, shaped like the residual; ``None`` for none.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels, as the distributed applications
+            take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+        input_checked : bool, optional
+            Skip the configuration check, which the caller has made.
+
+        Returns
+        -------
+        dict
+            The results of the kernel, arrays over
+            ``(time, frequency, polarization)``; ``iterations_performed`` and
+            ``stop_code`` are among them.
+        """
+
+
+class DeconvolverTaylorTerms(Deconvolver):
+    """Base class of the deconvolvers whose model is the Taylor terms of a continuum image.
+
+    :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_continuum_single_field`
+    calls them on the continuum image dataset.
+    """
+
+    model_basis = "taylor_terms"
+
+    @staticmethod
+    @abstractmethod
+    def deconvolve(
+        img_xds,
+        deconvolve_params,
+        residual_name,
+        psf_name,
+        max_sidelobe_name,
+        image_data_group_in_name,
+        image_data_group_out_name,
+        processing_function_threads=1,
+        *,
+        kernels: str | dict | None = None,
+        input_checked=False,
+    ):
+        """Run one model update: clean the residual Taylor terms into the model.
+
+        Parameters
+        ----------
+        img_xds : xarray.Dataset
+            Continuum image dataset; its residual Taylor terms are cleaned in
+            place and the components are added to ``SKY_MODEL`` (zeros
+            without one). Its caller has recorded the checked model products
+            in ``attrs["input_validation"]["model_products"]``, which the
+            deconvolver reads.
+        deconvolve_params : dict
+            Iteration controls; per-plane arrays have the shape
+            ``(time, 1, polarization)``.
+        residual_name, psf_name, max_sidelobe_name : str
+            The variables of the residual, of the point spread function and
+            of its largest sidelobe.
+        image_data_group_in_name : str
+            Input data group.
+        image_data_group_out_name : str
+            Data group of the model.
+        processing_function_threads : int, optional
+            Threads of the C++ kernel.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels, as the distributed applications
+            take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+        input_checked : bool, optional
+            Skip the configuration check, which the caller has made.
+
+        Returns
+        -------
+        imaging_dict : dict
+            The record of the model update, keyed by ``Key(time, pol, chan)``.
+        timing : pandas.DataFrame
+            One row of times in seconds, ``T_model_update_cycle`` of the whole
+            model update among them.
+        """

@@ -1,0 +1,122 @@
+"""Zenith, parallactic angle and elevation of the antennas, against astropy."""
+
+import astropy.units as u
+import erfa
+import numpy as np
+import pytest
+from astropy.coordinates import AltAz, EarthLocation, SkyCoord
+from astropy.time import Time
+
+from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
+    azimuth_axis_positions,
+    calculate_elevations,
+    calculate_parallactic_angles,
+    calculate_zenith_directions,
+)
+from tests.unit.processing_functions.simulation import exact_interferometer as exact
+
+# VLA, ALMA and Effelsberg (m)
+ANTENNA_POSITION = np.array(
+    [
+        [-1601185.4, -5041977.5, 3554875.9],
+        [2225142.2, -5440307.4, -2481029.9],
+        [4033947.5, 486990.5, 4900430.8],
+    ]
+)
+TIME = Time(["2026-03-01T14:00:00.000", "2026-09-10T03:20:00.000"], scale="utc")
+
+
+def _horizontal():
+    """The horizontal frame of each antenna at each time, without refraction."""
+    location = EarthLocation.from_geocentric(*(ANTENNA_POSITION.T * u.m))
+    return AltAz(location=location[None], obstime=TIME[:, None])
+
+
+@pytest.mark.parametrize("frame", ["icrs", "fk5"])
+def test_zenith_directions_are_those_of_astropy(frame):
+    altitude = np.full((2, 3), 90.0) * u.deg
+    zenith = SkyCoord(alt=altitude, az=0 * altitude, frame=_horizontal())
+    expected = np.moveaxis(zenith.transform_to(frame).cartesian.xyz.value, 0, -1)
+    ours = calculate_zenith_directions(TIME.unix, ANTENNA_POSITION, frame)
+    np.testing.assert_allclose(np.linalg.norm(ours, axis=-1), 1.0, rtol=1e-14)
+    np.testing.assert_allclose(ours, expected, rtol=0, atol=1e-6)
+    # the two frames differ by 1e-7 rad
+    icrs = np.moveaxis(calculate_zenith_directions(TIME.unix, ANTENNA_POSITION), -1, 0)
+    icrs = SkyCoord(*icrs, representation_type="cartesian", frame="icrs")
+    np.testing.assert_allclose(
+        ours, np.moveaxis(icrs.transform_to(frame).data.xyz.value, 0, -1), atol=1e-14
+    )
+    np.testing.assert_allclose(
+        calculate_zenith_directions(TIME.isot, ANTENNA_POSITION, frame),
+        ours,
+        atol=1e-10,
+    )
+
+
+def test_parallactic_angles_and_elevations_are_those_of_astropy():
+    """An own pointing for each antenna and time."""
+    ra_dec = np.random.default_rng(2).uniform([-3.0, -1.4], [3.0, 1.4], (2, 3, 2))
+    pointing = SkyCoord(ra_dec[..., 0], ra_dec[..., 1], unit="rad", frame="icrs")
+    zenith_direction = calculate_zenith_directions(TIME.unix, ANTENNA_POSITION)
+    x, y, z = np.moveaxis(zenith_direction, -1, 0)
+    zenith = SkyCoord(np.arctan2(y, x), np.arcsin(z), unit="rad", frame="icrs")
+    angle = calculate_parallactic_angles(zenith_direction, ra_dec)
+    difference = angle - pointing.position_angle(zenith).rad
+    np.testing.assert_allclose(np.exp(1j * difference), 1.0, atol=1e-13)
+    altitude = pointing.transform_to(_horizontal()).alt.rad
+    # the apparent altitude has the aberration, 1e-4 rad, of both directions
+    np.testing.assert_allclose(
+        calculate_elevations(zenith_direction, ra_dec), altitude, atol=2e-4
+    )
+    # one direction for all antennas and times
+    np.testing.assert_allclose(
+        calculate_parallactic_angles(zenith_direction, ra_dec[:1, :1])[0, 0],
+        angle[0, 0],
+    )
+
+
+@pytest.mark.parametrize(
+    "ra_dec, angle",
+    [
+        ((1.0, 0.2), 0.0),  # on the meridian, south of the zenith
+        ((1.0, 0.9), np.pi),  # on the meridian, north of it
+        ((1.1, 0.2), -0.28741),  # in the east, so that the zenith is to the west
+        ((0.9, 0.2), 0.28741),
+        ((1.3, np.pi / 2), np.pi + 0.3),  # the pole, where north is along the meridian
+    ],
+)
+def test_sense_of_the_parallactic_angle(ra_dec, angle):
+    """For a zenith at right ascension 1 and declination 0.5, with the angles of
+    ``tan q = sin H / (tan(latitude) cos(dec) - sin(dec) cos H)``."""
+    zenith_direction = exact.unit_vector([[[1.0, 0.5]]])
+    ours = calculate_parallactic_angles(zenith_direction, [[ra_dec]])
+    np.testing.assert_allclose(np.exp(1j * (ours - angle)), 1.0, atol=1e-5)
+
+
+def test_azimuth_axes_of_the_array_or_of_each_antenna():
+    site = ANTENNA_POSITION[1]
+    np.testing.assert_array_equal(
+        azimuth_axis_positions(ANTENNA_POSITION, site, "antenna"), ANTENNA_POSITION
+    )
+    np.testing.assert_array_equal(
+        azimuth_axis_positions(ANTENNA_POSITION, site, "array"), [site, site, site]
+    )
+    with pytest.raises(ValueError, match="parallactic_angle_site.*'station'"):
+        azimuth_axis_positions(ANTENNA_POSITION, site, "station")
+
+
+@pytest.mark.parametrize("parallactic_angle_site", ["antenna", "array"])
+def test_an_equatorial_mount_turns_about_the_axis_of_the_earth(parallactic_angle_site):
+    """That is the pole of date, 2.6e-3 rad from the pole of the frame. It has the
+    aberration of light, 1e-4 rad."""
+    mount = np.array(["ALT-AZ", "EQUATORIAL", "X-Y"])
+    position = azimuth_axis_positions(
+        ANTENNA_POSITION, ANTENNA_POSITION[0], parallactic_angle_site, mount
+    )
+    others = azimuth_axis_positions(
+        ANTENNA_POSITION, ANTENNA_POSITION[0], parallactic_angle_site
+    )
+    np.testing.assert_array_equal(position[[0, 2]], others[[0, 2]])
+    axis = calculate_zenith_directions(TIME.unix, position)[:, 1]
+    pole_of_date = erfa.pnm06a(TIME.tt.jd1, TIME.tt.jd2)[:, 2]
+    np.testing.assert_allclose(axis, pole_of_date, rtol=0, atol=1.1e-4)

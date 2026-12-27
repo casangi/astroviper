@@ -8,7 +8,6 @@ Supported ``select`` forms (basic):
   file or text parsing is attempted.
 - A string expression over named masks using ``&``, ``|``, ``^`` and ``~``.
   Names are resolved from ``mask_source`` (a mapping or an ``xarray.Dataset``).
-  If ``mask_source`` is omitted and ``data`` is a Dataset, the dataset is used.
 
 This module exposes two public helpers:
 - ``select_mask(data, select=None, mask_source=None) -> Union[xr.DataArray, np.ndarray]``
@@ -40,11 +39,12 @@ from __future__ import annotations
 
 import ast
 import math
+import operator
 import re
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import dask.array as da
 import numpy as np
@@ -146,101 +146,101 @@ def select_mask(
         ``None`` | boolean array-like | exact mask name | string expression over named masks.
     mask_source:
         Mapping or ``xr.Dataset`` that provides named masks for expressions.
-        If ``None`` and ``data`` is an ``xr.Dataset``, that dataset is used.
 
     Returns
     -------
     ``xr.DataArray`` if ``data`` is a ``DataArray``; otherwise ``np.ndarray``.
     """
     _reject_dataset_input(data)
-    # For xr.DataArray results created from strings/paths, we record a
-    # human-readable hint on how to recreate the mask.
-    creation_str: str | None = None
-
     if select is None:
         return _all_true_mask_like(data)
-    # Boolean/array-like (NumPy, xarray, or Dask) → align then coerce
     if isinstance(select, np.ndarray | xr.DataArray | da.Array):
-        # Optional provenance auto-merge for DataArray inputs created by composition.
-        creation_str = creation_hint
-        if (
-            creation_str is None
-            and auto_merge_creation
-            and isinstance(select, xr.DataArray)
-        ):
-            c1 = select.attrs.get("creation_a")
-            c2 = select.attrs.get("creation_b")
-            op = select.attrs.get("creation_op")
-            if c1 and c2 and op:
-                creation_str = f"({c1}) {op} ({c2})"
-            elif "creation" in select.attrs:
-                creation_str = select.attrs.get("creation")
-        aligned = _align_bool_mask_to_data(select, data)
-        return _coerce_return_kind(
-            aligned, data, return_kind, dask_chunks, creation=creation_str
+        mask = select
+        creation = _creation_of_array(select) if auto_merge_creation else None
+    elif isinstance(select, str | Path):
+        mask, creation = _mask_from_text(
+            data, select, mask_source, lazy=_want_dask(return_kind)
         )
-    # String exact-name precedence: resolve a matching named mask before any file
-    # or CRTF-text parsing.
-    if isinstance(select, str):
-        exact_name = _maybe_resolve_named_mask_name(select, mask_source)
-        if exact_name is not None:
-            aligned = _align_bool_mask_to_data(exact_name, data)
-            creation_str = creation_hint if creation_hint is not None else select
-            return _coerce_return_kind(
-                aligned, data, return_kind, dask_chunks, creation=creation_str
-            )
-
-    # String/Path: file → load as CRTF; else treat as text.
-    if isinstance(select, str | Path):
-        s_file = _maybe_read_crtf_from_path(select)
-        if s_file is not None:
-            # If the user provided a file, it's CRTF by definition; parse directly.
-            m = _crtf_mask(data, s_file, lazy=_want_dask(return_kind))
-            aligned = _align_bool_mask_to_data(m, data)
-            # Record the *file contents* (not the filename) for reproducible provenance
-            creation_str = creation_hint if creation_hint is not None else s_file
-            return _coerce_return_kind(
-                aligned, data, return_kind, dask_chunks, creation=creation_str
-            )
-
-        # Otherwise, handle plain strings (CRTF text or named-mask expression)
-        if isinstance(select, Path):
-            raise FileNotFoundError(f"CRTF file not found: {select}")
-        s = select.strip()
-    if isinstance(select, str):
-        s = select.strip()
-        if _looks_like_crtf_pixel(s):
-            m = _crtf_mask(data, s, lazy=_want_dask(return_kind))
-            aligned = _align_bool_mask_to_data(m, data)
-            creation_str = creation_hint if creation_hint is not None else select
-            return _coerce_return_kind(
-                aligned, data, return_kind, dask_chunks, creation=creation_str
-            )
-        env = _build_mask_env(
-            mask_source or (data if isinstance(data, xr.Dataset) else {})
+    else:
+        raise TypeError(
+            "Unsupported select type. Expected None, boolean array-like, expression/CRTF text, "
+            "or a backticked CRTF file string / pathlib.Path."
         )
-        expr_mask = _eval_mask_expr(s, env)
-        aligned = _align_bool_mask_to_data(expr_mask, data)
-        creation_str = (
-            creation_hint
-            if creation_hint is not None
-            else _build_creation_for_expression(select, env)
-        )
-        return _coerce_return_kind(
-            aligned, data, return_kind, dask_chunks, creation=creation_str
-        )
-    raise TypeError(
-        "Unsupported select type. Expected None, boolean array-like, expression/CRTF text, "
-        "or a backticked CRTF file string / pathlib.Path."
+    return _coerce_return_kind(
+        _align_bool_mask_to_data(mask, data),
+        data,
+        return_kind,
+        dask_chunks,
+        creation=creation if creation_hint is None else creation_hint,
     )
 
 
-def _maybe_read_crtf_from_path(sel: Any) -> str | None:
+def _creation_of_array(select: ArrayLike | da.Array) -> str | None:
+    """Return the creation text in the attributes of a mask, or ``None``.
+
+    Parameters
+    ----------
+    select : numpy.ndarray, dask.array.Array or xarray.DataArray
+        Mask array. Only a DataArray has attributes. A mask from
+        :func:`combine_with_creation` has the texts of its two inputs, which are
+        combined here.
+
+    Returns
+    -------
+    str or None
+        Text that makes the mask again.
+    """
+    attrs = getattr(select, "attrs", {})
+    first, second = attrs.get("creation_a"), attrs.get("creation_b")
+    op = attrs.get("creation_op")
+    if first and second and op:
+        return f"({first}) {op} ({second})"
+    return attrs.get("creation")
+
+
+def _mask_from_text(
+    data: ArrayLike, select: str | Path, mask_source: Any | None, *, lazy: bool
+) -> tuple[ArrayLike, str]:
+    """Make a mask from a mask name, a CRTF file, CRTF text or an expression.
+
+    Parameters
+    ----------
+    data : numpy.ndarray or xarray.DataArray
+        Array that gives the shape of the mask.
+    select : str or pathlib.Path
+        Selection text or path. The forms are tried in the order of the first line
+        of this docstring.
+    mask_source : Mapping, xarray.Dataset or None
+        Source of the named masks.
+    lazy : bool
+        If ``True``, a CRTF mask is made with Dask arrays.
+
+    Returns
+    -------
+    tuple[numpy.ndarray or xarray.DataArray, str]
+        The mask, and the text that makes it again. For a file this text is the
+        contents of the file, not its name.
+    """
+    if isinstance(select, str):
+        named_mask = _maybe_resolve_named_mask_name(select, mask_source)
+        if named_mask is not None:
+            return named_mask, select
+    file_text = _maybe_read_crtf_from_path(select)
+    if file_text is not None:
+        return _crtf_mask(data, file_text, lazy=lazy), file_text
+    text = select.strip()
+    if _looks_like_crtf_pixel(text):
+        return _crtf_mask(data, text, lazy=lazy), select
+    env = _build_mask_env(mask_source or {})
+    return _eval_mask_expr(text, env), _build_creation_for_expression(select, env)
+
+
+def _maybe_read_crtf_from_path(sel: str | Path) -> str | None:
     """Return CRTF file contents for supported path inputs.
 
     Parameters
     ----------
-    sel : Any
+    sel : str or pathlib.Path
         Candidate CRTF source. Supported path forms are ``pathlib.Path``
         instances, backticked path strings, and plain strings that point to an
         existing file.
@@ -258,25 +258,17 @@ def _maybe_read_crtf_from_path(sel: Any) -> str | None:
         string that looks like a CRTF file path but does not exist.
     """
     if isinstance(sel, Path):
-        if not sel.is_file():
-            raise FileNotFoundError(f"CRTF file not found: {sel}")
-        return sel.read_text(encoding="utf-8")
-    if isinstance(sel, str):
-        s = sel.strip()
-        m = re.fullmatch(r"`([^`]+)`", s)
-        if m:
-            p = Path(m.group(1))
-            if not p.is_file():
-                raise FileNotFoundError(f"CRTF file not found: {p}")
-            return p.read_text(encoding="utf-8")
-
-        p = Path(s)
-        if p.is_file():
-            return p.read_text(encoding="utf-8")
-        if _looks_like_plain_crtf_path(s):
-            raise FileNotFoundError(f"CRTF file not found: {p}")
-        return None
-    return None  # pragma: no cover
+        path, is_path = sel, True
+    else:
+        text = sel.strip()
+        quoted = re.fullmatch(r"`([^`]+)`", text)
+        path = Path(quoted.group(1) if quoted else text)
+        is_path = quoted is not None or _looks_like_plain_crtf_path(text)
+    if path.is_file():
+        return path.read_text(encoding="utf-8")
+    if is_path:
+        raise FileNotFoundError(f"CRTF file not found: {path}")
+    return None
 
 
 def _looks_like_plain_crtf_path(text: str) -> bool:
@@ -342,10 +334,7 @@ def _align_bool_mask_to_data(mask: ArrayLike, data: ArrayLike) -> ArrayLike:
                 m = xr.DataArray(mask, dims=data.dims[: np.ndim(mask)])
             except Exception:  # defensive fallback
                 m = xr.DataArray(mask)
-        # why: NaNs must become False before bool-cast
-        if np.issubdtype(m.dtype, np.floating):
-            m = m.fillna(False)
-        m = m.astype(bool)
+        m = _to_bool(m)
         try:
             # align by named dimensions, broadcasting as needed
             m = m.broadcast_like(data)
@@ -359,17 +348,11 @@ def _align_bool_mask_to_data(mask: ArrayLike, data: ArrayLike) -> ArrayLike:
                 raise ValueError("Mask is not broadcastable to data shape") from exc
             return xr.DataArray(b, dims=data.dims, coords=data.coords)
     # numpy path
-    m_np = np.asarray(mask)
-    # why: NaNs must become False before bool-cast
-    if np.issubdtype(m_np.dtype, np.floating):
-        m_np = np.nan_to_num(m_np, nan=0.0)
-    m_np = m_np.astype(bool)
     try:
         # broadcast_to yields a readonly view; we do not mutate it afterwards
-        m_np = np.broadcast_to(m_np, np.shape(data))
+        return np.broadcast_to(_to_bool(np.asarray(mask)), np.shape(data))
     except ValueError as exc:
         raise ValueError("Mask is not broadcastable to data shape") from exc
-    return m_np
 
 
 def _build_mask_env(mask_source: Any) -> Mapping[str, ArrayLike]:
@@ -383,20 +366,7 @@ def _build_mask_env(mask_source: Any) -> Mapping[str, ArrayLike]:
     if not items:
         raise ValueError("mask_source does not provide any boolean masks")
 
-    # Normalize each value to bool arrays/DataArrays; keep xarray metadata when present
-    norm: dict[str, ArrayLike] = {}
-    for name, val in items.items():
-        if isinstance(val, xr.DataArray):
-            v = val
-            if np.issubdtype(v.dtype, np.floating):
-                v = v.fillna(False)
-            norm[name] = v.astype(bool)
-        else:
-            arr = np.asarray(val)
-            if np.issubdtype(arr.dtype, np.floating):
-                arr = np.nan_to_num(arr, nan=0.0)
-            norm[name] = arr.astype(bool)
-    return norm
+    return {name: _to_bool(value) for name, value in items.items()}
 
 
 def _is_boolish(obj: Any) -> bool:
@@ -408,8 +378,8 @@ def _is_boolish(obj: Any) -> bool:
 
 # --------------------------- expression evaluator --------------------------
 
-_ALLOWED_BIN_OPS = (ast.BitAnd, ast.BitOr, ast.BitXor)
-_ALLOWED_UNARY_OPS = (ast.Invert,)
+_BITWISE_FUNCTIONS = {"&": operator.and_, "|": operator.or_, "^": operator.xor}
+_BINARY_SYMBOLS = {ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^"}
 _ALLOWED_NODES = (
     ast.Expression,
     ast.BinOp,
@@ -424,11 +394,11 @@ _ALLOWED_NODES = (
 )
 
 
-def _eval_mask_expr(expr: str, env: Mapping[str, ArrayLike]) -> ArrayLike:
-    """Safely evaluate a boolean mask expression using bitwise operators.
+def _parse_mask_expr(expr: str) -> ast.Expression:
+    """Parse a mask expression and refuse each construct that is not permitted.
 
-    Only ``~``, ``&``, ``|``, ``^`` and parentheses are accepted. Names map to
-    arrays provided by ``env``. ``and``/``or`` are not supported and will error.
+    Only ``~``, ``&``, ``|``, ``^``, parentheses, names, ``True`` and ``False`` are
+    permitted. Other input raises ``ValueError``.
     """
     try:
         tree = ast.parse(expr, mode="eval")
@@ -445,10 +415,17 @@ def _eval_mask_expr(expr: str, env: Mapping[str, ArrayLike]) -> ArrayLike:
             raise ValueError(
                 "Use '&' and '|' instead of 'and'/'or' in selection expressions"
             )
+    return tree
+
+
+def _eval_mask_expr(expr: str, env: Mapping[str, ArrayLike]) -> ArrayLike:
+    """Safely evaluate a boolean mask expression using bitwise operators.
+
+    :func:`_parse_mask_expr` gives the permitted syntax. Names map to the boolean
+    arrays of ``env``.
+    """
 
     def _eval(node: ast.AST) -> ArrayLike:
-        if isinstance(node, ast.Expression):
-            return _eval(node.body)
         if isinstance(node, ast.Name):
             try:
                 return env[node.id]
@@ -457,34 +434,28 @@ def _eval_mask_expr(expr: str, env: Mapping[str, ArrayLike]) -> ArrayLike:
                 raise KeyError(
                     f"Unknown mask name: {node.id}. Available: {available}"
                 ) from exc
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, _ALLOWED_UNARY_OPS):
-            return ~_to_bool(_eval(node.operand))
-        if isinstance(node, ast.BinOp) and isinstance(node.op, _ALLOWED_BIN_OPS):
-            left = _to_bool(_eval(node.left))
-            right = _to_bool(_eval(node.right))
-            if isinstance(node.op, ast.BitAnd):
-                return left & right
-            if isinstance(node.op, ast.BitOr):
-                return left | right
-            return left ^ right
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert):
+            return ~_eval(node.operand)
+        if isinstance(node, ast.BinOp) and type(node.op) in _BINARY_SYMBOLS:
+            combine = _BITWISE_FUNCTIONS[_BINARY_SYMBOLS[type(node.op)]]
+            return combine(_eval(node.left), _eval(node.right))
         if isinstance(node, ast.Constant) and isinstance(node.value, bool):
             return np.array(node.value, dtype=bool)
         raise ValueError("Unsupported token in selection expression")
 
-    return _eval(tree)
+    return _eval(_parse_mask_expr(expr).body)
 
 
 def _to_bool(arr: ArrayLike) -> ArrayLike:
+    """Convert an array to bool. NaNs become ``False``; a DataArray keeps its metadata."""
     if isinstance(arr, xr.DataArray):
-        out = arr
-        # why: NaNs must become False before bool-cast
-        if np.issubdtype(out.dtype, np.floating):
-            out = out.fillna(False)
-        return out.astype(bool)
-    arr_np = np.asarray(arr)
-    if np.issubdtype(arr_np.dtype, np.floating):
-        arr_np = np.nan_to_num(arr_np, nan=0.0)
-    return arr_np.astype(bool)
+        if np.issubdtype(arr.dtype, np.floating):
+            arr = arr.fillna(False)
+    else:
+        arr = np.asarray(arr)
+        if np.issubdtype(arr.dtype, np.floating):
+            arr = np.nan_to_num(arr, nan=0.0)
+    return arr.astype(bool)
 
 
 # ---------------------------------------------------------------------------
@@ -523,23 +494,8 @@ def _parse_keyword_assignments(text: str) -> dict[str, str]:
     Commas that appear inside brackets are not treated as assignment separators,
     so values like ``"[1GHz, 2GHz]"`` are kept intact.
     """
-    parts: list[str] = []
-    buf: list[str] = []
-    depth = 0
-    for ch in text:
-        if ch in "([":
-            depth += 1
-        elif ch in ")]":
-            depth -= 1
-        if ch == "," and depth == 0:
-            parts.append("".join(buf).strip())
-            buf = []
-            continue
-        buf.append(ch)
-    if buf:
-        parts.append("".join(buf).strip())
     result: dict[str, str] = {}
-    for part in parts:
+    for part in _split_outside_brackets(text, opening="([", closing=")]"):
         if not part:
             continue
         eq = part.find("=")
@@ -547,9 +503,7 @@ def _parse_keyword_assignments(text: str) -> dict[str, str]:
             raise ValueError(
                 f"Expected 'key=value' in CRTF keyword assignments, got {part!r}"
             )
-        key = part[:eq].strip()
-        val = part[eq + 1 :].strip()
-        result[key] = val
+        result[part[:eq].strip()] = part[eq + 1 :].strip()
     return result
 
 
@@ -892,6 +846,21 @@ def _detect_time_family(token: str) -> tuple[str, str]:
     )
 
 
+def _strip_value_brackets(keyword: str, raw: str) -> str:
+    """Return the text in the brackets of a CRTF keyword value such as ``[I, Q]``."""
+    if not (raw.startswith("[") and raw.endswith("]")):
+        raise ValueError(f"{keyword}= value must be bracketed, got {raw!r}")
+    return raw[1:-1]
+
+
+def _split_value_range(keyword: str, raw: str) -> tuple[str, str]:
+    """Return the two tokens of a CRTF keyword value such as ``[1GHz, 2GHz]``."""
+    tokens = _split_outside_brackets(_strip_value_brackets(keyword, raw))
+    if len(tokens) != 2:
+        raise ValueError(f"{keyword}= requires exactly two values, got {raw!r}")
+    return tokens[0], tokens[1]
+
+
 def _build_range_mask(
     data: xr.DataArray, kwargs: dict[str, str]
 ) -> xr.DataArray | None:
@@ -920,42 +889,29 @@ def _build_range_mask(
     raw = kwargs.get("range")
     if raw is None:
         return None
-    raw = raw.strip()
-    if not (raw.startswith("[") and raw.endswith("]")):
-        raise ValueError(f"range= value must be bracketed, got {raw!r}")
-    parts = _smart_split_pairs(raw[1:-1])
-    if len(parts) != 2:
-        raise ValueError(f"range= requires exactly two values, got {raw!r}")
-    lo_tok, hi_tok = parts[0].strip(), parts[1].strip()
-    lo_fam = _detect_range_family(lo_tok)
+    lo_tok, hi_tok = _split_value_range("range", raw)
+    family = _detect_range_family(lo_tok)
     hi_fam = _detect_range_family(hi_tok)
-    if lo_fam != hi_fam:
+    if family != hi_fam:
         raise ValueError(
-            f"range= token family mismatch: {lo_tok!r} is {lo_fam}, "
+            f"range= token family mismatch: {lo_tok!r} is {family}, "
             f"{hi_tok!r} is {hi_fam}. Both tokens must use the same units."
         )
-    freq_dim = data.coords["frequency"].dims[0]
-    if lo_fam == "frequency":
-        lo, hi = _parse_freq_token(lo_tok), _parse_freq_token(hi_tok)
-        freq_vals = data.coords["frequency"].values.astype(float)
-        mask = xr.DataArray((freq_vals >= lo) & (freq_vals <= hi), dims=[freq_dim])
-        _warn_if_axis_selection_empty("range", raw, "frequency", mask)
-        return mask
-    if lo_fam == "velocity":
-        lo, hi = _parse_velocity_token(lo_tok), _parse_velocity_token(hi_tok)
-        vel_vals = data.coords["velocity"].values.astype(float)
-        mask = xr.DataArray((vel_vals >= lo) & (vel_vals <= hi), dims=[freq_dim])
-        _warn_if_axis_selection_empty("range", raw, "velocity", mask)
-        return mask
-    # channel
-    lo_ch = _parse_channel_token(lo_tok)
-    hi_ch = _parse_channel_token(hi_tok)
-    lo_ch, hi_ch = sorted([lo_ch, hi_ch])
-    n = len(data.coords["frequency"])
-    mask_vals = np.zeros(n, dtype=bool)
-    mask_vals[lo_ch : hi_ch + 1] = True
-    mask = xr.DataArray(mask_vals, dims=[freq_dim])
-    _warn_if_axis_selection_empty("range", raw, "channel", mask)
+    freq_coord = data.coords["frequency"]
+    freq_dim = freq_coord.dims[0]
+    if family == "channel":
+        first, last = sorted(
+            [_parse_channel_token(lo_tok), _parse_channel_token(hi_tok)]
+        )
+        selected = np.zeros(len(freq_coord), dtype=bool)
+        selected[first : last + 1] = True
+    else:
+        # the family is also the name of the coordinate
+        parse = _parse_freq_token if family == "frequency" else _parse_velocity_token
+        values = data.coords[family].values.astype(float)
+        selected = (values >= parse(lo_tok)) & (values <= parse(hi_tok))
+    mask = xr.DataArray(selected, dims=[freq_dim])
+    _warn_if_axis_selection_empty("range", raw, family, mask)
     return mask
 
 
@@ -984,10 +940,8 @@ def _build_corr_mask(data: xr.DataArray, kwargs: dict[str, str]) -> xr.DataArray
     raw = kwargs.get("corr")
     if raw is None:
         return None
-    raw = raw.strip()
-    if not (raw.startswith("[") and raw.endswith("]")):
-        raise ValueError(f"corr= value must be bracketed, got {raw!r}")
-    tokens = [t.strip() for t in raw[1:-1].split(",") if t.strip()]
+    values = _strip_value_brackets("corr", raw).split(",")
+    tokens = [t.strip() for t in values if t.strip()]
     canonical: list[str] = []
     for tok in tokens:
         c = _VALID_STOKES_LOWER.get(tok.lower())
@@ -1034,49 +988,54 @@ def _build_time_mask(data: xr.DataArray, kwargs: dict[str, str]) -> xr.DataArray
     The time scale is read from ``time.attrs['scale']`` (defaulting to
     ``'utc'``).
     """
-    from astropy.time import Time  # import here to avoid top-level astropy dep
-
     raw = kwargs.get("time")
     if raw is None:
         return None
-    raw = raw.strip()
-    if not (raw.startswith("[") and raw.endswith("]")):
-        raise ValueError(f"time= value must be bracketed, got {raw!r}")
-    parts = _smart_split_pairs(raw[1:-1])
-    if len(parts) != 2:
-        raise ValueError(f"time= requires exactly two values, got {raw!r}")
-    lo_tok, hi_tok = parts[0].strip(), parts[1].strip()
-    lo_fam, lo_val = _detect_time_family(lo_tok)
+    lo_tok, hi_tok = _split_value_range("time", raw)
+    family, lo_val = _detect_time_family(lo_tok)
     hi_fam, hi_val = _detect_time_family(hi_tok)
-    if lo_fam != hi_fam:
+    if family != hi_fam:
         raise ValueError(
-            f"time= token family mismatch: {lo_tok!r} is {lo_fam}, "
+            f"time= token family mismatch: {lo_tok!r} is {family}, "
             f"{hi_tok!r} is {hi_fam}. Both tokens must use the same format."
         )
     time_coord = data.coords["time"]
-    time_dim = time_coord.dims[0]
     scale = time_coord.attrs.get("scale", "utc")
-    fam = lo_fam
-    if fam == "iso":
-        try:
-            lo_t = Time(lo_val, format="isot", scale=scale)
-        except Exception:
-            lo_t = Time(lo_val, format="iso", scale=scale)
-        try:
-            hi_t = Time(hi_val, format="isot", scale=scale)
-        except Exception:
-            hi_t = Time(hi_val, format="iso", scale=scale)
-    elif fam == "jd":
-        lo_t = Time(float(lo_val), format="jd", scale=scale)
-        hi_t = Time(float(hi_val), format="jd", scale=scale)
-    else:  # mjd
-        lo_t = Time(float(lo_val), format="mjd", scale=scale)
-        hi_t = Time(float(hi_val), format="mjd", scale=scale)
-    lo_mjd, hi_mjd = lo_t.mjd, hi_t.mjd
     time_vals = time_coord.values.astype(float)
-    mask = xr.DataArray((time_vals >= lo_mjd) & (time_vals <= hi_mjd), dims=[time_dim])
+    selected = (time_vals >= _parse_time_value(lo_val, family, scale)) & (
+        time_vals <= _parse_time_value(hi_val, family, scale)
+    )
+    mask = xr.DataArray(selected, dims=[time_coord.dims[0]])
     _warn_if_axis_selection_empty("time", raw, "time", mask)
     return mask
+
+
+def _parse_time_value(value: str, family: str, scale: str) -> float:
+    """Convert a time value of :func:`_detect_time_family` to MJD days.
+
+    Parameters
+    ----------
+    value : str
+        Time value without its suffix or quotes.
+    family : str
+        ``'mjd'``, ``'jd'`` or ``'iso'``. An ``'iso'`` value has ``T`` or a space
+        between the date and the time of day.
+    scale : str
+        Astropy time scale, such as ``'utc'``.
+
+    Returns
+    -------
+    float
+        Time in MJD days.
+    """
+    from astropy.time import Time  # import here to avoid top-level astropy dep
+
+    if family != "iso":
+        return Time(float(value), format=family, scale=scale).mjd
+    try:
+        return Time(value, format="isot", scale=scale).mjd
+    except ValueError:
+        return Time(value, format="iso", scale=scale).mjd
 
 
 def _warn_if_axis_selection_empty(
@@ -1120,10 +1079,8 @@ def _warn_if_axis_selection_empty(
 
 
 def _compose_line_mask(
-    spatial: np.ndarray | da.Array,
-    range_mask: xr.DataArray | None,
-    corr_mask: xr.DataArray | None,
-    time_mask: xr.DataArray | None,
+    spatial: np.ndarray | da.Array | xr.DataArray,
+    axis_masks: Sequence[xr.DataArray | None],
     data: ArrayLike,
 ) -> np.ndarray | da.Array | xr.DataArray:
     """Combine per-axis masks into a single full-data-shape boolean mask.
@@ -1132,12 +1089,9 @@ def _compose_line_mask(
     ----------
     spatial : numpy.ndarray or dask.array.Array
         Full-data-shape spatial mask from the shape rasterizer.
-    range_mask : xr.DataArray or None
-        1-D mask on the ``frequency`` dim, or ``None``.
-    corr_mask : xr.DataArray or None
-        1-D mask on the ``polarization`` dim, or ``None``.
-    time_mask : xr.DataArray or None
-        1-D mask on the ``time`` dim, or ``None``.
+    axis_masks : sequence of xr.DataArray or None
+        1-D masks on the ``frequency``, ``polarization`` and ``time`` dims.
+        ``None`` for an axis without a selection.
     data : numpy.ndarray or xr.DataArray
         Original data array used to determine dims and coordinates.
 
@@ -1164,9 +1118,9 @@ def _compose_line_mask(
         line_mask: xr.DataArray = spatial
     else:
         line_mask = xr.DataArray(spatial, dims=data.dims, coords=data.coords)
-    for axis_mask in (range_mask, corr_mask, time_mask):
+    for axis_mask in axis_masks:
         if axis_mask is not None:
-            line_mask = line_mask & axis_mask.astype(bool)
+            line_mask = line_mask & axis_mask
     return line_mask
 
 
@@ -1210,7 +1164,7 @@ def _parse_angular_val(tok: str) -> float:
 
 
 def _parse_pair_angular(pair_token: str) -> tuple[float, float]:
-    """Parse a bracketed angular coordinate pair ``[a, b]`` into radians.
+    """Parse a bracketed pair of angular coordinates or lengths ``[a, b]`` into radians.
 
     Parameters
     ----------
@@ -1232,22 +1186,6 @@ def _parse_pair_angular(pair_token: str) -> tuple[float, float]:
             f"Expected exactly two values in angular pair, got {pair_token!r}"
         )
     return _parse_angular_val(toks[0]), _parse_angular_val(toks[1])
-
-
-def _parse_two_angular_vals(token: str) -> tuple[float, float]:
-    """Parse a bracketed pair of angular lengths ``[a, b]`` into radians.
-
-    Parameters
-    ----------
-    token : str
-        Bracketed pair such as ``'[1arcmin, 2arcmin]'``.
-
-    Returns
-    -------
-    tuple[float, float]
-        ``(a_rad, b_rad)`` in radians.
-    """
-    return _parse_pair_angular(token)
 
 
 def _detect_shape_family(payload: str) -> str:
@@ -1278,7 +1216,7 @@ def _detect_shape_family(payload: str) -> str:
         inner = _strip_brackets(payload).strip()
     except ValueError:
         return "pixel"
-    parts = _smart_split_pairs(inner)
+    parts = _split_outside_brackets(inner)
     if not parts:
         return "pixel"
     # First part is always the center pair (or first vertex for poly)
@@ -1386,13 +1324,14 @@ def _resolve_shape_family(payload: str, coordsys: str | None) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _parse_sexa_ra(token: str) -> float:
-    """Parse a sexagesimal RA token (``HhMmSs``) to radians.
+def _parse_sexagesimal(token: str) -> float:
+    """Parse a sexagesimal RA (``HhMmSs``) or Dec (``DdMmSs``) token to radians.
 
     Parameters
     ----------
     token : str
-        e.g. ``'18h12m24.5s'`` or ``'18H12M24S'``.
+        e.g. ``'18h12m24.5s'`` for RA or ``'-23d11m00.5s'`` for Dec, in lower or
+        upper case.
 
     Returns
     -------
@@ -1402,41 +1341,21 @@ def _parse_sexa_ra(token: str) -> float:
     Raises
     ------
     ValueError
-        If the token does not match the expected sexagesimal RA pattern.
+        If the token does not match the expected sexagesimal pattern.
     """
-    m = re.match(r"^([+-]?)(\d+)[hH](\d+)[mM]([\d.]+)[sS]$", token.strip())
+    m = re.match(
+        r"^([+-]?)(\d+)([hd])(\d+)m([\d.]+)s$", token.strip(), flags=re.IGNORECASE
+    )
     if not m:
-        raise ValueError(f"Cannot parse sexagesimal RA token: {token!r}")
+        raise ValueError(f"Cannot parse sexagesimal token: {token!r}")
     sign = -1.0 if m.group(1) == "-" else 1.0
-    h, mn, s = int(m.group(2)), int(m.group(3)), float(m.group(4))
-    deg = sign * (h * 15.0 + mn * 15.0 / 60.0 + s * 15.0 / 3600.0)
-    return deg * math.pi / 180.0
-
-
-def _parse_sexa_dec(token: str) -> float:
-    """Parse a sexagesimal Dec token (``DdMmSs``) to radians.
-
-    Parameters
-    ----------
-    token : str
-        e.g. ``'-23d11m00.5s'`` or ``'+12D30M00.5S'``.
-
-    Returns
-    -------
-    float
-        Angle in radians.
-
-    Raises
-    ------
-    ValueError
-        If the token does not match the expected sexagesimal Dec pattern.
-    """
-    m = re.match(r"^([+-]?)(\d+)[dD](\d+)[mM]([\d.]+)[sS]$", token.strip())
-    if not m:
-        raise ValueError(f"Cannot parse sexagesimal Dec token: {token!r}")
-    sign = -1.0 if m.group(1) == "-" else 1.0
-    d, mn, s = int(m.group(2)), int(m.group(3)), float(m.group(4))
-    deg = sign * (d + mn / 60.0 + s / 3600.0)
+    degrees_per_unit = 15.0 if m.group(3).lower() == "h" else 1.0
+    whole, minutes, seconds = int(m.group(2)), int(m.group(4)), float(m.group(5))
+    deg = sign * (
+        whole * degrees_per_unit
+        + minutes * degrees_per_unit / 60.0
+        + seconds * degrees_per_unit / 3600.0
+    )
     return deg * math.pi / 180.0
 
 
@@ -1462,29 +1381,16 @@ def _parse_world_coord_token(token: str) -> float:
         If the token cannot be parsed in any accepted form.
     """
     token = token.strip()
-    # Decimal degrees
-    m = re.match(r"^([+-]?[\d.]+(?:[eE][+-]?\d+)?)\s*deg$", token, re.IGNORECASE)
+    m = re.match(r"^([+-]?[\d.]+(?:[eE][+-]?\d+)?)\s*(deg|rad)$", token, re.IGNORECASE)
     if m:
-        return float(m.group(1)) * math.pi / 180.0
-    # Radians
-    m = re.match(r"^([+-]?[\d.]+(?:[eE][+-]?\d+)?)\s*rad$", token, re.IGNORECASE)
-    if m:
-        return float(m.group(1))
-    # Angular offsets (arcsec, arcmin) — accepted for radii / edge lengths
-    try:
-        return _parse_angular_val(token)
-    except ValueError:
-        pass
-    # Sexagesimal RA (h/m/s)
-    try:
-        return _parse_sexa_ra(token)
-    except ValueError:
-        pass
-    # Sexagesimal Dec (d/m/s)
-    try:
-        return _parse_sexa_dec(token)
-    except ValueError:
-        pass
+        value = float(m.group(1))
+        return value * math.pi / 180.0 if m.group(2).lower() == "deg" else value
+    # Angular offsets (arcsec, arcmin) are accepted for radii and edge lengths.
+    for parse in (_parse_angular_val, _parse_sexagesimal):
+        try:
+            return parse(token)
+        except ValueError:
+            continue
     raise ValueError(f"Cannot parse world coordinate token: {token!r}")
 
 
@@ -1546,274 +1452,6 @@ def _build_skycoord_grid(data: xr.DataArray) -> SkyCoord:
     return SkyCoord(ra=ra * u.rad, dec=dec * u.rad, frame="icrs")
 
 
-def _rasterize_shape_world(
-    shape: str,
-    payload: str,
-    skycoord_grid: SkyCoord,
-) -> xr.DataArray:
-    """Rasterize a world-mode CRTF shape against a per-pixel ``SkyCoord`` grid.
-
-    Parameters
-    ----------
-    shape : str
-        Lowercase CRTF shape name (e.g. ``'circle'``, ``'box'``).
-    payload : str
-        The ``[[...]]`` shape payload with world-coordinate tokens.
-    skycoord_grid : astropy.coordinates.SkyCoord
-        2-D ``(n_l, n_m)`` sky-coordinate grid built from ``right_ascension``
-        and ``declination`` coords.
-
-    Returns
-    -------
-    xr.DataArray
-        2-D boolean mask with dims ``['l', 'm']``.  The ``_compose_line_mask``
-        helper broadcasts it to the full data shape via xarray dimension
-        alignment.
-
-    Notes
-    -----
-    ``circle`` and ``annulus`` use ``SkyCoord.separation``; all other shapes
-    use a ``SkyOffsetFrame`` centered on the shape's center (or polygon
-    centroid) for tangent-plane geometry.  No frame conversion is performed;
-    RA/Dec values are interpreted as-is in ICRS.
-    """
-    import astropy.units as u
-    from astropy.coordinates import SkyCoord, SkyOffsetFrame
-
-    inner = _strip_brackets(payload).strip()
-    parts = _smart_split_pairs(inner)
-
-    def _center_skycoord(lon_rad: float, lat_rad: float) -> SkyCoord:
-        return SkyCoord(ra=lon_rad * u.rad, dec=lat_rad * u.rad, frame="icrs")
-
-    def _grid_offsets(
-        center: SkyCoord,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Return (lon, lat) offsets in radians, lon in ``[-π, π]``."""
-        grid_off = skycoord_grid.transform_to(SkyOffsetFrame(origin=center))
-        lon = grid_off.lon.rad
-        lon = np.where(lon > math.pi, lon - 2 * math.pi, lon)
-        return lon, grid_off.lat.rad
-
-    def _wrap_lon(lon_rad: float) -> float:
-        """Wrap a single longitude value to ``[-π, π]``."""
-        return (lon_rad + math.pi) % (2 * math.pi) - math.pi
-
-    if shape == "circle":
-        cx, cy = _parse_world_pair(parts[0])
-        r_rad = _parse_angular_val(parts[1])
-        center = _center_skycoord(cx, cy)
-        sep = skycoord_grid.separation(center).rad
-        mask_2d = sep <= r_rad + 1e-30
-
-    elif shape == "annulus":
-        cx, cy = _parse_world_pair(parts[0])
-        r1, r2 = _parse_two_angular_vals(parts[1])
-        center = _center_skycoord(cx, cy)
-        sep = skycoord_grid.separation(center).rad
-        mask_2d = (sep >= r1) & (sep <= r2 + 1e-30)
-
-    elif shape == "centerbox":
-        cx, cy = _parse_world_pair(parts[0])
-        w, h = _parse_two_angular_vals(parts[1])
-        center = _center_skycoord(cx, cy)
-        lon, lat = _grid_offsets(center)
-        mask_2d = (np.abs(lon) <= w / 2) & (np.abs(lat) <= h / 2)
-
-    elif shape == "box":
-        # box[[BLC_ra, BLC_dec], [TRC_ra, TRC_dec]]: center at midpoint
-        ra1, dec1 = _parse_world_pair(parts[0])
-        ra2, dec2 = _parse_world_pair(parts[1])
-        mid_ra = (ra1 + ra2) / 2.0
-        mid_dec = (dec1 + dec2) / 2.0
-        center = _center_skycoord(mid_ra, mid_dec)
-        offset_frame = SkyOffsetFrame(origin=center)
-        lon, lat = _grid_offsets(center)
-        # corners in offset frame
-        blc = _center_skycoord(ra1, dec1).transform_to(offset_frame)
-        trc = _center_skycoord(ra2, dec2).transform_to(offset_frame)
-        blc_lon = _wrap_lon(blc.lon.rad)
-        trc_lon = _wrap_lon(trc.lon.rad)
-        lon_min = min(blc_lon, trc_lon)
-        lon_max = max(blc_lon, trc_lon)
-        lat_min = min(blc.lat.rad, trc.lat.rad)
-        lat_max = max(blc.lat.rad, trc.lat.rad)
-        mask_2d = (
-            (lon >= lon_min) & (lon <= lon_max) & (lat >= lat_min) & (lat <= lat_max)
-        )
-
-    elif shape == "rotbox":
-        cx, cy = _parse_world_pair(parts[0])
-        w, h = _parse_two_angular_vals(parts[1])
-        if len(parts) != 3:
-            raise ValueError("rotbox requires angle, e.g. pa=30deg or theta_m=30deg.")
-        ang = _parse_angle_kv(parts[2])
-        center = _center_skycoord(cx, cy)
-        lon, lat = _grid_offsets(center)
-        lon_r, lat_r = _rotate_about(lon, lat, 0.0, 0.0, -ang)
-        mask_2d = (np.abs(lon_r) <= w / 2) & (np.abs(lat_r) <= h / 2)
-
-    elif shape == "ellipse":
-        cx, cy = _parse_world_pair(parts[0])
-        a, b = _parse_two_angular_vals(parts[1])
-        if len(parts) != 3:
-            raise ValueError("ellipse requires angle, e.g. pa=30deg or theta_m=30deg.")
-        ang = _parse_angle_kv(parts[2])
-        center = _center_skycoord(cx, cy)
-        lon, lat = _grid_offsets(center)
-        xp, yp = _rotate_about(lon, lat, 0.0, 0.0, -ang)
-        mask_2d = (xp / a) ** 2 + (yp / b) ** 2 <= 1.0 + 1e-30
-
-    elif shape == "poly":
-        pts_world = [_parse_world_pair(p) for p in parts]
-        cen_ra = sum(p[0] for p in pts_world) / len(pts_world)
-        cen_dec = sum(p[1] for p in pts_world) / len(pts_world)
-        center = _center_skycoord(cen_ra, cen_dec)
-        offset_frame = SkyOffsetFrame(origin=center)
-        lon, lat = _grid_offsets(center)
-        verts_sky = SkyCoord(
-            ra=np.array([p[0] for p in pts_world]) * u.rad,
-            dec=np.array([p[1] for p in pts_world]) * u.rad,
-            frame="icrs",
-        )
-        verts_off = verts_sky.transform_to(offset_frame)
-        verts_lon = np.where(
-            verts_off.lon.rad > math.pi,
-            verts_off.lon.rad - 2 * math.pi,
-            verts_off.lon.rad,
-        )
-        pts = list(zip(verts_lon.tolist(), verts_off.lat.rad.tolist(), strict=False))
-        mask_2d = _point_in_poly(lon, lat, pts)
-
-    else:
-        raise ValueError(f"Unsupported CRTF shape for world mode: {shape}")
-
-    return xr.DataArray(mask_2d, dims=["l", "m"])
-
-
-def _build_lm_coordinate_grids(
-    data: xr.DataArray,
-    *,
-    lazy: bool,
-) -> tuple[np.ndarray | da.Array, np.ndarray | da.Array]:
-    """Build broadcasted L/M world-coordinate grids from ``l``/``m`` coord values.
-
-    Parameters
-    ----------
-    data : xr.DataArray
-        DataArray that must carry ``l`` and ``m`` coordinates (1-D, radians).
-    lazy : bool
-        If ``True``, build Dask arrays; otherwise build NumPy arrays.
-
-    Returns
-    -------
-    tuple[numpy.ndarray | dask.array.Array, numpy.ndarray | dask.array.Array]
-        ``(L, M)`` grids, each broadcast to ``data.shape``, in radians.
-
-    Notes
-    -----
-    Analogous to :func:`_build_pixel_coordinate_grids` but uses the actual
-    physical coordinate values instead of integer pixel indices.
-    """
-    data_shape = data.shape
-    dims = list(data.dims)
-    l_axis = dims.index("l")
-    m_axis = dims.index("m")
-    l_vals = data.coords["l"].values.astype(float)
-    m_vals = data.coords["m"].values.astype(float)
-    l_view = tuple(len(l_vals) if i == l_axis else 1 for i in range(len(dims)))
-    m_view = tuple(len(m_vals) if i == m_axis else 1 for i in range(len(dims)))
-    if lazy:
-        L = da.broadcast_to(da.reshape(da.from_array(l_vals), l_view), data_shape)
-        M = da.broadcast_to(da.reshape(da.from_array(m_vals), m_view), data_shape)
-    else:
-        L = np.broadcast_to(l_vals.reshape(l_view), data_shape)
-        M = np.broadcast_to(m_vals.reshape(m_view), data_shape)
-    return L, M
-
-
-def _rasterize_shape_lm(
-    shape: str,
-    payload: str,
-    L: np.ndarray | da.Array,
-    M: np.ndarray | da.Array,
-) -> np.ndarray | da.Array:
-    """Rasterize a CRTF shape using angular (lm) coordinates in radians.
-
-    Parameters
-    ----------
-    shape : str
-        Lowercase shape name (``'box'``, ``'centerbox'``, etc.).
-    payload : str
-        Full shape payload starting with ``'[['``.
-    L : numpy.ndarray or dask.array.Array
-        Grid of ``l`` coordinate values (radians), broadcast to data shape.
-    M : numpy.ndarray or dask.array.Array
-        Grid of ``m`` coordinate values (radians), broadcast to data shape.
-
-    Returns
-    -------
-    numpy.ndarray or dask.array.Array
-        Boolean mask with the same shape as ``L`` and ``M``.
-
-    Notes
-    -----
-    Geometry is identical to the pixel rasterizer (:func:`_rasterize_shape`);
-    only the token parser changes (angular units instead of ``pix``).  The
-    rotation angle for ``rotbox`` / ``ellipse`` is still accepted in
-    ``deg`` / ``rad`` via the shared :func:`_parse_angle_kv`.
-    """
-    inner = _strip_brackets(payload).strip()
-    parts = _smart_split_pairs(inner)
-    if shape == "box":
-        p1x, p1y = _parse_pair_angular(parts[0])
-        p2x, p2y = _parse_pair_angular(parts[1])
-        x1, x2 = sorted([p1x, p2x])
-        y1, y2 = sorted([p1y, p2y])
-        return (L >= x1) & (L <= x2) & (M >= y1) & (M <= y2)
-    if shape == "centerbox":
-        cx, cy = _parse_pair_angular(parts[0])
-        w, h = _parse_two_angular_vals(parts[1])
-        hx, hy = w / 2.0, h / 2.0
-        return (np.abs(L - cx) <= hx) & (np.abs(M - cy) <= hy)
-    if shape == "rotbox":
-        cx, cy = _parse_pair_angular(parts[0])
-        w, h = _parse_two_angular_vals(parts[1])
-        if len(parts) != 3:
-            raise ValueError(
-                "rotbox requires angle specified as 'pa=<angle>' or 'theta_m=<angle>', "
-                "e.g., rotbox[[cx,cy],[w,h], pa=30deg]"
-            )
-        ang = _parse_angle_kv(parts[2])
-        hx, hy = w / 2.0, h / 2.0
-        xrp, yrp = _rotate_about(L, M, cx, cy, -ang)
-        return (np.abs(xrp - cx) <= hx) & (np.abs(yrp - cy) <= hy)
-    if shape == "circle":
-        cx, cy = _parse_pair_angular(parts[0])
-        r = _parse_angular_val(parts[1])
-        return ((L - cx) ** 2 + (M - cy) ** 2) <= (r**2 + 1e-30)
-    if shape == "annulus":
-        cx, cy = _parse_pair_angular(parts[0])
-        r1, r2 = _parse_two_angular_vals(parts[1])
-        d2 = (L - cx) ** 2 + (M - cy) ** 2
-        return (d2 >= r1**2) & (d2 <= r2**2)
-    if shape == "ellipse":
-        cx, cy = _parse_pair_angular(parts[0])
-        a, b = _parse_two_angular_vals(parts[1])
-        if len(parts) != 3:
-            raise ValueError(
-                "ellipse requires angle specified as 'pa=<angle>' or 'theta_m=<angle>', "
-                "e.g., ellipse[[cx,cy],[a,b], pa=30deg]"
-            )
-        ang = _parse_angle_kv(parts[2])
-        xp, yp = _rotate_about(L, M, cx, cy, -ang)
-        return ((xp - cx) / a) ** 2 + ((yp - cy) / b) ** 2 <= 1.0 + 1e-30
-    if shape == "poly":
-        pts = [_parse_pair_angular(p) for p in parts]
-        return _point_in_poly(L, M, pts)
-    raise ValueError(f"Unsupported CRTF shape: {shape}")
-
-
 def _required_coords_for_line(
     shape_name: str, payload: str, kwargs: dict[str, str]
 ) -> frozenset[str]:
@@ -1849,7 +1487,7 @@ def _required_coords_for_line(
         # Peek at the first token to determine the family for accurate gating
         try:
             inner = raw.lstrip("[").rstrip("]")
-            first_tok = _smart_split_pairs(inner)[0].strip()
+            first_tok = _split_outside_brackets(inner)[0].strip()
             fam = _detect_range_family(first_tok)
         except Exception:
             fam = "frequency"  # conservative fallback
@@ -1926,12 +1564,11 @@ def _crtf_mask(data: ArrayLike, text: str, *, lazy: bool = False) -> ArrayLike:
     (``coord=``, ``frame=``, ``veltype=``, ``restfreq=``) raise
     ``NotImplementedError``.
     """
-    data_shape = data.shape if isinstance(data, xr.DataArray) else np.shape(data)
-    x_axis, y_axis = _infer_xy_axes(data)
-    X, Y = _build_pixel_coordinate_grids(data_shape, x_axis, y_axis, lazy=lazy)
+    data_shape = np.shape(data)
+    is_labeled = isinstance(data, xr.DataArray)
     # Use a DataArray accumulator for DataArray inputs so axis masks
     # (range/corr/time) broadcast by dimension name rather than by shape.
-    if isinstance(data, xr.DataArray):
+    if is_labeled:
         acc: xr.DataArray | np.ndarray | da.Array = xr.zeros_like(data, dtype=bool)
     else:
         acc = (
@@ -1965,40 +1602,42 @@ def _crtf_mask(data: ArrayLike, text: str, *, lazy: bool = False) -> ArrayLike:
         # Resolve coordinate family, honoring any coordsys= keyword.
         coordsys = _parse_coordsys_keyword(effective_kwargs)
         family = _resolve_shape_family(payload, coordsys)
-        if family == "lm":
-            L, M = _build_lm_coordinate_grids(data, lazy=lazy)
-            spatial = _rasterize_shape_lm(shape_name, payload, L, M)
-        elif family == "pixel":
-            spatial = _rasterize_shape(shape_name, payload, X, Y)
-        else:  # world — requires right_ascension / declination coords
+        if family == "world":
             # _assert_data_has_coords already verified the coords are present.
             # Materialise the sky grid (astropy operations are numpy-native).
             sky_grid = _build_skycoord_grid(data)
             spatial = _rasterize_shape_world(shape_name, payload, sky_grid)
-        range_mask = (
-            _build_range_mask(data, effective_kwargs)
-            if isinstance(data, xr.DataArray)
-            else None
-        )
-        corr_mask = (
-            _build_corr_mask(data, effective_kwargs)
-            if isinstance(data, xr.DataArray)
-            else None
-        )
-        time_mask = (
-            _build_time_mask(data, effective_kwargs)
-            if isinstance(data, xr.DataArray)
-            else None
-        )
-        line_mask = _compose_line_mask(spatial, range_mask, corr_mask, time_mask, data)
-        if flag == "+":
-            acc = acc | line_mask
         else:
-            acc = acc & (~line_mask)
-    if isinstance(data, xr.DataArray):
-        return (
-            acc if isinstance(acc, xr.DataArray) else xr.DataArray(acc, dims=data.dims)
+            if family == "lm":
+                units = _ANGULAR_UNITS
+                x_axis, y_axis = data.dims.index("l"), data.dims.index("m")
+                x_values, y_values = (data[c].values.astype(float) for c in ("l", "m"))
+            else:
+                units = _PIXEL_UNITS
+                x_axis, y_axis = _infer_xy_axes(data)
+                x_values, y_values = (
+                    np.arange(data_shape[axis], dtype=float)
+                    for axis in (x_axis, y_axis)
+                )
+            X, Y = _build_coordinate_grids(
+                x_values, y_values, x_axis, y_axis, data_shape, lazy=lazy
+            )
+            spatial = _rasterize_shape_plane(shape_name, payload, X, Y, units)
+        # _assert_data_has_coords refused these keywords for an array without coords.
+        axis_masks = (
+            [
+                build_mask(data, effective_kwargs)
+                for build_mask in (
+                    _build_range_mask,
+                    _build_corr_mask,
+                    _build_time_mask,
+                )
+            ]
+            if is_labeled
+            else []
         )
+        line_mask = _compose_line_mask(spatial, axis_masks, data)
+        acc = acc | line_mask if flag == "+" else acc & (~line_mask)
     return acc
 
 
@@ -2026,7 +1665,7 @@ def _infer_xy_axes(data: ArrayLike) -> tuple[int, int]:
       coordinates ``(x, y)`` map directly to indices along these axes.
     - This helper is compatible with N-D inputs: it selects which two axes represent
       x and y, while any additional axes (e.g., channels, polarization, time) are
-      left unchanged. When combined with :func:`_build_pixel_coordinate_grids`, the
+      left unchanged. When combined with :func:`_build_coordinate_grids`, the
       x/y coordinate grids are broadcast across these extra axes so the resulting
       CRTF mask is applied identically along non-(x, y) axes.
     """
@@ -2039,58 +1678,47 @@ def _infer_xy_axes(data: ArrayLike) -> tuple[int, int]:
     return 0, 1
 
 
-def _build_pixel_coordinate_grids(
-    shape: tuple[int, ...], x_axis: int, y_axis: int, *, lazy: bool
+def _build_coordinate_grids(
+    x_values: np.ndarray,
+    y_values: np.ndarray,
+    x_axis: int,
+    y_axis: int,
+    shape: tuple[int, ...],
+    *,
+    lazy: bool,
 ) -> tuple[np.ndarray | da.Array, np.ndarray | da.Array]:
-    """Build broadcasted x/y pixel-index grids aligned to ``shape``.
+    """Broadcast the coordinate values of the x and y axes to ``shape``.
 
     Parameters
     ----------
+    x_values, y_values : numpy.ndarray
+        One value for each pixel along the axis: pixel indices, or ``l`` and ``m``
+        in radians.
+    x_axis, y_axis : int
+        Axis indices in ``shape`` that the values belong to.
     shape : tuple[int, ...]
-        Output grid shape.
-    x_axis : int
-        Axis index in ``shape`` corresponding to x coordinates.
-    y_axis : int
-        Axis index in ``shape`` corresponding to y coordinates.
+        Shape of the grids.
     lazy : bool
         If ``True``, build Dask arrays; otherwise build NumPy arrays.
 
     Returns
     -------
     tuple[numpy.ndarray | dask.array.Array, numpy.ndarray | dask.array.Array]
-        ``(X, Y)`` coordinate grids, each with full ``shape``.
+        ``(X, Y)`` coordinate grids of ``shape``. They are views, not copies.
 
     Notes
     -----
-    The function creates 1D index vectors and broadcasts them to full-image grids
-    so CRTF expressions always interpret values as ``(x, y)`` regardless of axis order.
+    With the grids, CRTF shapes are always in ``(x, y)`` order, for each order of the
+    axes of the data.
     """
-    if lazy:
-        x1d = da.arange(shape[x_axis], dtype=float)
-        y1d = da.arange(shape[y_axis], dtype=float)
-        x_view = da.reshape(
-            x1d, tuple(shape[x_axis] if i == x_axis else 1 for i in range(len(shape)))
-        )
-        y_view = da.reshape(
-            y1d, tuple(shape[y_axis] if i == y_axis else 1 for i in range(len(shape)))
-        )
-        return da.broadcast_to(x_view, shape), da.broadcast_to(y_view, shape)
-    x1d = np.arange(shape[x_axis], dtype=float)
-    y1d = np.arange(shape[y_axis], dtype=float)
-    x_view = x1d.reshape(
-        tuple(shape[x_axis] if i == x_axis else 1 for i in range(len(shape)))
-    )
-    y_view = y1d.reshape(
-        tuple(shape[y_axis] if i == y_axis else 1 for i in range(len(shape)))
-    )
-    return np.broadcast_to(x_view, shape), np.broadcast_to(y_view, shape)
 
+    def _broadcast(values: np.ndarray, axis: int) -> np.ndarray | da.Array:
+        view = values.reshape([-1 if i == axis else 1 for i in range(len(shape))])
+        if lazy:
+            return da.broadcast_to(da.from_array(view), shape)
+        return np.broadcast_to(view, shape)
 
-def _split_shape_payload(line: str) -> tuple[str, str]:
-    m = re.match(r"^([A-Za-z]+)\s*(\[\[.*)$", line)
-    if not m:
-        raise ValueError(f"Invalid CRTF line: {line!r}")
-    return m.group(1).lower(), m.group(2)
+    return _broadcast(x_values, x_axis), _broadcast(y_values, y_axis)
 
 
 _NUM = r"[-+]?\d+(?:\.\d+)?"
@@ -2117,7 +1745,7 @@ def _parse_pix_val(tok: str) -> float:
 
 def _format_pix_pair_error(src: str) -> str:
     """Build the exact error message (with suggestion) for missing 'pix' units."""
-    nums = re.findall(r"[-+]?\d+(?:\.\d+)?", src)
+    nums = re.findall(_NUM, src)
     suggestion = f" should be '[{nums[0]}pix, {nums[1]}pix]' if these values represent pixel coordinates."
     return f"Invalid pixel pair token (require 'pix' units): {src!r}{suggestion}"
 
@@ -2126,65 +1754,6 @@ def _strip_brackets(s: str) -> str:
     if not (s.startswith("[[") and s.endswith("]")):
         raise ValueError("CRTF payload must start with '[[ ... ]]'")
     return s[1:-1]
-
-
-def _rasterize_shape(
-    shape: str,
-    payload: str,
-    X: np.ndarray | da.Array,
-    Y: np.ndarray | da.Array,
-) -> np.ndarray | da.Array:
-    inner = _strip_brackets(payload).strip()
-    parts = _smart_split_pairs(inner)
-    if shape == "box":
-        p1x, p1y = _parse_pair_pix(parts[0])
-        p2x, p2y = _parse_pair_pix(parts[1])
-        x1, x2 = sorted([p1x, p2x])
-        y1, y2 = sorted([p1y, p2y])
-        return (X >= x1) & (X <= x2) & (Y >= y1) & (Y <= y2)
-    if shape == "centerbox":
-        cx, cy = _parse_pair_pix(parts[0])
-        w, h = _parse_two_pix_vals(parts[1])
-        hx, hy = w / 2.0, h / 2.0
-        return (np.abs(X - cx) <= hx) & (np.abs(Y - cy) <= hy)
-    if shape == "rotbox":
-        cx, cy = _parse_pair_pix(parts[0])
-        w, h = _parse_two_pix_vals(parts[1])
-        # Require explicit rotation keyword assignment: pa=<angle> or theta_m=<angle>
-        if len(parts) != 3:
-            raise ValueError(
-                "rotbox requires angle specified as 'pa=<angle>' or 'theta_m=<angle>', "
-                "e.g., rotbox[[cx,cy],[w,h], pa=30deg]"
-            )
-        ang = _parse_angle_kv(parts[2])
-        hx, hy = w / 2.0, h / 2.0
-        xrp, yrp = _rotate_about(X, Y, cx, cy, -ang)
-        return (np.abs(xrp - cx) <= hx) & (np.abs(yrp - cy) <= hy)
-    if shape == "circle":
-        cx, cy = _parse_pair_pix(parts[0])
-        r = _parse_pix_val(parts[1])
-        return ((X - cx) ** 2 + (Y - cy) ** 2) <= (r**2 + 1e-9)
-    if shape == "annulus":
-        cx, cy = _parse_pair_pix(parts[0])
-        r1, r2 = _parse_two_pix_vals(parts[1])
-        d2 = (X - cx) ** 2 + (Y - cy) ** 2
-        return (d2 >= r1**2) & (d2 <= r2**2)
-    if shape == "ellipse":
-        cx, cy = _parse_pair_pix(parts[0])
-        a, b = _parse_two_pix_vals(parts[1])  # semi-axes in pix
-        # Require explicit rotation keyword assignment: pa=<angle> or theta_m=<angle>
-        if len(parts) != 3:
-            raise ValueError(
-                "ellipse requires angle specified as 'pa=<angle>' or 'theta_m=<angle>', "
-                "e.g., ellipse[[cx,cy],[a,b], theta_m=30deg]"
-            )
-        ang = _parse_angle_kv(parts[2])
-        xp, yp = _rotate_about(X, Y, cx, cy, -ang)
-        return ((xp - cx) / a) ** 2 + ((yp - cy) / b) ** 2 <= 1.0 + 1e-9
-    if shape == "poly":
-        pts = [_parse_pair_pix(p) for p in parts]
-        return _point_in_poly(X, Y, pts)
-    raise ValueError(f"Unsupported CRTF shape: {shape}")
 
 
 def _parse_angle_kv(token: str) -> float:
@@ -2211,16 +1780,31 @@ def _parse_angle_kv(token: str) -> float:
     return ang
 
 
-def _smart_split_pairs(inner: str) -> list[str]:
+def _split_outside_brackets(
+    text: str, *, opening: str = "[", closing: str = "]"
+) -> list[str]:
+    """Split a text at each comma that is not in brackets.
+
+    Parameters
+    ----------
+    text : str
+        Text such as ``"[1pix, 2pix], 3pix"``.
+    opening, closing : str
+        The characters that open and close a bracket.
+
+    Returns
+    -------
+    list[str]
+        The parts without spaces at their ends.
+    """
     parts: list[str] = []
     buf: list[str] = []
     depth = 0
-    for ch in inner:
-        if ch == "[":
+    for ch in text:
+        if ch in opening:
             depth += 1
-        elif ch == "]":
+        elif ch in closing:
             depth -= 1
-        # split only on top-level commas that separate arguments
         if ch == "," and depth == 0:
             parts.append("".join(buf).strip())
             buf = []
@@ -2240,18 +1824,224 @@ def _parse_pair_pix(pair_token: str) -> tuple[float, float]:
     return x, y
 
 
-def _parse_two_pix_vals(token: str) -> tuple[float, float]:
-    m = re.match(rf"^\s*\[\s*({_PIX_NUM})\s*,\s*({_PIX_NUM})\s*\]\s*$", token)
-    if not m:
-        raise ValueError(_format_pix_pair_error(token))
-    a = _parse_pix_val(m.group(1))
-    b = _parse_pix_val(m.group(2))
-    return a, b
-
-
 def _parse_angle(token: str) -> float:
     v, unit = _parse_units_val(token)
     return float(v) if unit == "rad" else math.radians(float(v))
+
+
+class _PlaneUnits(NamedTuple):
+    """Token parsers and tolerance for the shapes on one kind of (x, y) plane."""
+
+    parse_pair: Callable[[str], tuple[float, float]]
+    parse_value: Callable[[str], float]
+    # added to the squared distance limit, so that rounding keeps an edge pixel
+    tolerance: float
+
+
+_PIXEL_UNITS = _PlaneUnits(_parse_pair_pix, _parse_pix_val, 1e-9)
+_ANGULAR_UNITS = _PlaneUnits(_parse_pair_angular, _parse_angular_val, 1e-30)
+
+
+def _rasterize_shape_plane(
+    shape: str,
+    payload: str,
+    X: np.ndarray | da.Array,
+    Y: np.ndarray | da.Array,
+    units: _PlaneUnits,
+) -> np.ndarray | da.Array:
+    """Rasterize a CRTF shape on a plane of pixel indices or ``(l, m)`` offsets.
+
+    Parameters
+    ----------
+    shape : str
+        Lowercase shape name (``'box'``, ``'centerbox'``, etc.).
+    payload : str
+        Full shape payload starting with ``'[['``.
+    X, Y : numpy.ndarray or dask.array.Array
+        Coordinate grids of :func:`_build_coordinate_grids`.
+    units : _PlaneUnits
+        ``_PIXEL_UNITS`` for grids of pixel indices, ``_ANGULAR_UNITS`` for grids of
+        ``l`` and ``m`` in radians.
+
+    Returns
+    -------
+    numpy.ndarray or dask.array.Array
+        Boolean mask with the same shape as ``X`` and ``Y``.
+
+    Notes
+    -----
+    The rotation angle of ``rotbox`` and ``ellipse`` is in ``deg`` or ``rad`` for both
+    kinds of plane (see :func:`_parse_angle_kv`).
+    """
+    parts = _split_outside_brackets(_strip_brackets(payload).strip())
+    if shape == "box":
+        corners = units.parse_pair(parts[0]), units.parse_pair(parts[1])
+        return _between_corners(X, Y, *corners)
+    if shape == "poly":
+        return _point_in_poly(X, Y, [units.parse_pair(p) for p in parts])
+    if shape not in _SHAPES:
+        raise ValueError(f"Unsupported CRTF shape: {shape}")
+
+    center = units.parse_pair(parts[0])
+    if shape == "circle":
+        radius = units.parse_value(parts[1])
+        return _squared_distance(X, Y, center) <= radius**2 + units.tolerance
+    size = units.parse_pair(parts[1])
+    if shape == "annulus":
+        d2 = _squared_distance(X, Y, center)
+        return (d2 >= size[0] ** 2) & (d2 <= size[1] ** 2)
+    if shape == "centerbox":
+        return _in_centered_box(X, Y, center, size)
+    angle = _parse_shape_angle(shape, parts)
+    if shape == "rotbox":
+        return _in_centered_box(*_rotate_about(X, Y, *center, -angle), center, size)
+    return _in_ellipse(X, Y, center, size, angle, units.tolerance)
+
+
+def _rasterize_shape_world(
+    shape: str,
+    payload: str,
+    skycoord_grid: SkyCoord,
+) -> xr.DataArray:
+    """Rasterize a world-mode CRTF shape against a per-pixel ``SkyCoord`` grid.
+
+    Parameters
+    ----------
+    shape : str
+        Lowercase CRTF shape name (e.g. ``'circle'``, ``'box'``).
+    payload : str
+        The ``[[...]]`` shape payload with world-coordinate tokens.
+    skycoord_grid : astropy.coordinates.SkyCoord
+        2-D ``(n_l, n_m)`` sky-coordinate grid built from ``right_ascension``
+        and ``declination`` coords.
+
+    Returns
+    -------
+    xr.DataArray
+        2-D boolean mask with dims ``['l', 'm']``.  The ``_compose_line_mask``
+        helper broadcasts it to the full data shape via xarray dimension
+        alignment.
+
+    Notes
+    -----
+    ``circle`` and ``annulus`` use ``SkyCoord.separation``; all other shapes
+    use a ``SkyOffsetFrame`` centered on the shape's center (or polygon
+    centroid) for tangent-plane geometry.  No frame conversion is performed;
+    RA/Dec values are interpreted as-is in ICRS.
+    """
+    import astropy.units as u
+    from astropy.coordinates import SkyCoord, SkyOffsetFrame
+
+    if shape not in _SHAPES:
+        raise ValueError(f"Unsupported CRTF shape for world mode: {shape}")
+    parts = _split_outside_brackets(_strip_brackets(payload).strip())
+
+    # The points that define the shape: two corners, the vertices, or the center.
+    n_points = {"box": 2, "poly": len(parts)}.get(shape, 1)
+    points = np.array([_parse_world_pair(p) for p in parts[:n_points]])
+    center = SkyCoord(
+        ra=sum(points[:, 0]) / len(points) * u.rad,
+        dec=sum(points[:, 1]) / len(points) * u.rad,
+        frame="icrs",
+    )
+    if shape in ("circle", "annulus"):
+        separation = skycoord_grid.separation(center).rad
+        if shape == "circle":
+            mask = separation <= _parse_angular_val(parts[1]) + 1e-30
+        else:
+            inner, outer = _parse_pair_angular(parts[1])
+            mask = (separation >= inner) & (separation <= outer + 1e-30)
+        return xr.DataArray(mask, dims=["l", "m"])
+
+    offset_frame = SkyOffsetFrame(origin=center)
+
+    def _offsets(coordinates: SkyCoord) -> tuple[np.ndarray, np.ndarray]:
+        """Return the offsets from the center in radians, longitude in ``[-π, π]``."""
+        offsets = coordinates.transform_to(offset_frame)
+        return offsets.lon.rad, offsets.lat.rad
+
+    lon, lat = _offsets(skycoord_grid)
+    if shape in ("box", "poly"):
+        offset_points = _offsets(
+            SkyCoord(ra=points[:, 0] * u.rad, dec=points[:, 1] * u.rad, frame="icrs")
+        )
+        vertices = list(zip(*offset_points, strict=True))
+        if shape == "box":
+            mask = _between_corners(lon, lat, *vertices)
+        else:
+            mask = _point_in_poly(lon, lat, vertices)
+        return xr.DataArray(mask, dims=["l", "m"])
+
+    origin = (0.0, 0.0)
+    size = _parse_pair_angular(parts[1])
+    if shape == "centerbox":
+        mask = _in_centered_box(lon, lat, origin, size)
+    else:
+        angle = _parse_shape_angle(shape, parts)
+        if shape == "rotbox":
+            rotated = _rotate_about(lon, lat, *origin, -angle)
+            mask = _in_centered_box(*rotated, origin, size)
+        else:
+            mask = _in_ellipse(lon, lat, origin, size, angle, 1e-30)
+    return xr.DataArray(mask, dims=["l", "m"])
+
+
+def _parse_shape_angle(shape: str, parts: list[str]) -> float:
+    """Return the rotation angle of a ``rotbox`` or an ``ellipse`` in radians.
+
+    ``parts`` are the parts of the shape payload; the angle is the third one.
+    """
+    if len(parts) != 3:
+        raise ValueError(
+            f"{shape} requires angle specified as 'pa=<angle>' or 'theta_m=<angle>', "
+            f"e.g., {shape}[[cx,cy],[a,b], pa=30deg]"
+        )
+    return _parse_angle_kv(parts[2])
+
+
+def _squared_distance(
+    X: np.ndarray | da.Array, Y: np.ndarray | da.Array, center: tuple[float, float]
+) -> np.ndarray | da.Array:
+    """Return the squared distance of each point from ``center``."""
+    return (X - center[0]) ** 2 + (Y - center[1]) ** 2
+
+
+def _between_corners(
+    X: np.ndarray | da.Array,
+    Y: np.ndarray | da.Array,
+    corner_1: tuple[float, float],
+    corner_2: tuple[float, float],
+) -> np.ndarray | da.Array:
+    """Select the points of the box between two opposite corners, edges included."""
+    (x1, x2), (y1, y2) = (sorted(c) for c in zip(corner_1, corner_2, strict=True))
+    return (X >= x1) & (X <= x2) & (Y >= y1) & (Y <= y2)
+
+
+def _in_centered_box(
+    X: np.ndarray | da.Array,
+    Y: np.ndarray | da.Array,
+    center: tuple[float, float],
+    size: tuple[float, float],
+) -> np.ndarray | da.Array:
+    """Select the points of a box from its center and full size, edges included."""
+    return (np.abs(X - center[0]) <= size[0] / 2.0) & (
+        np.abs(Y - center[1]) <= size[1] / 2.0
+    )
+
+
+def _in_ellipse(
+    X: np.ndarray | da.Array,
+    Y: np.ndarray | da.Array,
+    center: tuple[float, float],
+    semi_axes: tuple[float, float],
+    angle_rad: float,
+    tolerance: float,
+) -> np.ndarray | da.Array:
+    """Select the points of an ellipse; its first axis is at ``angle_rad`` from +x."""
+    x, y = _rotate_about(X, Y, *center, -angle_rad)
+    return ((x - center[0]) / semi_axes[0]) ** 2 + (
+        (y - center[1]) / semi_axes[1]
+    ) ** 2 <= 1.0 + tolerance
 
 
 def _rotate_about(
@@ -2303,146 +2093,77 @@ def _coerce_return_kind(
     dask_chunks: tuple[int, ...] | None,
     creation: str | None = None,
 ) -> ArrayLike:
-    """Convert aligned mask to the requested return kind efficiently."""
-    # numpy ndarray of bool
-    if return_kind == "numpy":
-        if isinstance(mask, xr.DataArray):
-            arr = mask.data
-            if getattr(arr, "__module__", "").startswith("dask"):
-                return arr.astype(bool).compute()
-            return np.asarray(mask.values, dtype=bool)
-        if getattr(mask, "__module__", "").startswith("dask"):
-            return mask.astype(bool).compute()  # type: ignore[return-value]
-        return np.asarray(mask, dtype=bool)
+    """Convert an aligned mask to the requested return kind.
 
-    # dask array of bool
-    if return_kind == "dask":
-        if isinstance(mask, xr.DataArray):
-            arr = mask.data
-            if getattr(arr, "__module__", "").startswith("dask"):
-                return arr.astype(bool)
-            chunks = _infer_chunks_like(data, arr.shape, dask_chunks)
-            return da.from_array(np.asarray(arr, dtype=bool), chunks=chunks)
-        chunks = _infer_chunks_like(data, np.shape(mask), dask_chunks)
-        return da.from_array(np.asarray(mask, dtype=bool), chunks=chunks)
+    Parameters
+    ----------
+    mask : numpy.ndarray or xarray.DataArray
+        Boolean mask with the shape of ``data``.
+    data : numpy.ndarray or xarray.DataArray
+        Array that the mask belongs to.
+    return_kind : {"numpy", "dask", "dataarray-numpy", "dataarray-dask"}
+        Container and array type of the result.
+    dask_chunks : tuple[int, ...] or None
+        Chunks of a new Dask array; ``None`` takes the chunks of ``data`` (see
+        :func:`_infer_chunks_like`).
+    creation : str or None
+        Text that makes the mask again. A DataArray result has it in
+        ``attrs["creation"]``, with the attributes of ``mask``.
 
-    # xr.DataArray backed by NumPy
-    if return_kind == "dataarray-numpy":
-        if isinstance(mask, xr.DataArray):
-            arr = mask.data
-            if getattr(arr, "__module__", "").startswith("dask"):
-                arr = arr.astype(bool).compute()
-            da_out = xr.DataArray(
-                np.asarray(arr, dtype=bool),
-                dims=getattr(mask, "dims", getattr(data, "dims", ("x", "y"))),
-                coords=getattr(mask, "coords", getattr(data, "coords", None)),
-            )
-            if creation is not None:
-                da_out = da_out.assign_attrs(
-                    {**getattr(mask, "attrs", {}), "creation": creation}
-                )
-            return da_out
-        if getattr(mask, "__module__", "").startswith("dask"):
-            arr = mask.astype(bool).compute()
+    Returns
+    -------
+    numpy.ndarray, dask.array.Array or xarray.DataArray
+        The mask. A raw ``mask`` becomes a DataArray with the dims ``x`` and ``y``.
+    """
+    is_labeled = isinstance(mask, xr.DataArray)
+    array = mask.data if is_labeled else mask
+    if isinstance(array, da.Array):
+        if _want_dask(return_kind):
+            array = array.astype(bool)
         else:
-            arr = np.asarray(mask, dtype=bool)
-        dims = (
-            getattr(data, "dims", ("x", "y"))
-            if isinstance(data, xr.DataArray)
-            else ("x", "y")
-        )
-        coords = (
-            getattr(data, "coords", None) if isinstance(data, xr.DataArray) else None
-        )
-        da_out = xr.DataArray(arr, dims=dims, coords=coords)
-        if creation is not None:
-            da_out = da_out.assign_attrs({"creation": creation})
-        return da_out
-
-    # xr.DataArray backed by Dask (default)
-    if isinstance(mask, xr.DataArray):
-        arr = mask.data
-        if getattr(arr, "__module__", "").startswith("dask"):
-            da_out = mask.astype(bool)
-            if creation is not None:
-                da_out = da_out.assign_attrs(
-                    {**getattr(mask, "attrs", {}), "creation": creation}
-                )
-            return da_out
-        # numpy-backed xarray → wrap into dask with inferred chunks
-        chunks = _infer_chunks_like(data, mask.shape, dask_chunks)
-        darr = da.from_array(np.asarray(arr, dtype=bool), chunks=chunks)
-        da_out = xr.DataArray(darr, dims=mask.dims, coords=mask.coords)
-        if creation is not None:
-            da_out = da_out.assign_attrs(
-                {**getattr(mask, "attrs", {}), "creation": creation}
-            )
-        return da_out
-
-    # ndarray/dask → dask-backed DataArray
-    if getattr(mask, "__module__", "").startswith("dask"):
-        darr = mask.astype(bool)  # type: ignore[assignment]
+            array = array.astype(bool).compute()
     else:
-        chunks = _infer_chunks_like(data, np.shape(mask), dask_chunks)
-        darr = da.from_array(np.asarray(mask, dtype=bool), chunks=chunks)
-    dims = (
-        getattr(data, "dims", ("x", "y"))
-        if isinstance(data, xr.DataArray)
-        else ("x", "y")
-    )
-    coords = getattr(data, "coords", None) if isinstance(data, xr.DataArray) else None
-    da_out = xr.DataArray(darr, dims=dims, coords=coords)
-    if creation is not None:
-        da_out = da_out.assign_attrs({"creation": creation})
-    return da_out
+        array = np.asarray(array, dtype=bool)
+        if _want_dask(return_kind):
+            chunks = _infer_chunks_like(data, array.shape, dask_chunks)
+            array = da.from_array(array, chunks=chunks)
+    if return_kind in ("numpy", "dask"):
+        return array
+
+    if not is_labeled:
+        result = xr.DataArray(array, dims=("x", "y"))
+    elif isinstance(mask.data, da.Array) and _want_dask(return_kind):
+        # the mask has the requested form; it keeps its name and attributes
+        result = mask.astype(bool)
+    else:
+        result = xr.DataArray(array, dims=mask.dims, coords=mask.coords)
+    if creation is None:
+        return result
+    return result.assign_attrs({**getattr(mask, "attrs", {}), "creation": creation})
 
 
 def _infer_chunks_like(
     data: Any, shape: tuple[int, ...], dask_chunks: tuple[int, ...] | None
 ) -> tuple[int, ...]:
+    """Return the chunks for a Dask mask of ``shape``.
+
+    They are ``dask_chunks`` if given, or the chunks of ``data`` if it has one chunk
+    along each axis. Otherwise a 2-D mask gets chunks of approximately 256,000
+    elements, and a mask with more axes gets one chunk.
+    """
     if dask_chunks is not None:
         return dask_chunks
-    # try to mirror data's chunking
-    if isinstance(data, xr.DataArray) and hasattr(data.data, "chunks"):
-        try:
-            ch = tuple(
-                int(c)
-                for c in (
-                    sum(
-                        tuple(
-                            (t if isinstance(t, tuple) else (t,))
-                            for t in data.data.chunks
-                        ),
-                        (),
-                    )
-                )
-            )
-            if len(ch) == len(shape):
-                return ch
-        except Exception:
-            pass
-    if hasattr(data, "chunks"):
-        try:
-            ch = tuple(
-                int(c)
-                for c in (
-                    sum(
-                        tuple(
-                            (t if isinstance(t, tuple) else (t,)) for t in data.chunks
-                        ),
-                        (),
-                    )
-                )
-            )
-            if len(ch) == len(shape):
-                return ch
-        except Exception:
-            pass
-    # fallback heuristic: ~256k elements per chunk (2D only); else full shape
+    array = data.data if isinstance(data, xr.DataArray) else data
+    sizes = [
+        size
+        for axis_chunks in getattr(array, "chunks", None) or ()
+        for size in (axis_chunks if isinstance(axis_chunks, tuple) else (axis_chunks,))
+    ]
+    if len(sizes) == len(shape):
+        return tuple(int(size) for size in sizes)
     if len(shape) == 2:
         ny, nx = shape
-        tgt = max(1, int(256_000 // max(1, nx)))
-        return (min(ny, tgt), nx)
+        return (min(ny, max(1, 256_000 // max(1, nx))), nx)
     return shape
 
 
@@ -2453,49 +2174,29 @@ def _build_creation_for_expression(expr: str, env: Mapping[str, ArrayLike]) -> s
     Falls back to the original identifier when no creation is available.
     """
     try:
-        tree = ast.parse(expr, mode="eval")
-    except SyntaxError:  # pragma: no cover — unreachable via public API (parse
+        tree = _parse_mask_expr(expr)
+    except ValueError:
         # keep original text if it can't be parsed
         return expr
 
-    for node in ast.walk(tree):
-        if not isinstance(node, _ALLOWED_NODES):
-            return expr
-        if isinstance(node, ast.BoolOp):
-            # 'and'/'or' are not supported; keep original text
-            return expr
-
     def _emit(node: ast.AST) -> str:
-        if isinstance(node, ast.Expression):
-            return _emit(node.body)
         if isinstance(node, ast.Name):
-            value = env.get(node.id, None)
             # Prefer DataArray with a 'creation' attribute
-            if isinstance(value, xr.DataArray):
-                c = value.attrs.get("creation")
-                if isinstance(c, str) and c:
-                    return f"({c})"
-            # Fallback to the identifier
+            creation = getattr(env.get(node.id), "attrs", {}).get("creation")
+            if isinstance(creation, str) and creation:
+                return f"({creation})"
             return node.id
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, _ALLOWED_UNARY_OPS):
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert):
             return f"~({_emit(node.operand)})"
-        if isinstance(node, ast.BinOp) and isinstance(node.op, _ALLOWED_BIN_OPS):
-            op = (
-                "&"
-                if isinstance(node.op, ast.BitAnd)
-                else "|"
-                if isinstance(node.op, ast.BitOr)
-                else "^"
-            )
-            left = _emit(node.left)
-            right = _emit(node.right)
-            return f"({left}) {op} ({right})"
+        if isinstance(node, ast.BinOp) and type(node.op) in _BINARY_SYMBOLS:
+            symbol = _BINARY_SYMBOLS[type(node.op)]
+            return f"({_emit(node.left)}) {symbol} ({_emit(node.right)})"
         if isinstance(node, ast.Constant) and isinstance(node.value, bool):
-            return "True" if node.value else "False"
+            return str(node.value)
         # Unknown node → keep original textual expr
         return expr
 
-    return _emit(tree)
+    return _emit(tree.body)
 
 
 # ---------------------------------------------------------------------------
@@ -2515,11 +2216,9 @@ def combine_with_creation(
     Combine two boolean DataArrays with a bitwise op ('|', '&', '^') and attach a
     human-readable creation string derived from the inputs' provenance.
     """
-    if op not in {"|", "&", "^"}:
+    if op not in _BITWISE_FUNCTIONS:
         raise ValueError("op must be one of '|', '&', '^'")
-    L = a.astype(bool)
-    R = b.astype(bool)
-    combined = (L | R) if op == "|" else (L & R) if op == "&" else (L ^ R)
+    combined = _BITWISE_FUNCTIONS[op](a.astype(bool), b.astype(bool))
     c1 = a.attrs.get("creation") or (
         a.name if isinstance(a.name, str) and a.name else "mask_a"
     )

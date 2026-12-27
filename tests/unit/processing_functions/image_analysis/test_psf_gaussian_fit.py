@@ -2,8 +2,8 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.image_analysis.gaussian_math import SIG2FWHM
 from astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit import (
-    FWHM_factor,
     _max_sidelobe_after_gaussian_subtraction,
     extract_main_lobe,
     psf_gaussian_fit_core,
@@ -63,21 +63,25 @@ def create_test_xds(shape=(1, 1, 1, 51, 51), rm_coord=None):
 def test_psf_gaussian_fit_output_structure():
     """test fit_psf_gaussian fit gives expected output structure and values"""
     test_dataset = create_test_xds()
-    result = psf_gaussian_fit(test_dataset)
-    print(result)
+    psf_gaussian_fit(test_dataset)
+    print(test_dataset)
     # sigma = 0.2 -> fwhm = 2* sigma*sqrt(2*ln(2)) = 0.2*2.35482
     truth_values = [0.47096, 0.47096, 0.0]
-    assert "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION" in result
+    assert "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION" in test_dataset
     # The fit writes the parameters along a ``beam_params`` dimension and adds a
     # ``beam_params_label`` coordinate ("major", "minor", "pa") to the dataset.
-    assert "beam_params" in result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].dims
-    assert result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].sizes["beam_params"] == 3
-    params = result["beam_params_label"]
+    assert "beam_params" in test_dataset["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].dims
+    assert (
+        test_dataset["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].sizes["beam_params"] == 3
+    )
+    params = test_dataset["beam_params_label"]
     assert params.shape[-1] == 3
     # Check that the fitted widths (major, minor) are positive
-    assert np.all(result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[..., :-1] > 0)
+    assert np.all(
+        test_dataset["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[..., :-1] > 0
+    )
     assert np.allclose(
-        result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, :],
+        test_dataset["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, :],
         truth_values,
         rtol=1e-3,
         atol=5,
@@ -89,15 +93,28 @@ def test_psf_gaussian_fit_custom_window():
     test_dataset = create_test_xds(shape=(1, 1, 1, 15, 15))
     truth_values = [0.47096, 0.47096, 0.0]
     # result = psf_gaussian_fit(test_dataset, npix_window=[7, 7], sampling=[7, 7])
-    result = psf_gaussian_fit(test_dataset, npix_window=[15, 15], sampling=[9, 9])
-    params = result["beam_params_label"]
+    psf_gaussian_fit(test_dataset, npix_window=[15, 15], sampling=[9, 9])
+    params = test_dataset["beam_params_label"]
     assert params.shape == (3,)
-    assert np.all(result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[..., :-1] > 0)
+    assert np.all(
+        test_dataset["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[..., :-1] > 0
+    )
     assert np.allclose(
-        result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, :],
+        test_dataset["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, :],
         truth_values,
         rtol=1e-3,
         atol=5,
+    )
+
+
+def test_psf_gaussian_fit_returns_exact_fwhm():
+    """The fitted axes are 2 sqrt(2 ln 2) sigma; 2.355 sigma is 7.6e-5 larger."""
+    result = create_test_xds()
+    psf_gaussian_fit(result)
+    np.testing.assert_allclose(
+        result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].values[0, 0, 0, :2],
+        0.2 * 2.0 * np.sqrt(2.0 * np.log(2.0)),
+        rtol=1e-5,
     )
 
 
@@ -111,37 +128,37 @@ def test_invalid_npix_window_type():
 def test_negative_npix_window():
     """test npix_window value checking"""
     ds = create_test_xds()
-    with pytest.raises((ValueError, AssertionError)):
+    with pytest.raises(ValueError):
         psf_gaussian_fit(ds, npix_window=[-5, 9])
 
 
 def test_single_value_npix_window():
     """test single value npix_window"""
     ds = create_test_xds()
-    with pytest.raises((TypeError, AssertionError)):
+    with pytest.raises(TypeError):
         psf_gaussian_fit(ds, npix_window=7)
 
 
 def test_non_integer_npix_window():
     """test non-integer npix_window"""
     ds = create_test_xds()
-    with pytest.raises((TypeError, AssertionError)):
+    with pytest.raises(TypeError):
         psf_gaussian_fit(ds, npix_window=[5.5, 9])
 
 
 def test_even_npix_window():
     """npix_window must be odd so the window stays centered on the peak"""
     ds = create_test_xds()
-    with pytest.raises((ValueError, AssertionError)):
+    with pytest.raises(ValueError):
         psf_gaussian_fit(ds, npix_window=[40, 40])
-    with pytest.raises((ValueError, AssertionError)):
+    with pytest.raises(ValueError):
         psf_gaussian_fit(ds, npix_window=[41, 40])
 
 
 def test_zero_sampling():
     """test sampling value checking"""
     ds = create_test_xds()
-    with pytest.raises((ValueError, AssertionError)):
+    with pytest.raises(ValueError):
         psf_gaussian_fit(ds, sampling=[0, 9])
 
 
@@ -155,14 +172,14 @@ def test_single_point_sampling():
 def test_single_value_sampling():
     """test single value sampling"""
     ds = create_test_xds()
-    with pytest.raises((TypeError, AssertionError)):
+    with pytest.raises(TypeError):
         psf_gaussian_fit(ds, sampling=5)
 
 
 def test_non_integer_sampling():
     """test non-integer sampling"""
     ds = create_test_xds()
-    with pytest.raises((TypeError, AssertionError)):
+    with pytest.raises(TypeError):
         psf_gaussian_fit(ds, sampling=[5.5, 9])
 
 
@@ -170,7 +187,7 @@ def test_invalid_cutoff():
     """test invalid cutoff value"""
     ds = create_test_xds()
     # Negative cutoff may not make sense
-    with pytest.raises((ValueError, AssertionError)):
+    with pytest.raises(ValueError):
         psf_gaussian_fit(ds, cutoff=-0.1)
 
 
@@ -186,19 +203,19 @@ def test_all_nan_input():
     """test all NaN input data"""
     ds = create_test_xds()
     ds["POINT_SPREAD_FUNCTION"].data[:] = np.nan
-    result = psf_gaussian_fit(ds)
-    assert np.all(np.isnan(result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].values))
+    psf_gaussian_fit(ds)
+    assert np.all(np.isnan(ds["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].values))
 
 
 def test_all_zero_input():
     """test all zero input data"""
     ds = create_test_xds()
     ds["POINT_SPREAD_FUNCTION"].data[:] = 0
-    result = psf_gaussian_fit(ds)
+    psf_gaussian_fit(ds)
     # Depending on implementation, may be all zeros or NaNs
     assert np.all(
-        (result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data == 0)
-        | np.isnan(result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data)
+        (ds["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data == 0)
+        | np.isnan(ds["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data)
     )
 
 
@@ -219,10 +236,10 @@ def test_no_m_coordinate():
 def test_oversampling():
     """test oversampling case"""
     ds = create_test_xds(shape=(1, 1, 1, 100, 100))
-    result = psf_gaussian_fit(ds, npix_window=[41, 41], sampling=[51, 51])
+    psf_gaussian_fit(ds, npix_window=[41, 41], sampling=[51, 51])
     truth_values = [0.47096, 0.47096, 0.0]
     assert np.allclose(
-        result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, :],
+        ds["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, :],
         truth_values,
         rtol=1e-3,
         atol=5,
@@ -279,9 +296,9 @@ def test_psf_gaussian_fit_orientation():
         plt.tight_layout()
         # plt.show(block=True)
         plt.show(block=False)
-        result = psf_gaussian_fit(ds, npix_window=(21, 21), sampling=(55, 55))
+        psf_gaussian_fit(ds, npix_window=(21, 21), sampling=(55, 55))
         measured_angle = -np.rad2deg(
-            float(result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, 2])
+            float(ds["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, 2])
         )
         # Allow for 180-degree ambiguity and some tolerance
         measured_angle -= 90
@@ -334,15 +351,37 @@ def test_psf_gaussian_fit_core_threaded_matches_serial():
     threaded = psf_gaussian_fit_core(
         data.copy(), blc, trc, sampling, cutoff, delta, processing_function_threads=4
     )
-    auto = psf_gaussian_fit_core(
+    below_one = psf_gaussian_fit_core(
         data.copy(), blc, trc, sampling, cutoff, delta, processing_function_threads=0
     )
 
     assert serial.shape == (2, 3, 2, 3)
     np.testing.assert_allclose(threaded, serial, rtol=0, atol=0)
-    np.testing.assert_allclose(auto, serial, rtol=0, atol=0)
+    np.testing.assert_allclose(below_one, serial, rtol=0, atol=0)
     # Every slice should have produced positive widths.
     assert np.all(serial[..., :2] > 0)
+
+
+def test_psf_gaussian_fit_core_below_one_runs_on_the_calling_thread(monkeypatch):
+    """A count below 1 fits every slice on the calling thread, without a pool."""
+    data, x, y = _make_multi_slice_cube(shape=(1, 2, 1, 61, 61))
+    delta = np.array([np.abs(x[1] - x[0]), np.abs(y[1] - y[0])])
+    monkeypatch.setattr(
+        "astroviper.processing_functions.image_analysis."
+        "point_spread_function_gaussian_fit.ThreadPoolExecutor",
+        lambda *args, **kwargs: pytest.fail("a count below 1 started a thread pool"),
+    )
+    for count in (0, -1):
+        result = psf_gaussian_fit_core(
+            data.copy(),
+            np.array([10, 10]),
+            np.array([50, 50]),
+            np.array([31, 31]),
+            0.1,
+            delta,
+            processing_function_threads=count,
+        )
+        assert np.all(result[..., :2] > 0)
 
 
 def test_psf_gaussian_fit_core_processing_function_threads_exceeds_tasks():
@@ -404,7 +443,7 @@ def test_psf_gaussian_fit_core_uses_resampled_interval_scale():
         interpolation_method="splinef2d",
     )
 
-    expected_fwhm = sigma_pixels * delta[0] * FWHM_factor
+    expected_fwhm = sigma_pixels * delta[0] * SIG2FWHM
     np.testing.assert_allclose(
         result[0, 0, 0, :2], expected_fwhm, rtol=2.0e-3, atol=0.0
     )
@@ -545,7 +584,7 @@ def test_extract_main_lobe_per_slice_independent():
 
 
 def test_extract_main_lobe_uses_largest_absolute_sidelobe():
-    """A negative sidelobe controls the minor-cycle safety threshold."""
+    """A negative sidelobe controls the model update safety threshold."""
     data = np.zeros((1, 1, 1, 9, 9), dtype=np.float64)
     data[0, 0, 0, 4, 4] = 1.0
     data[0, 0, 0, 1, 1] = 0.2
@@ -564,7 +603,7 @@ def test_gaussian_subtraction_removes_main_beam_before_sidelobe_measurement():
     psf = np.exp(-0.5 * (l_grid**2 + m_grid**2) / sigma**2)
     psf[5, 5] += 0.25
     data = psf[None, None, None, ...]
-    beam = np.array([[[[sigma * FWHM_factor, sigma * FWHM_factor, 0.0]]]])
+    beam = np.array([[[[sigma * SIG2FWHM, sigma * SIG2FWHM, 0.0]]]])
 
     result = _max_sidelobe_after_gaussian_subtraction(
         data,
@@ -575,12 +614,62 @@ def test_gaussian_subtraction_removes_main_beam_before_sidelobe_measurement():
     np.testing.assert_allclose(result, [[[0.25]]], atol=1e-12)
 
 
+def test_gaussian_subtraction_removes_gaussian_of_given_fwhm():
+    """A beam given as FWHM, as the casa fit gives it, removes its Gaussian."""
+    fwhm = 9.0
+    offsets = np.arange(51) - 25
+    # half maximum at fwhm / 2 from the peak
+    psf = 2.0 ** (-4.0 * (offsets[:, None] ** 2 + offsets[None, :] ** 2) / fwhm**2)
+
+    result = _max_sidelobe_after_gaussian_subtraction(
+        psf[None, None, None],
+        np.array([[[[fwhm, fwhm, 0.0]]]]),
+        np.array([1.0, 1.0]),
+    )
+
+    np.testing.assert_allclose(result, [[[0.0]]], atol=1e-12)
+
+
+@pytest.mark.parametrize("pa", [0.0, 0.35, np.pi / 4, np.pi / 2, 2.225])
+@pytest.mark.parametrize("cell", [(-1.0, 1.0), (-1.0, 1.7)])
+@pytest.mark.parametrize("sidelobe", [0.0, 0.2, -0.2])
+def test_gaussian_subtraction_respects_elliptical_beam_pa(pa, cell, sidelobe):
+    """An angular ellipse leaves only the independently added sidelobe."""
+    # Construct the PSF from its angular covariance, independently of the
+    # production Gaussian projections and restoration kernel. The fitted PA
+    # convention places the major axis along (sin(pa), -cos(pa)).
+    major_direction = np.array([np.sin(pa), -np.cos(pa)])
+    minor_direction = np.array([np.cos(pa), np.sin(pa)])
+    sigma_major, sigma_minor = 5.0, 2.5
+    covariance = sigma_major**2 * np.outer(
+        major_direction, major_direction
+    ) + sigma_minor**2 * np.outer(minor_direction, minor_direction)
+    l_grid, m_grid = np.meshgrid(
+        (np.arange(121) - 60) * abs(cell[0]),
+        (np.arange(101) - 50) * abs(cell[1]),
+        indexing="ij",
+    )
+    offsets = np.stack([l_grid, m_grid], axis=-1)
+    exponent = np.einsum(
+        "...i,ij,...j->...", offsets, np.linalg.inv(covariance), offsets
+    )
+    psf = np.exp(-0.5 * exponent)
+    psf[5, 5] += sidelobe
+    beam = np.array([[[[sigma_major * SIG2FWHM, sigma_minor * SIG2FWHM, pa]]]])
+
+    result = _max_sidelobe_after_gaussian_subtraction(
+        psf[None, None, None], beam, np.asarray(cell)
+    )
+
+    np.testing.assert_allclose(result, [[[abs(sidelobe)]]], rtol=0, atol=1e-12)
+
+
 def test_gaussian_subtraction_keeps_negative_sidelobe_magnitude():
     """CASA-style sidelobes include the magnitude of the PSF minimum."""
     data = np.zeros((1, 1, 1, 21, 21), dtype=np.float64)
     data[0, 0, 0, 10, 10] = 1.0
     data[0, 0, 0, 2, 2] = -0.4
-    beam = np.array([[[[FWHM_factor, FWHM_factor, 0.0]]]])
+    beam = np.array([[[[SIG2FWHM, SIG2FWHM, 0.0]]]])
 
     result = _max_sidelobe_after_gaussian_subtraction(
         data,
@@ -589,6 +678,113 @@ def test_gaussian_subtraction_keeps_negative_sidelobe_magnitude():
     )
 
     np.testing.assert_allclose(result, [[[0.4]]])
+
+
+def _max_sidelobe_reference(psf_image, ellipse_params, delta, fallback):
+    """The sidelobe measurement written with meshgrids and whole-plane
+    expressions, as before it was done in place: the in-place version must
+    give the same numbers bit for bit."""
+    output = np.zeros(psf_image.shape[:3], dtype=np.float64)
+    for index in np.ndindex(psf_image.shape[:3]):
+        psf_2d = psf_image[index]
+        finite = np.isfinite(psf_2d)
+        beam = ellipse_params[index]
+        valid_beam = np.all(np.isfinite(beam)) and np.all(beam[:2] > 0.0)
+        finite_psf = np.where(finite, psf_2d, 0.0)
+        peak_l, peak_m = np.unravel_index(np.argmax(finite_psf), psf_2d.shape)
+        peak = finite_psf[peak_l, peak_m]
+        if not np.any(finite) or not valid_beam or peak <= 0.0:
+            output[index] = fallback[index]
+            continue
+        l_grid, m_grid = np.meshgrid(
+            (np.arange(psf_2d.shape[0]) - peak_l) * abs(delta[0]),
+            (np.arange(psf_2d.shape[1]) - peak_m) * abs(delta[1]),
+            indexing="ij",
+        )
+        theta = 0.5 * np.pi - beam[2]
+        major = l_grid * np.cos(theta) - m_grid * np.sin(theta)
+        minor = l_grid * np.sin(theta) + m_grid * np.cos(theta)
+        fitted = peak * np.exp(
+            -0.5
+            * (
+                (major / (beam[0] / SIG2FWHM)) ** 2
+                + (minor / (beam[1] / SIG2FWHM)) ** 2
+            )
+        )
+        delobed_maximum = np.max(np.where(finite, psf_2d - fitted, -np.inf))
+        original_minimum = np.min(np.where(finite, psf_2d, np.inf))
+        output[index] = max(abs(original_minimum), abs(delobed_maximum))
+    return output
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_gaussian_subtraction_matches_whole_plane_formula(dtype):
+    """Bitwise the same as the whole-plane formula, slice by slice, with
+    non-finite pixels, a zero slice and an invalid beam falling back."""
+    rng = np.random.default_rng(7)
+    n_l, n_m = 61, 47
+    l_grid, m_grid = np.meshgrid(
+        np.arange(n_l) - 30.3, np.arange(n_m) - 22.6, indexing="ij"
+    )
+    psf = np.empty((1, 3, 2, n_l, n_m), dtype=dtype)
+    beam = np.empty((1, 3, 2, 3))
+    for index in np.ndindex(psf.shape[:3]):
+        sigma_l, sigma_m = rng.uniform(2.0, 6.0, size=2)
+        psf[index] = np.exp(
+            -0.5 * ((l_grid / sigma_l) ** 2 + (m_grid / sigma_m) ** 2)
+        ) + 0.05 * rng.standard_normal((n_l, n_m))
+        beam[index] = [
+            SIG2FWHM * max(sigma_l, sigma_m) * 0.05,
+            SIG2FWHM * min(sigma_l, sigma_m) * 0.05,
+            rng.uniform(-np.pi, np.pi),
+        ]
+    psf[0, 0, 1, 3, 4] = np.nan
+    psf[0, 0, 1, 50, 9] = np.inf
+    psf[0, 1, 0, 20:25, 30] = -np.inf
+    psf[0, 1, 1] = 0.0  # no positive peak: fallback
+    beam[0, 2, 0, 0] = np.nan  # invalid beam: fallback
+    delta = np.array([-0.05, 0.07])
+    fallback = rng.uniform(0.1, 0.2, size=psf.shape[:3])
+
+    result = _max_sidelobe_after_gaussian_subtraction(
+        psf, beam, delta, fallback=fallback
+    )
+
+    np.testing.assert_array_equal(
+        result, _max_sidelobe_reference(psf, beam, delta, fallback)
+    )
+    assert result[0, 1, 1] == fallback[0, 1, 1]
+    assert result[0, 2, 0] == fallback[0, 2, 0]
+
+
+def test_gaussian_subtraction_peak_memory():
+    """The sidelobe measurement holds two planes and a mask at its peak,
+    whether or not NumPy reuses the temporaries of chained expressions (the
+    whole-plane formula held eight planes, nine without that reuse)."""
+    import tracemalloc
+
+    n = 600
+    plane_bytes = n * n * 8
+    psf = np.zeros((1, 1, 2, n, n))
+    axis = np.arange(n) - n // 2
+    psf[..., :, :] = np.exp(-0.5 * (axis[:, None] ** 2 + axis[None, :] ** 2) / 9.0)
+    psf[0, 0, 1, 0, 0] = np.nan
+    beam = np.tile([3.0 * SIG2FWHM, 3.0 * SIG2FWHM, 0.0], (1, 1, 2, 1))
+
+    # Leave tracing that someone else started (e.g. pytest -X tracemalloc) on.
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    try:
+        before, _ = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        _max_sidelobe_after_gaussian_subtraction(psf, beam, np.array([1.0, 1.0]))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+    assert (peak - before) / plane_bytes < 2.5, (peak - before) / plane_bytes
 
 
 def test_psf_gaussian_fit_core_per_slice_boxes():
@@ -610,9 +806,9 @@ def test_psf_gaussian_fit_core_per_slice_boxes():
     assert result.shape == (1, 2, 1, 3)
     # Wider input Gaussian -> larger fitted major axis.
     assert result[0, 1, 0, 0] > result[0, 0, 0, 0]
-    # Each slice is recovered close to its analytic FWHM (sigma * FWHM_factor).
-    assert np.isclose(result[0, 0, 0, 0], 0.1 * FWHM_factor, rtol=0.15)
-    assert np.isclose(result[0, 1, 0, 0], 0.3 * FWHM_factor, rtol=0.15)
+    # Each slice is recovered close to its analytic FWHM (sigma * SIG2FWHM).
+    assert np.isclose(result[0, 0, 0, 0], 0.1 * SIG2FWHM, rtol=0.15)
+    assert np.isclose(result[0, 1, 0, 0], 0.3 * SIG2FWHM, rtol=0.15)
 
 
 def test_psf_gaussian_fit_core_broadcasts_single_box():
@@ -659,3 +855,72 @@ def test_psf_gaussian_fit_core_broadcasts_single_box():
 #     expected_mod = (angle_deg + 180) % 180
 #     print(f"angle_deg={angle_deg}, measured_angle={np.rad2deg(measured_angle)}")
 #     assert np.isclose(angle_mod, expected_mod, atol=10)
+
+
+@pytest.mark.parametrize("pa", [0.0, 0.35, 1.429, -1.491, 2.4])
+@pytest.mark.parametrize("cell", [(1.0, 1.0), (1.0, 1.7)])
+@pytest.mark.parametrize("sampling", [(55, 55), (47, 63), (54, 64)])
+def test_rotated_beam_preserves_angular_geometry(pa, cell, sampling):
+    """Known angular ellipses survive rectangular support and resampling.
+
+    Construct the truth directly in angular coordinates, independently of the
+    fitter and restoration kernel. Check position angle as well as both widths;
+    beam area alone can conceal the anisotropic coordinate-conversion defect.
+    """
+    major, minor = 12.291, 6.902
+    scale = 1.0e-6
+    l = (np.arange(81) - 40) * cell[0] * scale
+    m = (np.arange(81) - 40) * cell[1] * scale
+    along = np.sin(pa) * l[:, None] - np.cos(pa) * m[None, :]
+    across = np.cos(pa) * l[:, None] + np.sin(pa) * m[None, :]
+    psf = np.exp(
+        -4.0
+        * np.log(2.0)
+        * ((along / (major * scale)) ** 2 + (across / (minor * scale)) ** 2)
+    )
+    ds = xr.Dataset(
+        {
+            "POINT_SPREAD_FUNCTION": (
+                ("time", "frequency", "polarization", "l", "m"),
+                psf[None, None, None],
+            )
+        },
+        coords={
+            "time": [0.0],
+            "frequency": [1.0],
+            "polarization": ["I"],
+            "l": -l,
+            "m": m,
+        },
+    )
+    from astroviper.utils.data_group_tools import modify_data_groups_xds
+
+    modify_data_groups_xds(
+        ds,
+        "image",
+        {"point_spread_function": "POINT_SPREAD_FUNCTION"},
+        description="Known angular Gaussian for beam geometry regression.",
+    )
+    psf_gaussian_fit(ds, sampling=sampling)
+    beam = ds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values.ravel()
+    np.testing.assert_allclose(beam[:2] / scale, [major, minor], rtol=5e-3)
+    angle_error = (beam[2] - pa + np.pi / 2) % np.pi - np.pi / 2
+    assert abs(angle_error) < 5e-3
+
+
+@pytest.mark.parametrize(
+    "success, parameters", [(False, [2.0, 1.0, 0.0]), (True, [np.nan, 1.0, 0.0])]
+)
+def test_failed_optimizer_preserves_nan_beam(monkeypatch, success, parameters):
+    """Unusable fits must not enter the covariance eigensolver."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit.optimize.minimize",
+        lambda *args, **kwargs: SimpleNamespace(
+            success=success, x=np.array(parameters)
+        ),
+    )
+    result = create_test_xds()
+    psf_gaussian_fit(result)
+    assert np.all(np.isnan(result.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION))

@@ -49,7 +49,6 @@ def create_prolate_spheroidal_kernel(oversampling, support, n_uv):
     kernel_points_1D = kernel_points_1D / support_center
 
     _, kernel_1D = prolate_spheroidal_function(kernel_points_1D)
-    # kernel_1D /= np.sum(np.real(kernel_1D[oversampling_center,:]))
 
     if (oversampling % 2) == 0:
         kernel = np.zeros(
@@ -64,9 +63,6 @@ def create_prolate_spheroidal_kernel(oversampling, support, n_uv):
         for y in range(oversampling):
             kernel[x, y, :, :] = np.outer(kernel_1D[x, :], kernel_1D[y, :])
 
-    # norm = np.sum(np.real(kernel))
-    # kernel /= norm
-
     # Gridding correction function (applied after dirty image is created)
     kernel_image_points_1D_u = np.abs(2.0 * coordinates(n_uv[0]))
     kernel_image_1D_u = prolate_spheroidal_function(kernel_image_points_1D_u)[0]
@@ -75,8 +71,6 @@ def create_prolate_spheroidal_kernel(oversampling, support, n_uv):
     kernel_image_1D_v = prolate_spheroidal_function(kernel_image_points_1D_v)[0]
 
     kernel_image = np.outer(kernel_image_1D_u, kernel_image_1D_v)
-    # kernel_image[kernel_image > 0.0] = kernel_image.max() / kernel_image[kernel_image > 0.0]
-    # kernel_image =  kernel_image/kernel_image.max()
 
     return kernel, kernel_image
 
@@ -92,6 +86,21 @@ def create_prolate_spheroidal_correcting_image_1D(n_lm_padded):
 
 
 def create_prolate_spheroidal_kernel_1D(oversampling, support):
+    """The half kernel table of the prolate spheroidal gridding kernel.
+
+    Entry ``k`` is the kernel ``k / oversampling`` uv cells from its centre,
+    out to ``support // 2`` cells, followed by one cell of zeros. The function
+    is Schwab's rational approximation of the ``m = 6``, ``alpha = 1``
+    spheroidal function, which spans 6 cells, 7 grid points: another
+    ``support`` would stretch that function over a width it was not
+    optimised for and break the image plane correction that goes with it, so
+    it is refused.
+    """
+    from astroviper.processing_functions.imaging.config_check.gridding import (
+        check_casa_support,
+    )
+
+    check_casa_support(support)
     support_center = support // 2
     u = np.arange(oversampling * (support_center)) / (support_center * oversampling)
 

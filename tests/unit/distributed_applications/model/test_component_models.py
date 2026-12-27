@@ -21,6 +21,7 @@ from astroviper.distributed_applications.model import (  # noqa: E402
     make_gauss2d,
     make_pt_sources,
 )
+from tests.utils.traced_memory import traced_memory  # noqa: E402
 
 
 def _base_grid(
@@ -639,6 +640,34 @@ class TestNearestOutOfRangePolicies(unittest.TestCase):
                 coords, np.array([-1.0, 3.0]), out_of_range="error"
             )
 
+    def test_error_policy_accepts_targets_in_range(self):
+        """The edges of the grid are in range; a decreasing axis is also accepted."""
+        for coords, expected in (
+            ([0.0, 1.0, 2.0], [0, 1, 2]),
+            ([2.0, 1.0, 0.0], [2, 1, 0]),
+        ):
+            idx, valid = cm._nearest_indices_1d(
+                np.array(coords),
+                np.array([0.0, 1.2, 2.0]),
+                out_of_range="error",
+                return_valid_mask=True,
+            )
+            np.testing.assert_array_equal(idx, expected)
+            self.assertTrue(valid.all())
+
+    def test_error_policy_places_sources_in_range(self):
+        """The policy refuses only the call that has a source off the grid."""
+        x, y = np.arange(4.0), np.arange(3.0)
+        grid = xr.DataArray(np.zeros((4, 3)), coords={"x": x, "y": y}, dims=("x", "y"))
+        out = cm.make_pt_sources(
+            grid, [1.5, 2.0], [3.0, 1.0], [0.0, 2.0], out_of_range="error"
+        )
+        expected = np.zeros((4, 3))
+        expected[3, 0], expected[1, 2] = 1.5, 2.0
+        np.testing.assert_array_equal(out, expected)
+        with self.assertRaisesRegex(ValueError, "outside the coordinate range"):
+            cm.make_pt_sources(grid, [1.0], [3.4], [0.0], out_of_range="error")
+
     def test_ignore_returns_mask(self):
         coords = np.array([0.0, 1.0, 2.0])
         idx, valid = cm._nearest_indices_1d(
@@ -849,3 +878,24 @@ class TestMakePtSourcesEarlyExit(unittest.TestCase):
             np.array_equal(out.values, base.values),
             "early-exit: result must equal the unmodified base when all sources are OOR",
         )
+
+
+class TestMemory(unittest.TestCase):
+    """Memory of a model, in planes of the grid."""
+
+    def test_no_model_makes_more_planes_than_it_needs(self):
+        """The rotated coordinates and their squares are four planes, the result is one."""
+        x, y = np.arange(500.0), np.arange(520.0)
+        grid = xr.DataArray(
+            np.zeros((x.size, y.size)), coords={"x": x, "y": y}, dims=("x", "y")
+        )
+        ellipse = dict(a=40.0, b=20.0, theta=0.4, x0=200.0, y0=300.0)
+        for name, budget, model in (
+            ("disk", 5.5, lambda: cm.make_disk(grid, height=1.0, **ellipse)),
+            ("Gaussian", 5.5, lambda: cm.make_gauss2d(grid, peak=1.0, **ellipse)),
+            ("points", 2.5, lambda: cm.make_pt_sources(grid, x[:50], x[:50], y[:50])),
+        ):
+            with self.subTest(name):
+                peak, held = traced_memory(model)
+                self.assertLess(peak / grid.nbytes, budget)
+                self.assertLess(held / grid.nbytes, 0.25)

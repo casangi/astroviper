@@ -1,137 +1,73 @@
-# file: src/astroviper/distributed/image_analysis/multi_gaussian2d_fit.py
 # 2D gaussian fitter
 # Dave Mehringer
 
 from __future__ import annotations
 
+import inspect
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import dask.array as da
 import numpy as np
 import xarray as xr
-from scipy.optimize import curve_fit
+from scipy.linalg import qr
+from scipy.optimize import least_squares
 
-from astroviper.utils._gaussian_math import FWHM2SIG as _FWHM2SIG
-from astroviper.utils._gaussian_math import SIG2FWHM as _SIG2FWHM
-from astroviper.utils._gaussian_math import fwhm_from_sigma as _fwhm_from_sigma
-from astroviper.utils._gaussian_math import sigma_from_fwhm as _sigma_from_fwhm
-from astroviper.utils._gaussian_math import theta_math_to_pa as _theta_math_to_pa
-from astroviper.utils._gaussian_math import theta_pa_to_math as _theta_pa_to_math
+from astroviper.processing_functions.image_analysis.find_gaussians import (
+    find_gaussians,
+)
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    SIG2FWHM as _SIG2FWHM,
+)
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    fwhm_from_sigma as _fwhm_from_sigma,
+)
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    gaussian_2d,
+    scale_gaussian,
+)
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    sigma_from_fwhm as _sigma_from_fwhm,
+)
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    theta_math_to_pa as _theta_math_to_pa,
+)
+from astroviper.processing_functions.image_analysis.gaussian_math import (
+    theta_pa_to_math as _theta_pa_to_math,
+)
 
 Number = int | float
 ArrayOrDA = np.ndarray | da.Array | xr.DataArray
 MaskSpec = np.ndarray | da.Array | xr.DataArray | str | Path
-
-# ----------------------- Core Gaussian pieces -----------------------
-
-
-def _gauss2d_component(
-    X: np.ndarray,
-    Y: np.ndarray,
-    amp: float,
-    x0: float,
-    y0: float,
-    sx: float,
-    sy: float,
-    th: float,
-) -> np.ndarray:
-    """
-    Evaluate one rotated elliptical Gaussian component on a 2-D grid.
-
-    Parameters
-    ----------
-    X : np.ndarray
-        Two-dimensional array of x-coordinate values for the evaluation grid.
-    Y : np.ndarray
-        Two-dimensional array of y-coordinate values for the evaluation grid.
-    amp : float
-        Peak amplitude of the Gaussian component above the shared offset.
-    x0 : float
-        Component center along the x axis, in the same coordinate system as ``X``.
-    y0 : float
-        Component center along the y axis, in the same coordinate system as ``Y``.
-    sx : float
-        Gaussian sigma along the intrinsic x-like principal axis. Must be positive.
-    sy : float
-        Gaussian sigma along the intrinsic y-like principal axis. Must be positive.
-    th : float
-        Rotation angle in radians, interpreted in the internal math convention
-        from +x toward +y.
-
-    Returns
-    -------
-    np.ndarray
-        Array with the same shape as ``X`` and ``Y`` containing the component value
-        at each grid position.
-
-    Notes
-    -----
-    The function does not add a constant background term. ``X`` and ``Y`` are
-    assumed to be shape-compatible 2-D grids representing an astronomy image plane
-    with x treated as the horizontal/image-column axis and y as the vertical/image-row
-    axis.
-    """
-    ct, st = np.cos(th), np.sin(th)
-    x = X - x0
-    y = Y - y0
-    a = (ct**2) / (2 * sx**2) + (st**2) / (2 * sy**2)
-    b = st * ct * (1.0 / (2 * sy**2) - 1.0 / (2 * sx**2))
-    c = (st**2) / (2 * sx**2) + (ct**2) / (2 * sy**2)
-    return amp * np.exp(-(a * x**2 + 2 * b * x * y + c * y**2))
+InitialGuesses = np.ndarray | Sequence[dict[str, Number]] | dict[str, Any] | None
+Bounds = dict[str, tuple[float, float] | Sequence[tuple[float, float]]] | None
 
 
 # ----------------------- Parameter packing helpers -----------------------
 
 
-def _pack_params(
-    offset: float,
-    amps: np.ndarray,
-    x0: np.ndarray,
-    y0: np.ndarray,
-    sx: np.ndarray,
-    sy: np.ndarray,
-    th: np.ndarray,
-) -> np.ndarray:
+def _pack_params(offset: float, components: np.ndarray) -> np.ndarray:
     """
-    Pack shared and per-component Gaussian parameters into the optimizer layout.
+    Pack the shared offset and the component table into the optimizer layout.
 
     Parameters
     ----------
     offset : float
         Shared constant background term for the full model.
-    amps : np.ndarray
-        Per-component amplitudes.
-    x0 : np.ndarray
-        Per-component x centers.
-    y0 : np.ndarray
-        Per-component y centers.
-    sx : np.ndarray
-        Per-component sigma values along the intrinsic x-like principal axis.
-    sy : np.ndarray
-        Per-component sigma values along the intrinsic y-like principal axis.
-    th : np.ndarray
-        Per-component rotation angles in radians.
+    components : np.ndarray
+        Table with one row ``[amp, x0, y0, sx, sy, th]`` for each component.
 
     Returns
     -------
     np.ndarray
         One-dimensional parameter vector with layout
         ``[offset, amp1, x01, y01, sx1, sy1, th1, ..., ampN, x0N, y0N, sxN, syN, thN]``.
-
-    Notes
-    -----
-    All per-component arrays are assumed to have the same length ``N`` and already
-    use the internal x-before-y parameter convention.
     """
-    n = int(amps.size)
-    out = [offset]
-    for i in range(n):
-        out.extend([amps[i], x0[i], y0[i], sx[i], sy[i], th[i]])
-    return np.asarray(out, dtype=float)
+    return np.concatenate(([offset], np.ravel(components)))
 
 
 def _unpack_params(
@@ -160,18 +96,16 @@ def _unpack_params(
     -----
     The function assumes ``params`` contains exactly ``1 + 6 * n`` numeric values.
     """
-    offset = float(params[0])
-    comps = np.asarray(params[1:], dtype=float).reshape(n, 6)
-    amps = comps[:, 0]
-    x0 = comps[:, 1]
-    y0 = comps[:, 2]
-    sx = comps[:, 3]
-    sy = comps[:, 4]
-    th = comps[:, 5]
-    return offset, amps, x0, y0, sx, sy, th
+    components = np.asarray(params[1:], dtype=float).reshape(n, 6)
+    return float(params[0]), *components.T
 
 
 # ----------------------- Multi-Gaussian model -----------------------
+
+
+def _wrap_axis_angle(theta):
+    """Return the angle in ``[-pi/2, pi/2)`` that gives the same axis as ``theta``."""
+    return (theta + np.pi / 2) % np.pi - np.pi / 2
 
 
 def _multi_gaussian2d_sum(
@@ -181,14 +115,13 @@ def _multi_gaussian2d_sum(
     n: int,
 ) -> np.ndarray:
     """
-    Evaluate the full multi-component Gaussian model on a 2-D grid.
+    Evaluate the full multi-component Gaussian model.
 
     Parameters
     ----------
-    X : np.ndarray
-        Two-dimensional x-coordinate grid.
-    Y : np.ndarray
-        Two-dimensional y-coordinate grid.
+    X, Y : np.ndarray
+        Coordinates of the pixels. The shapes broadcast against each other: for a plane,
+        the axes as a row and as a column need less memory than two grids.
     params : np.ndarray
         Packed parameter vector in the format produced by :func:`_pack_params`.
     n : int
@@ -197,135 +130,82 @@ def _multi_gaussian2d_sum(
     Returns
     -------
     np.ndarray
-        Model image consisting of the shared offset plus the sum of all components.
-
-    Notes
-    -----
-    ``X`` and ``Y`` are assumed to be shape-compatible 2-D arrays describing the
-    same image plane.
+        The shared offset plus the sum of all components, in the broadcast shape.
     """
     offset, amps, x0, y0, sx, sy, th = _unpack_params(params, n)
-    model = np.full_like(X, float(offset), dtype=float)
+    model = np.full(np.broadcast_shapes(X.shape, Y.shape), offset)
     for i in range(n):
-        model += _gauss2d_component(X, Y, amps[i], x0[i], y0[i], sx[i], sy[i], th[i])
+        model += gaussian_2d(X, Y, amps[i], x0[i], y0[i], sx[i], sy[i], th[i])
     return model
 
 
-def _multi_model_flat(
-    xy: tuple[np.ndarray, np.ndarray],
-    *params: float,
-    n: int,
+def _linear_equations(
+    x: np.ndarray, y: np.ndarray, z: np.ndarray, params: np.ndarray, n: int
 ) -> np.ndarray:
     """
-    Evaluate the packed multi-Gaussian model on flattened coordinate vectors.
+    Linearize the difference between the model and the data at the given parameters.
 
     Parameters
     ----------
-    xy : tuple[np.ndarray, np.ndarray]
-        Tuple ``(x_flat, y_flat)`` containing one-dimensional coordinate arrays for
-        the sampled pixels passed to ``scipy.optimize.curve_fit``.
-    *params : float
-        Packed model parameters in the same order as :func:`_pack_params`.
+    x, y : np.ndarray
+        Coordinates of the pixels, one-dimensional.
+    z : np.ndarray
+        Data of the pixels.
+    params : np.ndarray
+        Packed parameter vector in the format produced by :func:`_pack_params`.
     n : int
-        Number of Gaussian components represented by ``params``.
+        Number of Gaussian components encoded in ``params``.
 
     Returns
     -------
     np.ndarray
-        One-dimensional model values corresponding to ``xy``.
-
-    Notes
-    -----
-    This helper avoids reconstructing a 2-D image grid during optimization. The
-    coordinate order is explicitly x first, y second.
+        Array of ``(params.size + 1, x.size)``: the derivative of the model to each
+        parameter, and in the last row the model minus the data.
     """
-    x_flat, y_flat = xy
-    # Recreate shaped grids for evaluation; they must be same flat length
-    # We evaluate directly in flat form to avoid extra allocations.
-    # Build shaped arrays lazily only if needed.
-    p = np.asarray(params, dtype=float)
-    offset, amps, x0, y0, sx, sy, th = _unpack_params(p, n)
-
-    # Evaluate each component directly on flats, then sum; use the same quad form
-    ct = np.cos(th)
-    st = np.sin(th)
-    z = np.full_like(x_flat, offset, dtype=float)
-    for i in range(n):
-        xi = x_flat - x0[i]
-        yi = y_flat - y0[i]
-        a = (ct[i] ** 2) / (2 * sx[i] ** 2) + (st[i] ** 2) / (2 * sy[i] ** 2)
-        b = st[i] * ct[i] * (1.0 / (2 * sy[i] ** 2) - 1.0 / (2 * sx[i] ** 2))
-        c = (st[i] ** 2) / (2 * sx[i] ** 2) + (ct[i] ** 2) / (2 * sy[i] ** 2)
-        z += amps[i] * np.exp(-(a * xi**2 + 2 * b * xi * yi + c * yi**2))
-    return z
+    equations = np.empty((params.size + 1, x.size))
+    equations[0] = 1.0
+    residual = equations[-1]
+    residual[:] = params[0] - z
+    for i, (amp, x0, y0, sx, sy, th) in enumerate(params[1:].reshape(n, 6)):
+        ct, st = np.cos(th), np.sin(th)
+        dx, dy = x - x0, y - y0
+        # Distances from the center along the principal axes, in units of sigma.
+        u = (ct * dx + st * dy) / sx
+        v = (ct * dy - st * dx) / sy
+        shape = gaussian_2d(x, y, 1.0, x0, y0, sx, sy, th)
+        source = amp * shape
+        equations[6 * i + 1 : 6 * i + 7] = (
+            shape,
+            source * (ct / sx * u - st / sy * v),
+            source * (st / sx * u + ct / sy * v),
+            source * u**2 / sx,
+            source * v**2 / sy,
+            source * u * v * (sx / sy - sy / sx),
+        )
+        residual += source
+    return equations
 
 
 # ----------------------- Seeding and bounds -----------------------
 
 
-def _greedy_peak_seeds(
-    z: np.ndarray, n: int, excl_radius: int = 5
-) -> list[tuple[int, int, float]]:
-    """
-    Select approximate seed peaks by greedily taking the brightest remaining pixel.
-
-    Parameters
-    ----------
-    z : np.ndarray
-        Two-dimensional image plane used for seed detection.
-    n : int
-        Number of peaks to return.
-    excl_radius : int, default 5
-        Pixel exclusion radius applied around each selected peak before choosing the
-        next one.
-
-    Returns
-    -------
-    list[tuple[int, int, float]]
-        List of ``(y_index, x_index, value)`` tuples, ordered by greedy selection.
-
-    Notes
-    -----
-    The input plane uses NumPy storage order ``[y, x]``. Returned tuples preserve
-    that index order because they refer to pixel indices, not model parameters.
-    """
-    z = np.asarray(z, dtype=float)
-    z_copy = z.copy()
-    seeds: list[tuple[int, int, float]] = []
-    ny, nx = z.shape
-    for _ in range(n):
-        j, i = np.unravel_index(np.nanargmax(z_copy), z_copy.shape)
-        val = float(z_copy[j, i])
-        seeds.append((j, i, val))
-        y0a = max(0, j - excl_radius)
-        y1a = min(ny, j + excl_radius + 1)
-        x0a = max(0, i - excl_radius)
-        x1a = min(nx, i + excl_radius + 1)
-        z_copy[y0a:y1a, x0a:x1a] = -np.inf
-    return seeds
+def _mean_step(axis: np.ndarray) -> float:
+    """Return the mean distance between the pixels of an axis; 1 for a single pixel."""
+    return float(np.ptp(axis)) / max(axis.size - 1, 1) or 1.0
 
 
 def _default_bounds_multi(
-    shape: tuple[int, int],
-    n: int,
-    x_rng: tuple[float, float] | None = None,
-    y_rng: tuple[float, float] | None = None,
+    x1d: np.ndarray, y1d: np.ndarray, n: int
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Build default lower and upper bounds for the packed multi-Gaussian parameters.
 
     Parameters
     ----------
-    shape : tuple[int, int]
-        Image-plane shape ``(ny, nx)``.
+    x1d, y1d : np.ndarray
+        Axis coordinates of the plane.
     n : int
         Number of Gaussian components.
-    x_rng : tuple[float, float] | None, optional
-        Inclusive x-axis coordinate range for center bounds. If ``None``, pixel-index
-        bounds derived from ``shape`` are used.
-    y_rng : tuple[float, float] | None, optional
-        Inclusive y-axis coordinate range for center bounds. If ``None``, pixel-index
-        bounds derived from ``shape`` are used.
 
     Returns
     -------
@@ -334,150 +214,222 @@ def _default_bounds_multi(
 
     Notes
     -----
-    Width bounds are positive-only and use a simple scale based on the coordinate
-    span along each axis. Theta is limited to ``[-pi/2, pi/2]`` because the model is
-    later canonicalized modulo pi.
+    The centers are on the plane. The widths are between a thousandth of a pixel and
+    the length of the axis. Theta has no limits: the model is periodic in it, and an
+    optimizer that reaches a limit stops there.
     """
-    ny, nx = shape
-    # offset
-    lb = [-np.inf]
-    ub = [np.inf]
-    # components
-    xlo, xhi = (-1.0, nx + 1.0) if x_rng is None else (float(x_rng[0]), float(x_rng[1]))
-    ylo, yhi = (-1.0, ny + 1.0) if y_rng is None else (float(y_rng[0]), float(y_rng[1]))
-    sx_max = max((xhi - xlo), 2.0)
-    sy_max = max((yhi - ylo), 2.0)
-
-    for _ in range(n):
-        # amp,   x0,   y0,     sx,     sy,   theta
-        lb.extend([0.0, xlo, ylo, 1e-3, 1e-3, -np.pi / 2])
-        ub.extend([np.inf, xhi, yhi, sx_max, sy_max, np.pi / 2])
-
-    return np.asarray(lb, dtype=float), np.asarray(ub, dtype=float)
+    x_step, y_step = _mean_step(x1d), _mean_step(y1d)
+    # amp, x0, y0, sx, sy, theta
+    lower = [0.0, np.min(x1d), np.min(y1d), 1e-3 * x_step, 1e-3 * y_step, -np.inf]
+    upper = [
+        np.inf,
+        np.max(x1d),
+        np.max(y1d),
+        max(np.ptp(x1d), 2.0 * x_step),
+        max(np.ptp(y1d), 2.0 * y_step),
+        np.inf,
+    ]
+    return _pack_params(-np.inf, [lower] * n), _pack_params(np.inf, [upper] * n)
 
 
-def _extract_params_from_comp_dicts(comp_list, n):
+def _optimizer_frame(
+    x1d: np.ndarray, y1d: np.ndarray, n: int
+) -> tuple[np.ndarray, np.ndarray]:
     """
-    Parse component dictionaries into numeric parameter arrays.
+    Return the zero point and the unit of each parameter in the optimizer.
 
     Parameters
     ----------
-    comp_list : Sequence[dict]
-        Sequence of component descriptions. Supported keys are:
-        ``"amp"`` or ``"amplitude"`` for amplitude, ``"x0"``, ``"y0"``,
-        ``"sigma_x"`` or ``"sx"`` or ``"fwhm_major"``, ``"sigma_y"`` or ``"sy"``
-        or ``"fwhm_minor"``, and optional ``"theta"``.
+    x1d, y1d : np.ndarray
+        Axis coordinates of the plane.
     n : int
-        Expected number of components.
+        Number of Gaussian components.
 
     Returns
     -------
-    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
-        Arrays ``(amps, x0, y0, sx, sy, th)`` each of length ``n``.
+    tuple[np.ndarray, np.ndarray]
+        ``(origin, unit)`` in packed parameter order. A center is measured from the
+        lowest coordinate of its axis, and centers and widths are in units of the mean
+        pixel distance.
 
     Notes
     -----
-    ``fwhm_major`` and ``fwhm_minor`` are converted to sigma internally. Missing
-    ``theta`` defaults to ``0.0``. The function raises ``KeyError`` when required
-    center or width keys are absent.
+    The optimizer takes its steps and its tolerances for parameters of about one. The
+    axes can be in radians or in hertz, where one pixel is 1e-12 or 1e6.
     """
-    amps = np.empty(n)
-    x0 = np.empty(n)
-    y0 = np.empty(n)
-    sx = np.empty(n)
-    sy = np.empty(n)
-    th = np.empty(n)
-    for i, comp in enumerate(comp_list):
-        amps[i] = float(comp["amp"] if "amp" in comp else comp["amplitude"])
-        x0[i] = float(comp["x0"])
-        y0[i] = float(comp["y0"])
-        sx_val = comp.get("sigma_x", comp.get("sx"))
-        sy_val = comp.get("sigma_y", comp.get("sy"))
-        if sx_val is None:
-            fx = comp.get("fwhm_major")
-            if fx is None:
-                raise KeyError("component missing sigma_x/sx (or fwhm_major)")
-            sx_val = float(fx) * _FWHM2SIG
-        if sy_val is None:
-            fy = comp.get("fwhm_minor")
-            if fy is None:
-                raise KeyError("component missing sigma_y/sy (or fwhm_minor)")
-            sy_val = float(fy) * _FWHM2SIG
-        sx[i] = float(sx_val)
-        sy[i] = float(sy_val)
-        th[i] = float(comp.get("theta", 0.0))
-    return amps, x0, y0, sx, sy, th
+    x_step, y_step = _mean_step(x1d), _mean_step(y1d)
+    origin = [0.0, np.min(x1d), np.min(y1d), 0.0, 0.0, 0.0]
+    unit = [1.0, x_step, y_step, x_step, y_step, 1.0]
+    return _pack_params(0.0, [origin] * n), _pack_params(1.0, [unit] * n)
 
 
-def _process_list_of_dicts(
-    init: Sequence[dict[str, Number]],
-    n: int,
-    offset: float,
-) -> np.ndarray:
+def _component_dict_to_row(
+    component: Mapping[str, Number], *, theta_is_pa: bool
+) -> list[float]:
     """
-    Convert a list of component dictionaries plus an offset into packed parameters.
+    Convert the description of one component into a row of the component table.
 
     Parameters
     ----------
-    init : Sequence[dict[str, Number]]
-        Sequence of component dictionaries accepted by
-        :func:`_extract_params_from_comp_dicts`.
+    component : Mapping[str, Number]
+        Supported keys are ``"amp"`` or ``"amplitude"``, ``"x0"``, ``"y0"``,
+        ``"sigma_x"`` or ``"sx"`` or ``"fwhm_major"``, ``"sigma_y"`` or ``"sy"`` or
+        ``"fwhm_minor"``, and optional ``"theta"``.
+    theta_is_pa : bool
+        Whether ``"theta"`` is a position angle.
+
+    Returns
+    -------
+    list[float]
+        ``[amp, x0, y0, sx, sy, th]`` with the widths as sigma. Without ``"theta"``,
+        ``th`` is ``0.0``.
+
+    Notes
+    -----
+    A missing amplitude, center or width raises ``KeyError``.
+    """
+
+    def _sigma(name: str, short_name: str, fwhm_name: str) -> float:
+        for key in (name, short_name):
+            if component.get(key) is not None:
+                return float(component[key])
+        if component.get(fwhm_name) is None:
+            raise KeyError(f"component missing {name}/{short_name} (or {fwhm_name})")
+        return float(_sigma_from_fwhm(component[fwhm_name]))
+
+    theta = float(component.get("theta", 0.0))
+    if theta_is_pa and "theta" in component:
+        theta = float(_theta_pa_to_math(theta))
+    return [
+        float(component["amp"] if "amp" in component else component["amplitude"]),
+        float(component["x0"]),
+        float(component["y0"]),
+        _sigma("sigma_x", "sx", "fwhm_major"),
+        _sigma("sigma_y", "sy", "fwhm_minor"),
+        theta,
+    ]
+
+
+def _parse_initial_guesses(
+    init: np.ndarray | Sequence[Any] | Mapping[str, Any],
+    n: int,
+    *,
+    widths_are_fwhm: bool = False,
+    theta_is_pa: bool = False,
+) -> tuple[float | None, np.ndarray]:
+    """
+    Convert each supported form of the initial guesses into one component table.
+
+    Parameters
+    ----------
+    init : np.ndarray | Sequence | Mapping
+        An ``(n, 6)`` array-like value with columns ``[amp, x0, y0, sx, sy, th]``, a
+        sequence of ``n`` component dictionaries, or a dictionary with
+        ``"components"`` in one of these forms and optional ``"offset"``. For
+        ``n == 1``, one row of six numbers or one component dictionary is also
+        accepted.
     n : int
-        Expected number of components.
-    offset : float
-        Shared constant offset to place at the front of the packed parameter vector.
+        Number of Gaussian components.
+    widths_are_fwhm : bool
+        Whether the width columns of an array-like value are FWHM and not sigma. In a
+        component dictionary the key gives the kind of width.
+    theta_is_pa : bool
+        Whether the angles are position angles.
+
+    Returns
+    -------
+    tuple[float | None, np.ndarray]
+        The offset, or ``None`` if ``init`` has no offset, and the ``(n, 6)`` table
+        with the widths as sigma and the angles in the math convention.
+    """
+    name, offset, components = "initial_guesses", None, init
+    if isinstance(init, Mapping):
+        if "components" in init or "offset" in init:
+            name, components = "init['components']", init.get("components")
+            if components is None:
+                raise ValueError(
+                    "init dict must include 'components' with shape (n,6) or list of dicts."
+                )
+            if "offset" in init:
+                offset = float(init["offset"])
+        elif n == 1:
+            components = [init]
+        else:
+            raise ValueError(
+                "Single-dict initial_guesses is only valid when n_components == 1."
+            )
+
+    if (
+        isinstance(components, list | tuple)
+        and components
+        and isinstance(components[0], Mapping)
+    ):
+        if len(components) != n:
+            raise ValueError(f"{name} must have length n={n}")
+        rows = [_component_dict_to_row(c, theta_is_pa=theta_is_pa) for c in components]
+        return offset, np.array(rows)
+
+    # a copy, because the columns are converted in place
+    table = np.array(components, dtype=float)
+    if table.shape == (6,) and n == 1:
+        table = table.reshape(1, 6)
+    if table.shape != (n, 6):
+        raise ValueError(f"{name} must have shape (n,6); got {table.shape}")
+    if widths_are_fwhm:
+        table[:, 3:5] = _sigma_from_fwhm(table[:, 3:5])
+    if theta_is_pa:
+        table[:, 5] = _theta_pa_to_math(table[:, 5])
+    return offset, table
+
+
+def _seed_components(
+    z: np.ndarray,
+    n: int,
+    background: float,
+    x1d: np.ndarray,
+    y1d: np.ndarray,
+) -> np.ndarray:
+    """
+    Make a component table from the brightest sources of a plane.
+
+    Parameters
+    ----------
+    z : np.ndarray
+        Two-dimensional image plane. Pixels that are not used are NaN. Changed in place:
+        the background and the sources are subtracted.
+    n : int
+        Number of Gaussian components to seed.
+    background : float
+        Level below the sources.
+    x1d, y1d : np.ndarray
+        Axis coordinates of the plane.
 
     Returns
     -------
     np.ndarray
-        Packed parameter vector in optimizer order.
-
-    Notes
-    -----
-    This helper centralizes the list-of-dicts path so tests can exercise it directly.
+        Table with one row ``[amp, x0, y0, sx, sy, th]`` for each component, in the
+        units of the axes and the brightest component first.
     """
-    if len(init) != n:
-        raise ValueError(f"init['components'] must have length n={n}")
-    amps, x0, y0, sx, sy, th = _extract_params_from_comp_dicts(init, n)
-    return _pack_params(offset, amps, x0, y0, sx, sy, th)
-
-
-def _is_pixel_index_axes(x1d, y1d):
-    """
-    Detect whether supplied axis arrays are plain zero-based pixel indices.
-
-    Parameters
-    ----------
-    x1d : array-like
-        Candidate x-axis coordinate array.
-    y1d : array-like
-        Candidate y-axis coordinate array.
-
-    Returns
-    -------
-    bool
-        ``True`` when both axes are numerically equal to ``np.arange(N)`` for their
-        respective lengths.
-
-    Notes
-    -----
-    This check is used to distinguish true world-coordinate fits from pixel-grid
-    fits even when explicit coordinate arrays were supplied.
-    """
-    _x = np.asarray(x1d, dtype=float)
-    _y = np.asarray(y1d, dtype=float)
-    is_pixel_index_axes = np.allclose(_x, np.arange(_x.size)) and np.allclose(
-        _y, np.arange(_y.size)
+    z -= background
+    amp, column, row, sigma_major, sigma_minor, theta = find_gaussians(z, n).T
+    # A descending axis has a negative step, which changes the sign of the angle.
+    x_step, y_step = (
+        np.copysign(_mean_step(axis), axis[-1] - axis[0]) for axis in (x1d, y1d)
     )
-    return is_pixel_index_axes
+    return np.column_stack(
+        [
+            amp,
+            np.interp(column, np.arange(x1d.size), x1d),
+            np.interp(row, np.arange(y1d.size), y1d),
+            *scale_gaussian(sigma_major, sigma_minor, theta, x_step, y_step),
+        ]
+    )
 
 
 def _normalize_initial_guesses(
     z2d: np.ndarray,
     n: int,
-    init: np.ndarray | Sequence[dict[str, Number]] | dict[str, Any] | None,
-    min_threshold: Number | None,
-    max_threshold: Number | None,
+    init: InitialGuesses,
     *,
     x1d: np.ndarray | None = None,
     y1d: np.ndarray | None = None,
@@ -488,24 +440,16 @@ def _normalize_initial_guesses(
     Parameters
     ----------
     z2d : np.ndarray
-        Two-dimensional image plane used for auto-seeding and background estimation.
+        Two-dimensional image plane for auto-seeding and background estimation. Pixels
+        that the fit does not use are NaN. Changed in place by auto-seeding.
     n : int
         Number of Gaussian components to seed.
     init : np.ndarray | Sequence[dict] | dict | None
-        Initial-guess specification. Supported forms are:
-        ``None`` for auto-seeding, an ``(n, 6)`` array with columns
-        ``[amp, x0, y0, sx, sy, th]``, a length-``n`` list of component dictionaries,
-        or a dictionary with optional ``"offset"`` and required ``"components"``.
-    min_threshold : Number | None
-        Inclusive lower threshold applied before estimating the median and selecting
-        automatic seed peaks.
-    max_threshold : Number | None
-        Inclusive upper threshold applied before estimating the median and selecting
-        automatic seed peaks.
-    x1d : np.ndarray | None, optional
-        One-dimensional x-axis coordinates for world-coordinate auto-seeding.
-    y1d : np.ndarray | None, optional
-        One-dimensional y-axis coordinates for world-coordinate auto-seeding.
+        Initial guesses in a form that :func:`_parse_initial_guesses` accepts, with
+        the widths as sigma and math angles. ``None`` selects auto-seeding with
+        :func:`_seed_components`.
+    x1d, y1d : np.ndarray | None, optional
+        Axis coordinates of the plane. Only auto-seeding uses them.
 
     Returns
     -------
@@ -514,105 +458,22 @@ def _normalize_initial_guesses(
 
     Notes
     -----
-    Auto-seeding estimates the offset as the threshold-masked median and places seed
-    centers at greedily selected peaks. When ``x1d`` and ``y1d`` describe non-pixel
-    axes, seed centers and widths are expressed in world units; otherwise they remain
-    in pixel units.
+    Without a given offset, the offset is the median of the plane.
     """
-    ny, nx = z2d.shape
-
-    # None → auto seeds (in same coordinate system as the fit)
-    mask = np.ones_like(z2d, dtype=bool)
-    if min_threshold is not None:
-        mask &= z2d >= float(min_threshold)
-    if max_threshold is not None:
-        mask &= z2d <= float(max_threshold)
-    z_masked = np.where(mask, z2d, np.nan)
-    med = float(np.nanmedian(z_masked))
-
-    # None → auto seeds (in same coordinate system as the fit)
-    if init is None:
-        seeds = _greedy_peak_seeds(z_masked, n=n, excl_radius=max(3, max(ny, nx) // 50))
-        amps = np.array([max(v - med, 1e-3) for (_, _, v) in seeds], dtype=float)
-        xi = np.array([int(x) for (_, x, _) in seeds], dtype=int)
-        yi = np.array([int(y) for (y, _, _) in seeds], dtype=int)
-        # Use WORLD seeding when axes are *not* pure pixel indices
-        if x1d is not None and y1d is not None and not _is_pixel_index_axes(x1d, y1d):
-            # WORLD: map centers and pick widths in world units
-            x1d = np.asarray(x1d, dtype=float)
-            y1d = np.asarray(y1d, dtype=float)
-            x0 = x1d[xi].astype(float)
-            y0 = y1d[yi].astype(float)
-            sx = np.full(n, (np.nanmax(x1d) - np.nanmin(x1d)) / 10.0, dtype=float)
-            sy = np.full(n, (np.nanmax(y1d) - np.nanmin(y1d)) / 10.0, dtype=float)
-        else:
-            # PIXEL: centers and widths in pixel units
-            x0 = xi.astype(float)
-            y0 = yi.astype(float)
-            sx = np.full(n, max(nx, ny) / 10.0, dtype=float)
-            sy = np.full(n, max(nx, ny) / 10.0, dtype=float)
-        th = np.zeros(n, dtype=float)
-        return _pack_params(med, amps, x0, y0, sx, sy, th)
-
-    # Allow a single top-level dict when n == 1 (wrap to list-of-dicts)
-    from collections.abc import Mapping
-
-    if isinstance(init, Mapping) and (
-        "components" not in init and "offset" not in init
-    ):
-        if n != 1:
-            raise ValueError(
-                "Single-dict initial_guesses is only valid when n_components == 1."
-            )
-        init = [init]
-
-    # NEW: top-level list/tuple of dicts (matches docstring)
-    if isinstance(init, list | tuple) and len(init) > 0 and isinstance(init[0], dict):
-        if len(init) != n:
-            raise ValueError(f"initial_guesses list must have length n={n}")
-        amps, x0, y0, sx, sy, th = _extract_params_from_comp_dicts(init, n)
-        return _pack_params(med, amps, x0, y0, sx, sy, th)
-
-    # Structured dict form
-    if isinstance(init, dict) and ("components" in init or "offset" in init):
-        offset = float(init.get("offset", med))
-        comps = init.get("components", None)
-        if comps is None:
-            raise ValueError(
-                "init dict must include 'components' with shape (n,6) or list of dicts."
-            )
-        init = comps  # fallthrough to parse components and pack with provided offset
-
-        if isinstance(init, np.ndarray):
-            arr = np.asarray(init, dtype=float)
-            if arr.shape != (n, 6):
-                raise ValueError(
-                    f"init['components'] must have shape (n,6); got {arr.shape}"
-                )
-            amps, x0, y0, sx, sy, th = (arr[:, k].astype(float) for k in range(6))
-            return _pack_params(offset, amps, x0, y0, sx, sy, th)
-
-        if (
-            isinstance(init, list | tuple)
-            and len(init) > 0
-            and isinstance(init[0], dict)
-        ):
-            return _process_list_of_dicts(init, n, offset)
-    # Array/list form (numpy array or list-of-lists)
-    arr = np.asarray(init, dtype=float)
-    if arr.shape == (6,) and n == 1:
-        arr = arr.reshape(1, 6)
-    if arr.shape != (n, 6):
-        raise ValueError(f"initial_guesses must have shape (n,6); got {arr.shape}")
-    amps, x0, y0, sx, sy, th = (arr[:, k].astype(float) for k in range(6))
-    return _pack_params(med, amps, x0, y0, sx, sy, th)
+    offset, components = None, None
+    if init is not None:
+        offset, components = _parse_initial_guesses(init, n)
+    if offset is None:
+        offset = float(np.nanmedian(z2d))
+    if components is None:
+        components = _seed_components(z2d, n, offset, x1d, y1d)
+    return _pack_params(offset, components)
 
 
 def _merge_bounds_multi(
     base_lb: np.ndarray,
     base_ub: np.ndarray,
-    user_bounds: None
-    | (dict[str, tuple[float, float] | Sequence[tuple[float, float]]]),
+    user_bounds: Bounds,
     n: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
@@ -647,116 +508,115 @@ def _merge_bounds_multi(
         return base_lb, base_ub
     lb = base_lb.copy()
     ub = base_ub.copy()
-
-    def _set_range(
-        name: str,
-        idx_in_comp: int | None,
-        rng: tuple[float, float],
-        comp_idx: int | None = None,
-    ):
-        lo, hi = float(rng[0]), float(rng[1])
-        if name == "offset":
-            lb[0] = lo
-            ub[0] = hi
-            return
-        if idx_in_comp is None:
-            # this should never be reached, so can't be covered
-            # but leaving it in for defensive programming
-            return  # pragma: no cover
-        if comp_idx is None:
-            for i in range(n):
-                j0 = 1 + i * 6 + idx_in_comp
-                lb[j0] = lo
-                ub[j0] = hi
-        else:
-            j0 = 1 + comp_idx * 6 + idx_in_comp
-            lb[j0] = lo
-            ub[j0] = hi
-
-    # Normalize dictionary values
-    mapping = {
-        "offset": (None, "offset"),
-        "amp": (0, "amp"),
-        "amplitude": (0, "amp"),
-        "x0": (1, "x0"),
-        "y0": (2, "y0"),
-        "sigma_x": (3, "sigma_x"),
-        "sigma_y": (4, "sigma_y"),
-        "fwhm_major": (3, "fwhm_major"),
-        "fwhm_minor": (4, "fwhm_minor"),
-        "theta": (5, "theta"),
+    column = {
+        "amp": 0,
+        "amplitude": 0,
+        "x0": 1,
+        "y0": 2,
+        "sigma_x": 3,
+        "sigma_y": 4,
+        "fwhm_major": 3,
+        "fwhm_minor": 4,
+        "theta": 5,
     }
-
-    # helper: convert FWHM ranges to σ if needed (for this merge routine)
-    def _to_sigma_rng(canon_name: str, rng: tuple[float, float]) -> tuple[float, float]:
-        lo, hi = float(rng[0]), float(rng[1])
-        if canon_name in ("fwhm_major", "fwhm_minor"):
-            return lo * _FWHM2SIG, hi * _FWHM2SIG
-        return lo, hi
-
-    for key, val in user_bounds.items():
-        if key not in mapping:
-            continue
-        idx_in_comp, canon = mapping[key]
-        if canon == "offset":
-            _set_range("offset", None, tuple(val))  # type: ignore[arg-type]
-            continue
-        if (
-            isinstance(val, list | tuple)
-            and len(val) == 2
-            and not isinstance(val[0], list | tuple)
-        ):
-            _set_range(
-                canon, idx_in_comp, _to_sigma_rng(canon, (val[0], val[1]))
-            )  # same for all comps
-        else:
-            if len(val) != n:
+    for key, value in user_bounds.items():
+        if key == "offset":
+            lb[0], ub[0] = value
+        elif key in column:
+            limits = np.asarray(value, dtype=float)
+            if limits.ndim == 2 and len(limits) != n:
                 raise ValueError(f"bounds[{key!r}] length must be n={n}")
-            for i, rng in enumerate(val):  # type: ignore[assignment]
-                _set_range(
-                    canon, idx_in_comp, _to_sigma_rng(canon, tuple(rng)), comp_idx=i
-                )  # type: ignore[arg-type]
+            if key.startswith("fwhm"):
+                limits = _sigma_from_fwhm(limits)
+            # each component has six parameters; the first parameter is the offset
+            elements = slice(1 + column[key], None, 6)
+            lb[elements] = limits[..., 0]
+            ub[elements] = limits[..., 1]
     return lb, ub
 
 
-def _count_true_at_least(mask: np.ndarray, need: int, *, chunk: int = 262_144) -> int:
+# ----------------------- Single-plane multi fit -----------------------
+
+
+#: Number of pixels that the fit handles at a time.
+_BLOCK_PIXELS = 8192
+
+
+def _curve_fit(
+    equations: Callable[[np.ndarray], Iterable[np.ndarray]],
+    n_data: int,
+    *,
+    p0: np.ndarray,
+    bounds: tuple[np.ndarray, np.ndarray],
+    maxfev: int,
+) -> tuple[np.ndarray, np.ndarray | None]:
     """
-    Count ``True`` entries in a mask, stopping once a target count is reached.
+    Fit the parameters of a model to data by least squares, in blocks of data.
 
     Parameters
     ----------
-    mask : np.ndarray
-        Boolean-like array to count.
-    need : int
-        Minimum number of ``True`` values of interest.
-    chunk : int, default 262144
-        Number of flattened elements to process per chunk.
+    equations : Callable
+        ``equations(params)`` gives the blocks of the data one by one, each as an array
+        of ``(params.size + 1, block size)``: the derivative of the model to each
+        parameter, and in the last row the model minus the data.
+    n_data : int
+        Number of data in all blocks.
+    p0 : np.ndarray
+        Start values of the parameters.
+    bounds : tuple[np.ndarray, np.ndarray]
+        Lower and upper bounds of the parameters.
+    maxfev : int
+        Maximum number of evaluations of the equations.
 
     Returns
     -------
-    int
-        Count of ``True`` values observed, or an early-return count once ``need`` has
-        been met.
+    popt : np.ndarray
+        Parameters with the smallest sum of squared residuals.
+    pcov : np.ndarray | None
+        Covariance of ``popt``, scaled with the variance of the residuals; ``None`` if
+        there are not more data than parameters.
 
     Notes
     -----
-    Early exit avoids scanning the entire plane when there are already enough usable
-    pixels to fit the requested number of parameters.
+    The solver gets the triangular factor R of the QR decomposition of the equations, a
+    matrix of ``params.size + 1`` squared, in the place of the equations. Both have the
+    same sum of squares, gradient and singular values, so the solver takes the same
+    steps. R is updated with one block at a time, so the memory does not depend on the
+    number of data. The sums of products (J^T J) are as small, but they square the
+    condition number.
     """
-    need = int(need)
-    if need <= 0:
-        return 0
-    flat = np.asarray(mask, dtype=bool).ravel(order="K")
-    total = 0
-    for i in range(0, flat.size, chunk):
-        block = flat[i : i + chunk]
-        total += int(block.sum(dtype=np.intp))  # bool sum is a fast popcount in C
-        if total >= need:
-            return total
-    return total
 
+    @lru_cache(maxsize=1)  # the solver asks for the residuals, then for the derivatives
+    def _triangular_factor(params: tuple[float, ...]) -> np.ndarray:
+        size = len(params) + 1
+        factor = np.empty((0, size))
+        for block in equations(np.array(params)):
+            # In Fortran order, so that LAPACK works in the memory of this array.
+            stacked = np.concatenate((factor.T, block), axis=1).T
+            (factor,) = qr(stacked, mode="r", overwrite_a=True, check_finite=False)
+            factor = factor[:size]
+        return factor
 
-# ----------------------- Single-plane multi fit -----------------------
+    # The limit gtol has the unit of the data: with it, the fit of a faint image stops
+    # too early. The limits ftol and xtol are relative.
+    fit = least_squares(
+        lambda params: _triangular_factor(tuple(params))[:, -1],
+        p0,
+        jac=lambda params: _triangular_factor(tuple(params))[:, :-1],
+        bounds=bounds,
+        max_nfev=maxfev,
+        gtol=None,
+    )
+    if not fit.success:
+        raise RuntimeError(f"Optimal parameters not found: {fit.message}")
+    if n_data <= fit.x.size:
+        return fit.x, None
+    # The inverse of J^T J, without the directions that the data do not constrain.
+    _, singular, directions = np.linalg.svd(fit.jac, full_matrices=False)
+    constrained = singular > np.finfo(float).eps * n_data * singular[0]
+    scaled = directions[constrained] / singular[constrained, None]
+    variance = 2.0 * fit.cost / (n_data - fit.x.size)
+    return fit.x, variance * (scaled.T @ scaled)
 
 
 def _fit_multi_plane_numpy(
@@ -764,8 +624,8 @@ def _fit_multi_plane_numpy(
     n_components: int,
     min_threshold: Number | None,
     max_threshold: Number | None,
-    initial_guesses: None | (np.ndarray | Sequence[dict[str, Number]] | dict[str, Any]),
-    bounds: None | (dict[str, tuple[float, float] | Sequence[tuple[float, float]]]),
+    initial_guesses: InitialGuesses,
+    bounds: Bounds,
     max_nfev: int,
     *,
     x1d: np.ndarray | None = None,
@@ -790,7 +650,7 @@ def _fit_multi_plane_numpy(
     bounds : dict | None
         Optional parameter bounds accepted by :func:`_merge_bounds_multi`.
     max_nfev : int
-        Maximum number of function evaluations passed to ``curve_fit``.
+        Maximum number of function evaluations passed to :func:`_curve_fit`.
     x1d : np.ndarray | None, optional
         One-dimensional x-axis coordinates. ``None`` selects pixel-index fitting.
     y1d : np.ndarray | None, optional
@@ -818,104 +678,81 @@ def _fit_multi_plane_numpy(
         )  # pragma: no cover
     ny, nx = z2d.shape
     if x1d is None or y1d is None:
-        # pixel-index grid
-        Y, X = np.mgrid[0:ny, 0:nx]
-        x_rng = None
-        y_rng = None
-    else:
-        if y1d.shape[0] != ny or x1d.shape[0] != nx:
-            raise ValueError("Length of y1d/x1d must match z2d shape.")
-        # world grid
-        Y = np.broadcast_to(y1d[:, None], (ny, nx))
-        X = np.broadcast_to(x1d[None, :], (ny, nx))
-        x_rng = (float(np.min(x1d)), float(np.max(x1d)))
-        y_rng = (float(np.min(y1d)), float(np.max(y1d)))
+        x1d, y1d = np.arange(nx, dtype=float), np.arange(ny, dtype=float)
+    elif y1d.shape[0] != ny or x1d.shape[0] != nx:
+        raise ValueError("Length of y1d/x1d must match z2d shape.")
 
     # user mask + thresholds
     if mask2d is None:
         mask = np.ones_like(z2d, dtype=bool)
     else:
-        mask = np.asarray(mask2d, dtype=bool).copy()
+        mask = np.array(mask2d, dtype=bool)
         if mask.shape != z2d.shape:
             raise ValueError("mask shape must match the 2-D plane being fit.")
     if min_threshold is not None:
         mask &= z2d >= min_threshold
     if max_threshold is not None:
         mask &= z2d <= max_threshold
-    # Early validation with short-circuit counting
-    need = 1 + 6 * n_components  # offset + 6 per component
-    mask_count = _count_true_at_least(mask, max(1, need))
-    if mask_count == 0:
+    if np.any(mask & ~np.isfinite(z2d)):
+        raise ValueError(
+            "The image has NaN or infinite pixels; exclude them with the mask."
+        )
+    n_pixels = np.count_nonzero(mask)
+    if n_pixels == 0:
         raise ValueError(
             "Thresholding removed all pixels (empty mask); adjust min/max thresholds."
         )
-    if mask_count < need:
-        # Not enough points relative to params
+    if n_pixels < 1 + 6 * n_components:  # offset + 6 per component
         raise ValueError(
             "Thresholding resulted in not enough pixels being left to fit all parameters"
         )
 
-    # Seed parameters — honor user/threshold mask during seeding
-    # (mask already combines user mask & threshold cuts above)
-    z2d_for_seed = np.where(mask, z2d, np.nan)
+    # The seeds use the same pixels as the fit.
     p0 = _normalize_initial_guesses(
-        z2d_for_seed,
-        n_components,
-        initial_guesses,
-        min_threshold,
-        max_threshold,
-        x1d=x1d,
-        y1d=y1d,
+        np.where(mask, z2d, np.nan), n_components, initial_guesses, x1d=x1d, y1d=y1d
     )
-
-    lb0, ub0 = _default_bounds_multi((ny, nx), n_components, x_rng=x_rng, y_rng=y_rng)
-    lb, ub = _merge_bounds_multi(lb0, ub0, bounds, n_components)
-
+    lb, ub = _merge_bounds_multi(
+        *_default_bounds_multi(x1d, y1d, n_components), bounds, n_components
+    )
+    origin, unit = _optimizer_frame(x1d, y1d, n_components)
+    p0, lb, ub = ((params - origin) / unit for params in (p0, lb, ub))
     # Ensure seeds within bounds
     p0 = np.clip(p0, lb + 1e-12, ub - 1e-12)
+    # The centers in the optimizer are relative to the lowest coordinates.
+    x_fit, y_fit = x1d - np.min(x1d), y1d - np.min(y1d)
+    pixels = np.flatnonzero(mask)
 
-    x_flat = X[mask].astype(float)
-    y_flat = Y[mask].astype(float)
-    z_flat = z2d[mask].astype(float)
+    def _equations(params: np.ndarray) -> Iterator[np.ndarray]:
+        for start in range(0, pixels.size, _BLOCK_PIXELS):
+            row, column = np.divmod(pixels[start : start + _BLOCK_PIXELS], nx)
+            block = _linear_equations(
+                x_fit[column],
+                y_fit[row],
+                z2d[row, column],
+                unit * params,
+                n_components,
+            )
+            block[:-1] *= unit[:, None]
+            yield block
 
     try:
-        popt, pcov = curve_fit(
-            lambda xy, *params: _multi_model_flat(xy, *params, n=n_components),
-            (x_flat, y_flat),
-            z_flat,
-            p0=p0,
-            bounds=(lb, ub),
-            maxfev=int(max_nfev),
+        popt, pcov = _curve_fit(
+            _equations, pixels.size, p0=p0, bounds=(lb, ub), maxfev=int(max_nfev)
         )
-        # Robust error extraction: never raise on bad/odd pcov
-        if pcov is None:
-            # fit successful but errs can't be determined
-            perr = np.full(popt.size, np.nan, dtype=float)
-        else:
-            pcov_arr = np.asarray(pcov, dtype=float)
-            ok_shape = (
-                pcov_arr.ndim == 2
-                and pcov_arr.shape[0] == pcov_arr.shape[1] == popt.size
-            )
-            if (not ok_shape) or (not np.isfinite(pcov_arr).all()):
-                """
-                not ok_shape → pcov isn’t a square matrix of shape (popt.size,
-                  popt.size) (wrong dims or size mismatch).
-                not np.isfinite(pcov_arr).all() → pcov contains NaN or ±inf anywhere.
-                  # In this branch we do not treat the fit as failed; we just can’t
-                  # trust the uncertainties, so we set perr = NaN (float) and keep
-                  # success=True. Typical causes: ill-conditioned Jacobian, parameter
-                  # degeneracy, or a mocked pcov in tests.
-                """
-                perr = np.full(popt.size, np.nan, dtype=float)
-            else:
+        # A covariance that is missing, has a wrong shape or is not finite (parameters
+        # that depend on each other) does not make the fit fail: only the
+        # uncertainties are not known.
+        perr = np.full(popt.size, np.nan)
+        if pcov is not None:
+            pcov = np.asarray(pcov, dtype=float)
+            if pcov.shape == (popt.size, popt.size) and np.isfinite(pcov).all():
                 # Some fits yield small negative variances; avoid exceptions if seterr=raise
-                diag = np.diag(pcov_arr).astype(float, copy=False)
-                perr = np.where(diag >= 0, np.sqrt(diag), np.nan)
+                variance = np.diag(pcov)
+                perr = np.sqrt(np.where(variance >= 0, variance, np.nan))
     except Exception as e:
         # propagate optimizer failure with original message
         raise type(e)(f"curve_fit failed: {e}") from e
-    return popt, perr, mask
+    return origin + unit * popt, unit * perr, mask
 
 
 # ----------------------- Vectorized wrapper (for xarray) -----------------------
@@ -929,11 +766,10 @@ def _multi_fit_plane_wrapper(
     n_components: int,
     min_threshold: Number | None,
     max_threshold: Number | None,
-    initial_guesses: None | (np.ndarray | Sequence[dict[str, Number]] | dict[str, Any]),
-    bounds: None | (dict[str, tuple[float, float] | Sequence[tuple[float, float]]]),
+    initial_guesses: InitialGuesses,
+    bounds: Bounds,
     max_nfev: int,
-    return_model: bool,
-    return_residual: bool,
+    planes: Sequence[str],
 ) -> tuple:
     """
     Execute one plane fit inside the vectorized ``xarray.apply_ufunc`` wrapper.
@@ -960,22 +796,21 @@ def _multi_fit_plane_wrapper(
         Optional parameter bounds.
     max_nfev : int
         Maximum function evaluations for the optimizer.
-    return_model : bool
-        If ``True``, include the full model plane in the returned tuple.
-    return_residual : bool
-        If ``True``, include the residual plane in the returned tuple.
+    planes : Sequence[str]
+        Image planes to return, from ``"residual"`` and ``"model"``.
 
     Returns
     -------
     tuple
-        Flat tuple of component arrays, scalar diagnostics, and optional 2-D planes
-        matching the ``output_core_dims`` contract used by ``xarray.apply_ufunc``.
+        The six component arrays ``amp, x0, y0, sx, sy, th``, their six uncertainties,
+        the scalars ``offset, offset_err, success, variance_explained``, and the
+        ``planes`` in the given order.
 
     Notes
     -----
     Component-wise arrays are length ``n_components``; scalar diagnostics are shape
-    ``()``; image outputs are shape ``(ny, nx)``. The return order is fixed by the
-    public dataset-construction code below.
+    ``()``; image outputs are shape ``(ny, nx)``. When the fit fails, all outputs
+    except ``success`` are NaN.
     """
     popt, perr, mask = _fit_multi_plane_numpy(
         z2d=z2d,
@@ -989,121 +824,29 @@ def _multi_fit_plane_wrapper(
         y1d=y1d,
         mask2d=mask2d,
     )
-
-    ny, nx = z2d.shape
-    # Y/X constructed identically in _fit_multi_plane_numpy; keep for model/residual paths
-    if y1d.shape[0] != ny or x1d.shape[0] != nx:
-        raise ValueError(
-            "Length of y1d/x1d must match z2d shape for world/pixel grids."
-        )  # pragma: no cover
-    Y = np.broadcast_to(y1d[:, None], (ny, nx))
-    X = np.broadcast_to(x1d[None, :], (ny, nx))
-
     success = bool(np.all(np.isfinite(popt)))
-    if not success:
-        # Fill with NaNs in expected shapes
-        n = int(n_components)
-        zeros = np.full(n, np.nan, dtype=float)
-        amp = x0 = y0 = sx = sy = th = zeros
-        amp_e = x0_e = y0_e = sx_e = sy_e = th_e = zeros
-        fwhm_major = fwhm_minor = peak = zeros
-        peak_err = zeros
-        offset = np.nan
-        offset_e = np.nan
-        model2d = np.full_like(z2d, np.nan, dtype=float)
-        resid2d = np.full_like(z2d, np.nan, dtype=float)
-        varexp = np.nan
-        return (
-            amp,
-            x0,
-            y0,
-            sx,
-            sy,
-            th,
-            amp_e,
-            x0_e,
-            y0_e,
-            sx_e,
-            sy_e,
-            th_e,
-            fwhm_major,
-            fwhm_minor,
-            peak,
-            peak_err,
-            offset,
-            offset_e,
-            False,
-            varexp,
-            resid2d,
-            model2d,
-        )
-
-    # Unpack best-fit and uncertainties
-    n = int(n_components)
-    offset, amp, x0, y0, sx, sy, th = _unpack_params(popt, n)
-    _, amp_e, x0_e, y0_e, sx_e, sy_e, th_e = _unpack_params(perr, n)
-    # offset uncertainty is scalar (first element of perr); compute it *before* using in peak_err
-    offset_e = float(perr[0])
-    # Derived component metrics
-    fwhm_major = _fwhm_from_sigma(np.maximum(sx, sy))
-    fwhm_minor = _fwhm_from_sigma(np.minimum(sx, sy))
-    peak = amp + offset
-    # per-component uncertainty on peak = sqrt(amp_err^2 + offset_err^2)
-    peak_err = np.hypot(amp_e, offset_e)
-    # Build model & residual
-    if return_model or return_residual:
-        model2d_full = _multi_gaussian2d_sum(X, Y, popt, n)
-        model2d = (
-            model2d_full if return_model else np.full_like(z2d, np.nan, dtype=float)
-        )
-        resid2d = (
-            (z2d.astype(float) - model2d_full)
-            if return_residual
-            else np.full_like(z2d, np.nan, dtype=float)
-        )
+    variance_explained = np.nan
+    if success:
+        model = _multi_gaussian2d_sum(x1d, y1d[:, None], popt, n_components)
+        residual = z2d - model
+        total = np.nanvar(z2d[mask].astype(float))
+        if np.isfinite(total) and total > 0:
+            variance_explained = 1.0 - np.nanvar(residual[mask]) / total
     else:
-        model2d = np.full_like(z2d, np.nan, dtype=float)
-        resid2d = np.full_like(z2d, np.nan, dtype=float)
+        popt = perr = np.full(popt.size, np.nan)
+        model = residual = np.broadcast_to(np.nan, z2d.shape)
 
-    # Variance explained on masked pixels
-    if mask.any():
-        z_masked = z2d.astype(float)[mask]
-        _model_full = (
-            model2d_full
-            if "model2d_full" in locals()
-            else _multi_gaussian2d_sum(X, Y, popt, n)
-        )
-        r_masked = (z2d.astype(float) - _model_full)[mask]
-        tot = np.nanvar(z_masked)
-        res = np.nanvar(r_masked)
-        varexp = (1.0 - res / tot) if (np.isfinite(tot) and tot > 0) else np.nan
-    else:
-        # not coverable from public API call, defensive coding
-        varexp = np.nan  # pragma: no cover
-
+    offset, *components = _unpack_params(popt, n_components)
+    offset_err, *component_errs = _unpack_params(perr, n_components)
+    images = {"residual": residual, "model": model}
     return (
-        amp,
-        x0,
-        y0,
-        sx,
-        sy,
-        th,
-        amp_e,
-        x0_e,
-        y0_e,
-        sx_e,
-        sy_e,
-        th_e,
-        fwhm_major,
-        fwhm_minor,
-        peak,
-        peak_err,
-        float(offset),
-        offset_e,
-        True,
-        float(varexp),
-        resid2d,
-        model2d,
+        *components,
+        *component_errs,
+        offset,
+        offset_err,
+        success,
+        variance_explained,
+        *(images[name] for name in planes),
     )
 
 
@@ -1280,90 +1023,6 @@ def _select_mask(da_tr: xr.DataArray, spec: str | Path, mask_source: Any = None)
     return select_mask(da_tr, spec, mask_source=mask_source)  # pragma: no cover
 
 
-def _convert_init_theta(
-    init: np.ndarray | Sequence[dict[str, Number]] | dict[str, Any] | None,
-    to_math: bool,
-    sx: float,
-    sy: float,
-    n: int,
-) -> np.ndarray | Sequence[dict[str, Number]] | dict[str, Any] | None:
-    """
-    Convert theta values in initial guesses from PA into math convention when needed.
-
-    Parameters
-    ----------
-    init : np.ndarray | Sequence[dict] | dict | None
-        Initial-guess structure accepted by :func:`fit_multi_gaussian2d`.
-    to_math : bool
-        If ``True``, convert any supplied ``theta`` values from PA to math angle.
-        If ``False``, return ``init`` unchanged.
-    sx : float
-        Axis-orientation sign for x. Currently unused but retained as part of the
-        helper contract for future handedness-aware refinements.
-    sy : float
-        Axis-orientation sign for y. Currently unused but retained as part of the
-        helper contract for future handedness-aware refinements.
-    n : int
-        Expected number of components when array-form guesses are provided.
-
-    Returns
-    -------
-    np.ndarray | Sequence[dict] | dict | None
-        Copy of ``init`` with converted angles when conversion is requested.
-
-    Notes
-    -----
-    The returned object preserves the original structural form as closely as possible.
-    Unknown shapes or unsupported structures are returned unchanged.
-    """
-    if init is None or not to_math:
-        return init
-
-    def _conv_arr(arr: np.ndarray) -> np.ndarray:
-        out = np.array(arr, dtype=float, copy=True)
-        if out.shape == (6,) and n == 1:
-            out = out.reshape(1, 6)
-        if out.shape != (n, 6):
-            return out
-        out[:, 5] = _theta_pa_to_math(out[:, 5])
-        return out
-
-    def _conv_list_of_dicts(
-        lst: Sequence[dict[str, Number]],
-    ) -> list[dict[str, Number]]:
-        new = []
-        for d in lst:
-            dd = dict(d)
-            if "theta" in dd:
-                dd["theta"] = float(
-                    _theta_pa_to_math(np.array([dd["theta"]], float))[0]
-                )
-            new.append(dd)
-        return new
-
-    if isinstance(init, np.ndarray):
-        return _conv_arr(init)
-
-    if (
-        isinstance(init, list | tuple)
-        and (len(init) == n)
-        and isinstance(init[0], dict)
-    ):
-        return _conv_list_of_dicts(init)  # type: ignore[return-value]
-
-    if isinstance(init, dict) and ("components" in init):
-        comps = init["components"]
-        clone = dict(init)
-        if isinstance(comps, np.ndarray):
-            clone["components"] = _conv_arr(np.asarray(comps))
-        elif isinstance(comps, list | tuple) and comps and isinstance(comps[0], dict):
-            clone["components"] = _conv_list_of_dicts(comps)  # type: ignore[arg-type]
-        return clone
-
-    # defensive coding, should not be reached
-    return init  # pragma: no cover
-
-
 def _axis_is_valid(a: np.ndarray) -> bool:
     """
     Validate that a coordinate axis is usable for one-dimensional interpolation.
@@ -1483,6 +1142,7 @@ def _extract_1d_coords_for_fit(
     variables attached.
     """
     ny, nx = int(da_tr.sizes[dim_y]), int(da_tr.sizes[dim_x])
+    pixel_axes = np.arange(nx, dtype=float), np.arange(ny, dtype=float)
 
     if isinstance(original_input, xr.DataArray):
         ctype = (coord_type or "world").lower()
@@ -1490,15 +1150,11 @@ def _extract_1d_coords_for_fit(
             raise ValueError(
                 "coord_type must be 'world' or 'pixel' for DataArray inputs"
             )
-        if ctype == "pixel":
-            return np.arange(nx, dtype=float), np.arange(ny, dtype=float)
-        # world coords from the DataArray; if they are absent, fall back to
-        # pixel indices just like raw NumPy/Dask inputs.
-        if (dim_x not in da_tr.coords) or (dim_y not in da_tr.coords):
-            return np.arange(nx, dtype=float), np.arange(ny, dtype=float)
+        if ctype == "pixel" or not {dim_x, dim_y} <= set(da_tr.coords):
+            return pixel_axes
         x1d = np.asarray(da_tr.coords[dim_x].values)
         y1d = np.asarray(da_tr.coords[dim_y].values)
-        if x1d.ndim != 1 or y1d.ndim != 1 or x1d.size != nx or y1d.size != ny:
+        if x1d.shape != (nx,) or y1d.shape != (ny,):
             raise ValueError(
                 "World coords must be 1-D and match the data shape along (y, x)."
             )  # pragma: no cover
@@ -1509,25 +1165,16 @@ def _extract_1d_coords_for_fit(
         return x1d.astype(float), y1d.astype(float)
 
     # NumPy/Dask input: coord_type is ignored; pick by presence of coords
-    if coords is not None:
-        if len(coords) != 2:
-            raise ValueError("coords must be a tuple/list of (x1d, y1d).")
-        x1d, y1d = coords[0], coords[1]
-        x1d = np.asarray(x1d, dtype=float)
-        y1d = np.asarray(y1d, dtype=float)
-        if x1d.ndim != 1 or y1d.ndim != 1 or x1d.size != nx or y1d.size != ny:
-            raise ValueError(
-                "coords must be 1-D arrays with lengths matching (nx, ny)."
-            )
-        return x1d, y1d
-
-    # Fallback: pixel indices
-    return np.arange(nx, dtype=float), np.arange(ny, dtype=float)
+    if coords is None:
+        return pixel_axes
+    if len(coords) != 2:
+        raise ValueError("coords must be a tuple/list of (x1d, y1d).")
+    x1d, y1d = (np.asarray(axis, dtype=float) for axis in coords)
+    if x1d.shape != (nx,) or y1d.shape != (ny,):
+        raise ValueError("coords must be 1-D arrays with lengths matching (nx, ny).")
+    return x1d, y1d
 
 
-# ---------------------------------------------------------------------------
-# Pixel→World interpolation helper (extracted for reliable coverage)
-# ---------------------------------------------------------------------------
 def _prepare_pixel_center_interp(
     coord: np.ndarray,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
@@ -1561,159 +1208,93 @@ def _prepare_pixel_center_interp(
     return _prepare_interp_pair(idx, coord)
 
 
-def _interp_centers_world(
-    ds: xr.Dataset,
-    cx: np.ndarray,
-    cy: np.ndarray,
-    dim_x: str,
-    dim_y: str,
-) -> xr.Dataset:
+def _map_elements(
+    function: Callable, *arrays: xr.DataArray, n_outputs: int = 1, **kwargs: Any
+) -> xr.DataArray | tuple[xr.DataArray, ...]:
+    """
+    Apply a NumPy function that works element by element to NumPy or Dask arrays.
+
+    Parameters
+    ----------
+    function : Callable
+        Function of the arrays. Its ``n_outputs`` results are float arrays with the
+        broadcast shape of the inputs.
+    *arrays : xr.DataArray
+        Inputs of ``function``.
+    n_outputs : int
+        Number of results.
+    **kwargs : Any
+        Keyword arguments of ``function``.
+
+    Returns
+    -------
+    xr.DataArray or tuple[xr.DataArray, ...]
+        The results. They are lazy if an input is lazy.
+    """
+    return xr.apply_ufunc(
+        function,
+        *arrays,
+        output_core_dims=[[]] * n_outputs,
+        kwargs=kwargs,
+        dask="parallelized",
+        output_dtypes=[float] * n_outputs,
+    )
+
+
+def _interp_centers_world(ds: xr.Dataset, cx: np.ndarray, cy: np.ndarray) -> None:
     """
     Add world-coordinate center estimates by interpolating fitted pixel centers.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Result dataset containing pixel-center variables such as ``x0_pixel`` and
-        ``y0_pixel``.
+        Result dataset with ``x0_pixel``, ``y0_pixel`` and their uncertainties;
+        changed in place: ``x0_world``, ``y0_world`` and their uncertainties are
+        added.
     cx : np.ndarray
         One-dimensional x-axis world coordinate values associated with pixel columns.
     cy : np.ndarray
         One-dimensional y-axis world coordinate values associated with pixel rows.
-    dim_x : str
-        Name of the x dimension for the original data plane.
-    dim_y : str
-        Name of the y dimension for the original data plane.
 
     Returns
     -------
-    xr.Dataset
-        Dataset with interpolated ``x0_world``, ``y0_world`` and corresponding error
-        variables added when the coordinate axes are suitable.
+    None
 
     Notes
     -----
-    Ascending and descending coordinate axes are both supported. Uncertainty
-    propagation uses the local slope of each 1-D coordinate axis, estimated with
-    ``np.gradient``.
+    Ascending and descending coordinate axes are both supported. The uncertainty is
+    multiplied by the local distance between the pixels of the axis.
     """
-
-    idx_x, val_x = _prepare_pixel_center_interp(cx)
-    idx_y, val_y = _prepare_pixel_center_interp(cy)
-    if idx_x is None or idx_y is None:
-        return ds
-
-    def _interp_x(v: np.ndarray) -> np.ndarray:
-        return np.interp(v, idx_x, val_x)
-
-    def _interp_y(v: np.ndarray) -> np.ndarray:
-        return np.interp(v, idx_y, val_y)
-
-    # choose variable names robustly (legacy 'x0'/'y0' back-compat)
-    center_x_var = "x0_pixel" if "x0_pixel" in ds else "x0"
-    center_y_var = "y0_pixel" if "y0_pixel" in ds else "y0"
-    err_x_var = "x0_pixel_err" if "x0_pixel_err" in ds else "x0_err"
-    err_y_var = "y0_pixel_err" if "y0_pixel_err" in ds else "y0_err"
-
-    # centers in world coordinates
-    ds["x0_world"] = xr.apply_ufunc(
-        _interp_x,
-        ds[center_x_var],
-        input_core_dims=[["component"]],
-        output_core_dims=[["component"]],
-        vectorize=True,
-        dask="parallelized",
-        output_dtypes=[float],
-    )
-    ds["y0_world"] = xr.apply_ufunc(
-        _interp_y,
-        ds[center_y_var],
-        input_core_dims=[["component"]],
-        output_core_dims=[["component"]],
-        vectorize=True,
-        dask="parallelized",
-        output_dtypes=[float],
-    )
-
-    # propagate uncertainties using local slope of the mapping
-    _gx = np.gradient(val_x)
-    _gy = np.gradient(val_y)
-
-    def _slope_x(v: np.ndarray) -> np.ndarray:
-        return np.interp(v, idx_x, _gx)
-
-    def _slope_y(v: np.ndarray) -> np.ndarray:
-        return np.interp(v, idx_y, _gy)
-
-    _sx_at = xr.apply_ufunc(
-        _slope_x,
-        ds[center_x_var],
-        input_core_dims=[["component"]],
-        output_core_dims=[["component"]],
-        vectorize=True,
-        dask="parallelized",
-        output_dtypes=[float],
-    )
-    _sy_at = xr.apply_ufunc(
-        _slope_y,
-        ds[center_y_var],
-        input_core_dims=[["component"]],
-        output_core_dims=[["component"]],
-        vectorize=True,
-        dask="parallelized",
-        output_dtypes=[float],
-    )
-    ds["x0_world_err"] = xr.apply_ufunc(
-        np.multiply,
-        _sx_at,
-        ds[err_x_var],
-        input_core_dims=[["component"], ["component"]],
-        output_core_dims=[["component"]],
-        vectorize=True,
-        dask="parallelized",
-        output_dtypes=[float],
-    )
-    ds["y0_world_err"] = xr.apply_ufunc(
-        np.multiply,
-        _sy_at,
-        ds[err_y_var],
-        input_core_dims=[["component"], ["component"]],
-        output_core_dims=[["component"]],
-        vectorize=True,
-        dask="parallelized",
-        output_dtypes=[float],
-    )
-
-    # Self-documenting attrs
-    ds["x0_world"].attrs["description"] = (
-        "Component center x in world coordinates (interpolated from pixel index)."
-    )
-    ds["y0_world"].attrs["description"] = (
-        "Component center y in world coordinates (interpolated from pixel index)."
-    )
-    ds["x0_world_err"].attrs["description"] = (
-        "1-sigma uncertainty of x0_world via local axis slope."
-    )
-    ds["y0_world_err"].attrs["description"] = (
-        "1-sigma uncertainty of y0_world via local axis slope."
-    )
-    return ds
+    for name, axis in (("x0", cx), ("y0", cy)):
+        index, values = _prepare_pixel_center_interp(axis)
+        center = ds[f"{name}_pixel"]
+        ds[f"{name}_world"] = _map_elements(np.interp, center, xp=index, fp=values)
+        step = np.abs(np.gradient(values))
+        scale = _map_elements(np.interp, center, xp=index, fp=step)
+        ds[f"{name}_world_err"] = scale * ds[f"{name}_pixel_err"]
+        ds[f"{name}_world"].attrs["description"] = (
+            f"Component center {name[0]} in world coordinates "
+            "(interpolated from pixel index)."
+        )
+        ds[f"{name}_world_err"].attrs["description"] = (
+            f"1-sigma uncertainty of {name}_world via local axis slope."
+        )
 
 
-def _add_variance_explained(ds: xr.Dataset) -> xr.Dataset:
+def _add_variance_explained(ds: xr.Dataset) -> None:
     """
     Attach a descriptive metadata note to the variance-explained result variable.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Result dataset containing a ``variance_explained`` variable.
+        Result dataset containing a ``variance_explained`` variable; changed in
+        place: an expanded explanatory note is stored in
+        ``ds["variance_explained"].attrs["note"]``.
 
     Returns
     -------
-    xr.Dataset
-        The same dataset with an expanded explanatory note stored in
-        ``ds["variance_explained"].attrs["note"]``.
+    None
 
     Notes
     -----
@@ -1750,100 +1331,51 @@ def _add_variance_explained(ds: xr.Dataset) -> xr.Dataset:
         "  • Verify frame/scale (pixel vs world, local pixel size)\n"
         "  • If noise is high, a low value can be expected — consider SNR or weighting in the fit"
     )
-    return ds
 
 
-def _build_call(
-    _inspect,
-    _param,
-):
+def _build_call(param: Mapping[str, Any]) -> str:
     """
     Build a compact string representation of the user call for result metadata.
 
     Parameters
     ----------
-    _inspect : module-like object
-        Object expected to provide ``signature`` for ``fit_multi_gaussian2d``.
-        Typically the standard-library ``inspect`` module.
-    _param : dict
-        Mapping of runtime parameter names to values.
+    param : Mapping[str, Any]
+        Arguments of :func:`fit_multi_gaussian2d`, summarized with
+        :func:`_summarize_metadata_value`.
 
     Returns
     -------
     str
-        Best-effort call string that includes only arguments differing from their
-        default values.
-
-    Notes
-    -----
-    If introspection fails for any reason, the helper falls back to the generic
-    string ``"fit_multi_gaussian2d(...)"``.
+        Call string with the arguments that differ from their default values.
     """
-    _call = "fit_multi_gaussian2d("
-    try:
-        if _inspect is not None:
-            _sig = _inspect.signature(fit_multi_gaussian2d)
-            _defs = {k: v.default for k, v in _sig.parameters.items()}
-            _pairs = []
-            for k, v in _param.items():
-                dv = _defs.get(k, object())
-                try:
-                    same = v == dv
-                except Exception:
-                    same = False
-                if (v is None and dv is None) or same:
-                    continue
-                _pairs.append(f"{k}={_summarize_metadata_value(v)}")
-            _call += ", ".join(_pairs)
-        _call += ")"
-    except Exception:
-        _call = "fit_multi_gaussian2d(...)"
-    return _call
+    signature = inspect.signature(fit_multi_gaussian2d).parameters
+    arguments = ", ".join(
+        f"{name}={_summarize_metadata_value(value)}"
+        for name, value in param.items()
+        if value != signature[name].default
+    )
+    return f"fit_multi_gaussian2d({arguments})"
 
 
-def _add_angle_attrs(ds, conv, frame):
+def _add_angle_attrs(ds: xr.Dataset, conv: str) -> None:
     """
-    Add shared angle metadata to the published angle variables in a result dataset.
+    Add the convention, the frame and the unit to the angle variables of a result.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Result dataset containing the theta variables produced by the fitter.
+        Result dataset containing the theta variables produced by the fitter;
+        changed in place: the angle metadata is populated.
     conv : str
-        Angle convention label. Supported public choices are ``"math"`` and ``"pa"``.
-    frame : str
-        Frame label requested by the caller. Current result variables use ``"pixel"``
-        and ``"world"`` frame tags; this argument is retained for call-site symmetry.
-
-    Returns
-    -------
-    xr.Dataset
-        The same dataset with angle metadata populated.
-
-    Notes
-    -----
-    The helper updates the published theta aliases plus the explicit
-    ``*_math``/``*_pa`` variants in place.
+        Convention of ``theta_pixel`` and ``theta_world``: ``"math"`` or ``"pa"``.
     """
-    for _name, _frame, _conv in (
-        ("theta_pixel", "pixel", conv),
-        ("theta_pixel_err", "pixel", conv),
-        ("theta_pixel_math", "pixel", "math"),
-        ("theta_pixel_math_err", "pixel", "math"),
-        ("theta_pixel_pa", "pixel", "pa"),
-        ("theta_pixel_pa_err", "pixel", "pa"),
-        ("theta_world", "world", conv),
-        ("theta_world_err", "world", conv),
-        ("theta_world_math", "world", "math"),
-        ("theta_world_math_err", "world", "math"),
-        ("theta_world_pa", "world", "pa"),
-        ("theta_world_pa_err", "world", "pa"),
-    ):
-        if _name in ds:
-            ds[_name].attrs["convention"] = _conv
-            ds[_name].attrs["frame"] = _frame
-            ds[_name].attrs["units"] = "rad"
-    return ds
+    for frame in ("pixel", "world"):
+        for suffix, convention in (("", conv), ("_math", "math"), ("_pa", "pa")):
+            for name in (f"theta_{frame}{suffix}", f"theta_{frame}{suffix}_err"):
+                if name in ds:
+                    ds[name].attrs.update(
+                        convention=convention, frame=frame, units="rad"
+                    )
 
 
 @dataclass
@@ -1861,8 +1393,6 @@ class _FitExecutionContext:
         Name of the x dimension used by the fit plane.
     dim_y : str
         Name of the y dimension used by the fit plane.
-    core : list[str]
-        Core dimensions passed to ``xarray.apply_ufunc`` for the fit plane.
     coord_x : np.ndarray | None
         Attached x-axis coordinate values from ``da_tr`` when present.
     coord_y : np.ndarray | None
@@ -1870,10 +1400,6 @@ class _FitExecutionContext:
     has_explicit_public_coords : bool
         Whether the original public input carried explicit coordinates on both fit
         axes, as opposed to synthetic wrapper coordinates added for raw arrays.
-    sx_sign : float
-        Orientation sign inferred from the x axis.
-    sy_sign : float
-        Orientation sign inferred from the y axis.
     is_left_handed : bool
         Whether the two axes form a left-handed image frame.
 
@@ -1888,13 +1414,19 @@ class _FitExecutionContext:
     da_tr: xr.DataArray
     dim_x: str
     dim_y: str
-    core: list[str]
     coord_x: np.ndarray | None
     coord_y: np.ndarray | None
     has_explicit_public_coords: bool
-    sx_sign: float
-    sy_sign: float
     is_left_handed: bool
+
+    @property
+    def has_attached_world_axes(self) -> bool:
+        """Whether the public input has coordinates from which world values follow."""
+        return (
+            self.has_explicit_public_coords
+            and _axis_is_valid(self.coord_x)
+            and _axis_is_valid(self.coord_y)
+        )
 
 
 def _build_fit_execution_context(
@@ -1941,29 +1473,24 @@ def _build_fit_execution_context(
     )
     # Normalize to trailing (y, x) because image planes are stored in row/column
     # memory order internally even though the public fit-plane API is (x, y).
-    da_tr = da_in.transpose(
-        *(d for d in da_in.dims if d not in (dim_y, dim_x)), dim_y, dim_x
+    da_tr = da_in.transpose(..., dim_y, dim_x)
+    coord_x, coord_y = (
+        np.asarray(da_tr.coords[dim].values, dtype=float)
+        if dim in da_tr.coords
+        else None
+        for dim in (dim_x, dim_y)
     )
-    coord_x = np.asarray(da_tr.coords[dim_x].values) if dim_x in da_tr.coords else None
-    coord_y = np.asarray(da_tr.coords[dim_y].values) if dim_y in da_tr.coords else None
-    has_explicit_public_coords = (
-        isinstance(data, xr.DataArray) and dim_x in data.coords and dim_y in data.coords
-    )
-    sx_sign = _axis_sign(coord_x)
-    sy_sign = _axis_sign(coord_y)
     return _FitExecutionContext(
         da_in=da_in,
         da_tr=da_tr,
         dim_x=dim_x,
         dim_y=dim_y,
-        # Core gufunc dimensions follow the internal plane storage order (y, x).
-        core=[dim_y, dim_x],
         coord_x=coord_x,
         coord_y=coord_y,
-        has_explicit_public_coords=has_explicit_public_coords,
-        sx_sign=sx_sign,
-        sy_sign=sy_sign,
-        is_left_handed=(sx_sign * sy_sign) < 0.0,
+        has_explicit_public_coords=(
+            not unlabeled_input and coord_x is not None and coord_y is not None
+        ),
+        is_left_handed=_axis_sign(coord_x) * _axis_sign(coord_y) < 0.0,
     )
 
 
@@ -2081,42 +1608,95 @@ def _resolve_fit_mask(
             raise TypeError("selection.select_mask returned unsupported mask type")
     elif isinstance(mask, xr.DataArray):
         mda = mask
+    elif getattr(mask, "ndim", None) == 2:
+        # A plain 2-D mask of raw input data has the public plane order of that data:
+        # with these labels, the alignment below applies the same transpose to (y, x)
+        # that made da_tr. A plain mask of a DataArray is in row/column order.
+        mda = xr.DataArray(mask, dims=raw_plane_dims or (dim_y, dim_x))
     else:
-        if getattr(mask, "ndim", None) == 2:
-            if raw_plane_dims is not None:
-                # Plain 2-D masks supplied alongside raw input data are assumed to
-                # use the same public plane order as that raw data. Label them with
-                # the original public x/y dim order here and let xarray alignment
-                # apply the same public -> internal (y, x) transpose that created
-                # da_tr from the raw image.
-                mda = xr.DataArray(mask, dims=list(raw_plane_dims))
-            else:
-                # Without raw-plane context we only know about the internal fit
-                # view, so fall back to treating the bare mask as already stored in
-                # row/column order.
-                mda = xr.DataArray(mask, dims=[dim_y, dim_x])
-        else:
-            mda = xr.DataArray(mask, dims=da_tr.dims)
+        mda = xr.DataArray(mask, dims=da_tr.dims)
 
     mda = mda.astype(bool)
     mda, _ = xr.align(mda, da_tr, join="right")
     return mda
 
 
+def _width_bounds_to_sigma(bounds: Bounds, n: int) -> Bounds:
+    """
+    Check the public bounds and convert the FWHM bounds into sigma bounds.
+
+    Parameters
+    ----------
+    bounds : dict | None
+        Bounds mapping accepted by :func:`fit_multi_gaussian2d`.
+    n : int
+        Number of Gaussian components.
+
+    Returns
+    -------
+    dict | None
+        Bounds with ``"sigma_x"`` and ``"sigma_y"`` in the place of ``"fwhm_major"``
+        and ``"fwhm_minor"``.
+
+    Notes
+    -----
+    The two FWHM bounds must be given together, and the major interval of a component
+    must not be below its minor interval. Bounds of ``theta`` are refused because the
+    optimizer does not parameterize the major-axis angle directly.
+    """
+    if bounds is None:
+        return None
+    if ("fwhm_major" in bounds) != ("fwhm_minor" in bounds):
+        raise ValueError(
+            "bounds for 'fwhm_major' and 'fwhm_minor' must be provided together."
+        )
+    if "theta" in bounds:
+        raise ValueError(
+            "public bounds for 'theta' are not supported with the current width parameterization."
+        )
+    if "fwhm_major" not in bounds:
+        return bounds
+
+    major, minor = (
+        np.asarray(bounds[name], dtype=float) for name in ("fwhm_major", "fwhm_minor")
+    )
+    for limits in (major, minor):
+        if limits.shape not in ((2,), (n, 2)):
+            raise ValueError(
+                "paired 'fwhm_major'/'fwhm_minor' bounds must each have shape "
+                f"(2,), or ({n}, 2) when specified per component; "
+                f"got shape {limits.shape}."
+            )
+    pairs = zip(
+        np.broadcast_to(major, (n, 2)).tolist(),
+        np.broadcast_to(minor, (n, 2)).tolist(),
+        strict=True,
+    )
+    for i, ((major_lo, major_hi), (minor_lo, minor_hi)) in enumerate(pairs):
+        if major_lo < minor_lo or major_hi < minor_hi:
+            raise ValueError(
+                "paired principal-axis bounds must satisfy "
+                f"fwhm_major_lo >= fwhm_minor_lo and fwhm_major_hi >= fwhm_minor_hi "
+                f"for each component; component {i} received "
+                f"major=({major_lo}, {major_hi}) and minor=({minor_lo}, {minor_hi})."
+            )
+
+    def _to_sigma(limits: np.ndarray) -> tuple | list[tuple]:
+        sigma = _sigma_from_fwhm(limits).tolist()
+        return tuple(sigma) if limits.ndim == 1 else [tuple(pair) for pair in sigma]
+
+    other = {k: v for k, v in bounds.items() if k not in ("fwhm_major", "fwhm_minor")}
+    return {**other, "sigma_x": _to_sigma(major), "sigma_y": _to_sigma(minor)}
+
+
 def _prepare_fit_configuration(
-    initial_guesses: None | (np.ndarray | Sequence[dict[str, Number]] | dict[str, Any]),
-    bounds: None | (dict[str, tuple[float, float] | Sequence[tuple[float, float]]]),
+    initial_guesses: InitialGuesses,
+    bounds: Bounds,
     initial_is_fwhm: bool,
     angle: str,
     n_components: int,
-    sx_sign: float,
-    sy_sign: float,
     is_left_handed: bool,
-) -> tuple[
-    np.ndarray | Sequence[dict[str, Number]] | dict[str, Any] | None,
-    dict[str, Any] | None,
-    bool,
-]:
+) -> tuple[dict[str, Any] | None, Bounds, bool]:
     """
     Prepare user-supplied configuration into the optimizer's native representation.
 
@@ -2128,18 +1708,12 @@ def _prepare_fit_configuration(
         Bounds mapping accepted by :func:`fit_multi_gaussian2d`.
     initial_is_fwhm : bool
         Whether array-form width guesses should be interpreted as FWHM and converted
-        to sigma before optimization. Single-component flat ``(6,)`` array-like
-        guesses are normalized to ``(1, 6)`` before this conversion so they follow
-        the same width-handling path as explicit two-dimensional component arrays.
+        to sigma before optimization.
     angle : str
         Public angle convention selector. Supported choices are ``"math"``,
         ``"pa"``, and ``"auto"``. Matching is case-insensitive.
     n_components : int
         Number of Gaussian components.
-    sx_sign : float
-        Orientation sign inferred from the x axis.
-    sy_sign : float
-        Orientation sign inferred from the y axis.
     is_left_handed : bool
         Whether the fit plane is left-handed.
 
@@ -2152,13 +1726,8 @@ def _prepare_fit_configuration(
 
     Notes
     -----
-    Width parameters are always converted into sigma units before reaching the
-    optimizer. Angle guesses are converted into the internal math convention when
-    the public API is operating in PA mode. Public ``fwhm_major`` and
-    ``fwhm_minor`` bounds must be supplied together and must define an ordered
-    principal-axis interval per component, while public ``theta`` bounds are
-    rejected because the optimizer does not parameterize the major-axis angle
-    directly.
+    The optimizer gets the widths as sigma and the angles in the internal math
+    convention.
     """
     angle_normalized = str(angle).lower()
     if angle_normalized not in {"math", "pa", "auto"}:
@@ -2166,146 +1735,21 @@ def _prepare_fit_configuration(
             f"Unsupported angle value {angle!r}. Supported values are "
             "{'math', 'pa', 'auto'}."
         )
-
-    def _convert_array_like_widths_to_sigma(
-        init_like: np.ndarray | Sequence[Number],
-    ) -> np.ndarray | Sequence[Number]:
-        """
-        Convert array-like FWHM width guesses into sigma units for the optimizer.
-
-        Parameters
-        ----------
-        init_like : np.ndarray | Sequence[Number]
-            Array-like initial-guess payload. Supported forms are an explicit
-            ``(n_components, 6)`` array or, when ``n_components == 1``, a flat
-            length-6 array-like value describing one component.
-
-        Returns
-        -------
-        np.ndarray | Sequence[Number]
-            Converted ``numpy`` array when the payload matches a supported packed
-            component layout, otherwise the original object unchanged.
-
-        Notes
-        -----
-        This helper intentionally mirrors the flat-single-component normalization
-        accepted later by :func:`_normalize_initial_guesses` so public FWHM guesses
-        are converted consistently before the optimizer sees them.
-        """
-        arr = np.asarray(init_like, dtype=float)
-        if arr.shape == (6,) and int(n_components) == 1:
-            arr = arr.reshape(1, 6)
-        if arr.shape != (int(n_components), 6):
-            return init_like
-        arr = arr.copy()
-        arr[:, 3] = _sigma_from_fwhm(arr[:, 3])
-        arr[:, 4] = _sigma_from_fwhm(arr[:, 4])
-        return arr
-
-    ig = initial_guesses
-    if ig is not None and initial_is_fwhm:
-        if isinstance(ig, np.ndarray):
-            ig = _convert_array_like_widths_to_sigma(ig)
-        elif (
-            isinstance(ig, list | tuple) and len(ig) > 0 and not isinstance(ig[0], dict)
-        ):
-            ig = _convert_array_like_widths_to_sigma(ig)
-    if isinstance(ig, dict) and "components" in ig:
-        comps = ig["components"]
-        if initial_is_fwhm and (
-            isinstance(comps, np.ndarray)
-            or (
-                isinstance(comps, list | tuple)
-                and len(comps) > 0
-                and not isinstance(comps[0], dict)
-            )
-        ):
-            arr = _convert_array_like_widths_to_sigma(comps)
-            ig = dict(ig)
-            ig["components"] = arr
-    elif isinstance(ig, list | tuple) and ig and isinstance(ig[0], dict):
-        mapped: list[dict[str, Any]] = []
-        for d in ig:
-            dd = dict(d)
-            if "fwhm_major" in dd:
-                dd["sigma_x"] = float(_sigma_from_fwhm(dd.pop("fwhm_major")))
-            if "fwhm_minor" in dd:
-                dd["sigma_y"] = float(_sigma_from_fwhm(dd.pop("fwhm_minor")))
-            mapped.append(dd)
-        ig = mapped
-
     want_pa = (angle_normalized == "pa") or (
         angle_normalized == "auto" and is_left_handed
     )
-    init_for_fit = _convert_init_theta(
-        ig,
-        to_math=want_pa,
-        sx=sx_sign,
-        sy=sy_sign,
-        n=int(n_components),
-    )
-
-    bnds: dict[str, Any] | None = bounds
-    if bounds is not None:
-        has_major = "fwhm_major" in bounds
-        has_minor = "fwhm_minor" in bounds
-        if has_major != has_minor:
-            raise ValueError(
-                "bounds for 'fwhm_major' and 'fwhm_minor' must be provided together."
-            )
-        if "theta" in bounds:
-            raise ValueError(
-                "public bounds for 'theta' are not supported with the current width parameterization."
-            )
-        if has_major and has_minor:
-            major_val = bounds["fwhm_major"]
-            minor_val = bounds["fwhm_minor"]
-
-            def _expand_bound_pairs(value: Any) -> list[tuple[float, float]]:
-                # Detect per-component form: any 2-D array-like (list-of-pairs,
-                # tuple-of-pairs, or numpy array with shape (n, 2)).
-                if np.ndim(value) == 2:
-                    arr2d = np.asarray(value)
-                    if arr2d.shape != (int(n_components), 2):
-                        raise ValueError(
-                            "paired 'fwhm_major'/'fwhm_minor' bounds must each have shape "
-                            f"({int(n_components)}, 2) when specified per component; "
-                            f"got shape {arr2d.shape}."
-                        )
-                    return [(float(row[0]), float(row[1])) for row in arr2d]
-                lo, hi = value  # type: ignore[misc]
-                return [(float(lo), float(hi))] * int(n_components)
-
-            major_pairs = _expand_bound_pairs(major_val)
-            minor_pairs = _expand_bound_pairs(minor_val)
-            for i, ((major_lo, major_hi), (minor_lo, minor_hi)) in enumerate(
-                zip(major_pairs, minor_pairs, strict=False)
-            ):
-                if major_lo < minor_lo or major_hi < minor_hi:
-                    raise ValueError(
-                        "paired principal-axis bounds must satisfy "
-                        f"fwhm_major_lo >= fwhm_minor_lo and fwhm_major_hi >= fwhm_minor_hi "
-                        f"for each component; component {i} received "
-                        f"major=({major_lo}, {major_hi}) and minor=({minor_lo}, {minor_hi})."
-                    )
-        conv = _FWHM2SIG
-        converted: dict[str, Any] = {}
-        for key, value in bounds.items():
-            if key in ("fwhm_major", "fwhm_minor"):
-                target = "sigma_x" if key == "fwhm_major" else "sigma_y"
-                if np.ndim(value) == 2:
-                    converted[target] = [
-                        (float(lo) * conv, float(hi) * conv)
-                        for (lo, hi) in np.asarray(value)
-                    ]
-                else:
-                    lo, hi = value  # type: ignore[misc]
-                    converted[target] = (float(lo) * conv, float(hi) * conv)
-            else:
-                converted[key] = value
-        bnds = converted
-
-    return init_for_fit, bnds, want_pa
+    init_for_fit = None
+    if initial_guesses is not None:
+        offset, components = _parse_initial_guesses(
+            initial_guesses,
+            n_components,
+            widths_are_fwhm=initial_is_fwhm,
+            theta_is_pa=want_pa,
+        )
+        init_for_fit = {"components": components}
+        if offset is not None:
+            init_for_fit["offset"] = offset
+    return init_for_fit, _width_bounds_to_sigma(bounds, n_components), want_pa
 
 
 def _resolve_fit_coordinate_axes(
@@ -2352,14 +1796,11 @@ def _resolve_fit_coordinate_axes(
     )
     if isinstance(original_input, xr.DataArray):
         world_mode = (
-            (coord_type or "world").lower() == "world"
-            and context.has_explicit_public_coords
-            and _axis_is_valid(np.asarray(x1d, dtype=float))
-            and _axis_is_valid(np.asarray(y1d, dtype=float))
-        )
+            coord_type or "world"
+        ).lower() == "world" and context.has_attached_world_axes
     else:
         world_mode = coords is not None
-    return x1d, y1d, bool(world_mode)
+    return x1d, y1d, world_mode
 
 
 def _run_fit_apply_ufunc(
@@ -2370,12 +1811,11 @@ def _run_fit_apply_ufunc(
     n_components: int,
     min_threshold: Number | None,
     max_threshold: Number | None,
-    init_for_fit: None | (np.ndarray | Sequence[dict[str, Number]] | dict[str, Any]),
-    bounds_for_fit: dict[str, Any] | None,
+    init_for_fit: InitialGuesses,
+    bounds_for_fit: Bounds,
     max_nfev: int,
-    return_model: bool,
-    return_residual: bool,
-):
+    planes: Sequence[str],
+) -> tuple[xr.DataArray, ...]:
     """
     Execute the vectorized plane-by-plane Gaussian fit on the prepared coordinate grid.
 
@@ -2401,15 +1841,13 @@ def _run_fit_apply_ufunc(
         Bounds already converted into optimizer-native units.
     max_nfev : int
         Maximum optimizer evaluations.
-    return_model : bool
-        Whether to request model planes from the low-level fitter.
-    return_residual : bool
-        Whether to request residual planes from the low-level fitter.
+    planes : Sequence[str]
+        Image planes to return, from ``"residual"`` and ``"model"``.
 
     Returns
     -------
     tuple
-        Raw tuple of xarray objects returned by the low-level plane-fitting gufunc.
+        The outputs of :func:`_multi_fit_plane_wrapper` for all planes.
 
     Notes
     -----
@@ -2417,52 +1855,35 @@ def _run_fit_apply_ufunc(
     bookkeeping from the public API so that the orchestration code reads as a
     sequence of conceptual steps instead of a large gufunc configuration block.
     """
-    x1d_da = xr.DataArray(x1d, dims=[context.dim_x])
-    y1d_da = xr.DataArray(y1d, dims=[context.dim_y])
-    out_dtypes = (
-        [np.float64] * 6
-        + [np.float64] * 6
-        + [np.float64] * 4
-        + [np.float64, np.float64]
-        + [np.bool_, np.float64]
-        + [np.float64, np.float64]
-    )
-    out_core_dims = (
-        [["component"]] * 6
-        + [["component"]] * 6
-        + [["component"]] * 4
-        + [[], []]
-        + [[], []]
-        # Optional image-plane outputs stay in the internal stored plane order
-        # (y, x) here and are transposed back to public (x, y) later.
-        + [[context.dim_y, context.dim_x], [context.dim_y, context.dim_x]]
-    )
+    # The fitter returns the image planes in its (y, x) order.
+    plane_dims = [context.dim_y, context.dim_x]
     return xr.apply_ufunc(
         _multi_fit_plane_wrapper,
         context.da_tr,
         mask_da,
-        x1d_da,
-        y1d_da,
-        input_core_dims=[context.core, context.core, [context.dim_x], [context.dim_y]],
-        output_core_dims=out_core_dims,
+        xr.DataArray(x1d, dims=[context.dim_x]),
+        xr.DataArray(y1d, dims=[context.dim_y]),
+        input_core_dims=[plane_dims, plane_dims, [context.dim_x], [context.dim_y]],
+        output_core_dims=[["component"]] * 12 + [[]] * 4 + [plane_dims] * len(planes),
         vectorize=True,
         dask="parallelized",
-        output_dtypes=out_dtypes,
-        dask_gufunc_kwargs={"output_sizes": {"component": int(n_components)}},
+        output_dtypes=[float] * 14 + [bool, float] + [float] * len(planes),
+        dask_gufunc_kwargs={"output_sizes": {"component": n_components}},
         kwargs=dict(
-            n_components=int(n_components),
+            n_components=n_components,
             min_threshold=min_threshold,
             max_threshold=max_threshold,
             initial_guesses=init_for_fit,
             bounds=bounds_for_fit,
-            max_nfev=int(max_nfev),
-            return_model=bool(return_model),
-            return_residual=bool(return_residual),
+            max_nfev=max_nfev,
+            planes=planes,
         ),
     )
 
 
-def _canonicalize_fit_outputs(results, want_pa: bool) -> dict[str, xr.DataArray]:
+def _canonicalize_fit_outputs(
+    results: Sequence[xr.DataArray], planes: Sequence[str]
+) -> dict[str, xr.DataArray]:
     """
     Canonicalize raw fitter outputs into a consistent major-axis representation.
 
@@ -2470,102 +1891,168 @@ def _canonicalize_fit_outputs(results, want_pa: bool) -> dict[str, xr.DataArray]
     ----------
     results : tuple
         Raw tuple returned by the vectorized plane-fitting helper.
-    want_pa : bool
-        Whether the public-facing angle aliases should use the PA convention.
+    planes : Sequence[str]
+        Names of the image planes at the end of ``results``.
 
     Returns
     -------
     dict[str, xr.DataArray]
-        Mapping containing canonicalized centers, widths, angles, uncertainties,
-        diagnostic scalars, and optional image-plane outputs.
+        ``amplitude``, ``x0``, ``y0``, ``sigma_major``, ``sigma_minor``, ``theta`` and
+        ``offset`` in the frame of the fit, each with its ``*_err``; ``success``,
+        ``variance_explained`` and the ``planes``.
 
     Notes
     -----
-    The low-level fitter returns widths in sigma units and angles in the internal
-    sign convention. This helper enforces the public invariant that the reported
-    angle always describes the major axis and that the major/minor widths are
-    ordered consistently.
+    ``theta`` is the angle of the major axis in the math convention, in
+    ``[-pi/2, pi/2)``.
     """
-    (
-        amp,
-        x0,
-        y0,
-        sx,
-        sy,
-        th,
-        amp_e,
-        x0_e,
-        y0_e,
-        sx_e,
-        sy_e,
-        th_e,
-        fwhm_maj,
-        fwhm_min,
-        peak,
-        peak_err,
-        offset,
-        offset_e,
-        success,
-        varexp,
-        residual,
-        model,
-    ) = results
-
-    th_math = -th
-    is_major_sx = xr.apply_ufunc(np.greater_equal, sx, sy, dask="parallelized")
-    sx, sy = xr.where(is_major_sx, sx, sy), xr.where(is_major_sx, sy, sx)
-    sx_e, sy_e = xr.where(is_major_sx, sx_e, sy_e), xr.where(is_major_sx, sy_e, sx_e)
-    th_math = xr.where(is_major_sx, th_math, th_math + np.pi / 2)
-
-    def _wrap_halfpi(t):
-        return ((t + np.pi / 2) % np.pi) - np.pi / 2
-
-    th_math = xr.apply_ufunc(_wrap_halfpi, th_math, dask="parallelized", vectorize=True)
-    theta_math = th_math
-    theta_pa = xr.apply_ufunc(
-        _theta_math_to_pa,
-        th_math,
-        input_core_dims=[["component"]],
-        output_core_dims=[["component"]],
-        vectorize=True,
-        dask="parallelized",
-        output_dtypes=[float],
-    )
-    theta_math_err = th_e
-    theta_pa_err = th_e
-    th_public = theta_pa if want_pa else theta_math
-    th_public_err = theta_pa_err if want_pa else theta_math_err
-
+    amp, x0, y0, sx, sy, th, amp_e, x0_e, y0_e, sx_e, sy_e, th_e, *others = results
+    offset, offset_e, success, variance_explained, *images = others
+    is_major_sx = sx >= sy
+    theta = xr.where(is_major_sx, th, th + np.pi / 2)
     return {
-        "amp": amp,
+        "amplitude": amp,
+        "amplitude_err": amp_e,
         "x0": x0,
+        "x0_err": x0_e,
         "y0": y0,
-        "sx": sx,
-        "sy": sy,
-        "amp_e": amp_e,
-        "x0_e": x0_e,
-        "y0_e": y0_e,
-        "sx_e": sx_e,
-        "sy_e": sy_e,
-        "th_e": th_e,
-        "fwhm_maj": fwhm_maj,
-        "fwhm_min": fwhm_min,
-        "peak": peak,
-        "peak_err": peak_err,
+        "y0_err": y0_e,
+        "sigma_major": xr.where(is_major_sx, sx, sy),
+        "sigma_major_err": xr.where(is_major_sx, sx_e, sy_e),
+        "sigma_minor": xr.where(is_major_sx, sy, sx),
+        "sigma_minor_err": xr.where(is_major_sx, sy_e, sx_e),
+        "theta": _wrap_axis_angle(theta),
+        "theta_err": th_e,
         "offset": offset,
-        "offset_e": offset_e,
+        "offset_err": offset_e,
         "success": success,
-        "varexp": varexp,
-        "residual": residual,
-        "model": model,
-        "theta_math": theta_math,
-        "theta_pa": theta_pa,
-        "theta_math_err": theta_math_err,
-        "theta_pa_err": theta_pa_err,
-        "th_public": th_public,
-        "th_public_err": th_public_err,
-        "th_math": th_math,
+        "variance_explained": variance_explained,
+        **dict(zip(planes, images, strict=True)),
     }
+
+
+# The parameters that describe the shape of a component, in the order of
+# _scale_shape_with_errors.
+_SHAPE_NAMES = (
+    "sigma_major",
+    "sigma_minor",
+    "theta",
+    "sigma_major_err",
+    "sigma_minor_err",
+    "theta_err",
+)
+
+
+def _scale_shape_with_errors(
+    sigma_major: np.ndarray,
+    sigma_minor: np.ndarray,
+    theta: np.ndarray,
+    sigma_major_err: np.ndarray,
+    sigma_minor_err: np.ndarray,
+    theta_err: np.ndarray,
+    scale_x: np.ndarray,
+    scale_y: np.ndarray,
+) -> tuple[np.ndarray, ...]:
+    """
+    Convert component shapes and their uncertainties to other axis units.
+
+    Parameters
+    ----------
+    sigma_major, sigma_minor, theta : np.ndarray
+        Shape of each component, with ``theta`` in the math convention.
+    sigma_major_err, sigma_minor_err, theta_err : np.ndarray
+        One-sigma uncertainties of the shape.
+    scale_x, scale_y : np.ndarray
+        New units per old unit at each component.
+
+    Returns
+    -------
+    tuple[np.ndarray, ...]
+        The six values of the shape in the new units, in the same order.
+
+    Notes
+    -----
+    The derivatives are finite differences. The uncertainty of a new width comes from
+    the two old widths, the uncertainty of the new angle from the old angle.
+    """
+    shape = (sigma_major, sigma_minor, theta)
+    steps = (1e-3 * sigma_major, 1e-3 * sigma_minor, 1e-3)
+
+    def _derivative(i: int) -> np.ndarray:
+        """Return the derivative of the new shape with respect to old parameter i."""
+        step = steps[i]
+        above, below = (
+            np.stack(
+                scale_gaussian(
+                    *shape[:i], shape[i] + change, *shape[i + 1 :], scale_x, scale_y
+                )
+            )
+            for change in (step, -step)
+        )
+        difference = above - below
+        difference[2] = _wrap_axis_angle(difference[2])
+        return difference / (2.0 * step)
+
+    new_major_err, new_minor_err = np.hypot(
+        _derivative(0)[:2] * sigma_major_err, _derivative(1)[:2] * sigma_minor_err
+    )
+    new_theta_err = np.abs(_derivative(2)[2]) * theta_err
+    return (
+        *scale_gaussian(*shape, scale_x, scale_y),
+        new_major_err,
+        new_minor_err,
+        new_theta_err,
+    )
+
+
+def _local_pixel_scale(axis: np.ndarray, center_pixel: xr.DataArray) -> xr.DataArray:
+    """Return the world units per pixel of ``axis`` at the pixel nearest to each center."""
+
+    def _step_at(center: np.ndarray, step: np.ndarray) -> np.ndarray:
+        # A failed fit has the center NaN; its results stay NaN for each step.
+        nearest = np.nan_to_num(np.rint(center)).astype(int)
+        return np.take(step, nearest, mode="clip")
+
+    return _map_elements(_step_at, center_pixel, step=np.gradient(axis))
+
+
+def _shape_variables(
+    frame: str, shape: Mapping[str, xr.DataArray], want_pa: bool
+) -> dict[str, xr.DataArray]:
+    """
+    Name the published shape variables of one coordinate frame.
+
+    Parameters
+    ----------
+    frame : str
+        ``"pixel"`` or ``"world"``.
+    shape : Mapping[str, xr.DataArray]
+        The parameters of ``_SHAPE_NAMES`` in this frame.
+    want_pa : bool
+        Whether ``theta_<frame>`` uses the PA convention.
+
+    Returns
+    -------
+    dict[str, xr.DataArray]
+        The widths as sigma and FWHM and the angle in each convention, each with its
+        uncertainty.
+    """
+    theta_math = shape["theta"]
+    theta_pa = _map_elements(_theta_math_to_pa, theta_math)
+    variables = {}
+    for axis in ("major", "minor"):
+        for suffix in ("", "_err"):
+            sigma = shape[f"sigma_{axis}{suffix}"]
+            variables[f"sigma_{axis}_{frame}{suffix}"] = sigma
+            variables[f"fwhm_{axis}_{frame}{suffix}"] = sigma * _SIG2FWHM
+    for suffix, theta in (
+        ("", theta_pa if want_pa else theta_math),
+        ("_math", theta_math),
+        ("_pa", theta_pa),
+    ):
+        variables[f"theta_{frame}{suffix}"] = theta
+        variables[f"theta_{frame}{suffix}_err"] = shape["theta_err"]
+    return variables
 
 
 def _build_published_parameter_dataset(
@@ -2609,621 +2096,95 @@ def _build_published_parameter_dataset(
     usable explicit fit-axis coordinates, or when the optimizer ran natively in
     world coordinates from explicit raw-array coordinate vectors.
     """
-    x0 = fit["x0"]
-    y0 = fit["y0"]
-    sx = fit["sx"]
-    sy = fit["sy"]
-    x0_e = fit["x0_e"]
-    y0_e = fit["y0_e"]
-    sx_e = fit["sx_e"]
-    sy_e = fit["sy_e"]
-    th_math = fit["th_math"]
-    theta_math = fit["theta_math"]
-    theta_pa = fit["theta_pa"]
-    theta_math_err = fit["theta_math_err"]
-    theta_pa_err = fit["theta_pa_err"]
-    th_public = fit["th_public"]
-    th_public_err = fit["th_public_err"]
-    coord_x = (
-        None if context.coord_x is None else np.asarray(context.coord_x, dtype=float)
-    )
-    coord_y = (
-        None if context.coord_y is None else np.asarray(context.coord_y, dtype=float)
-    )
-    attached_world_axes = (
-        context.has_explicit_public_coords
-        and coord_x is not None
-        and coord_y is not None
-        and _axis_is_valid(coord_x)
-        and _axis_is_valid(coord_y)
-    )
-    publish_world = bool(world_mode or attached_world_axes)
+    native_shape = {name: fit[name] for name in _SHAPE_NAMES}
 
+    def _scaled_shape(scale_x: xr.DataArray, scale_y: xr.DataArray) -> dict:
+        values = _map_elements(
+            _scale_shape_with_errors,
+            *native_shape.values(),
+            scale_x,
+            scale_y,
+            n_outputs=len(_SHAPE_NAMES),
+        )
+        return dict(zip(_SHAPE_NAMES, values, strict=True))
+
+    centers = {}
     if world_mode:
-        nx = x1d.shape[0]
-        ny = y1d.shape[0]
-        x_idx_axis = np.arange(nx, dtype=float)
-        y_idx_axis = np.arange(ny, dtype=float)
-        # Convert fitted world-coordinate centers back onto pixel-index axes. The
-        # physical world axes may ascend or descend, but np.interp requires an
-        # increasing source axis, so prepare both axis pairs through the shared
-        # monotonic helper before vectorized interpolation.
-        x_interp_src, x_interp_dst = _prepare_interp_pair(x1d, x_idx_axis)
-        y_interp_src, y_interp_dst = _prepare_interp_pair(y1d, y_idx_axis)
-        if x_interp_src is None or y_interp_src is None:
-            raise ValueError(
-                "world_mode requires strictly monotonic finite coordinate axes "
-                "for world-to-pixel center interpolation."
-            )
-        x0_pixel = xr.apply_ufunc(
-            np.interp,
-            x0,
-            xr.DataArray(x_interp_src, dims=[context.dim_x]),
-            xr.DataArray(x_interp_dst, dims=[context.dim_x]),
-            input_core_dims=[["component"], [context.dim_x], [context.dim_x]],
-            output_core_dims=[["component"]],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
-        y0_pixel = xr.apply_ufunc(
-            np.interp,
-            y0,
-            xr.DataArray(y_interp_src, dims=[context.dim_y]),
-            xr.DataArray(y_interp_dst, dims=[context.dim_y]),
-            input_core_dims=[["component"], [context.dim_y], [context.dim_y]],
-            output_core_dims=[["component"]],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
-        gx = np.gradient(x1d.astype(float))
-        gy = np.gradient(y1d.astype(float))
-        x0i = (
-            xr.apply_ufunc(
-                np.rint,
-                x0_pixel,
-                input_core_dims=[["component"]],
-                output_core_dims=[["component"]],
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float],
-            )
-            .clip(0, nx - 1)
-            .astype(int)
-        )
-        y0i = (
-            xr.apply_ufunc(
-                np.rint,
-                y0_pixel,
-                input_core_dims=[["component"]],
-                output_core_dims=[["component"]],
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float],
-            )
-            .clip(0, ny - 1)
-            .astype(int)
-        )
-        dx_local = xr.apply_ufunc(
-            np.take,
-            xr.DataArray(gx, dims=[context.dim_x]),
-            x0i,
-            input_core_dims=[[context.dim_x], ["component"]],
-            output_core_dims=[["component"]],
-            kwargs={"axis": 0, "mode": "clip"},
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
-        dy_local = xr.apply_ufunc(
-            np.take,
-            xr.DataArray(gy, dims=[context.dim_y]),
-            y0i,
-            input_core_dims=[[context.dim_y], ["component"]],
-            output_core_dims=[["component"]],
-            kwargs={"axis": 0, "mode": "clip"},
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
-
-        def _world_to_pixel_cov(sigx, sigy, theta, dx, dy):
-            c = np.cos(theta)
-            s = np.sin(theta)
-            a = (c * c) * sigx * sigx + (s * s) * sigy * sigy
-            b = (s * c) * (sigx * sigx - sigy * sigy)
-            d = (s * s) * sigx * sigx + (c * c) * sigy * sigy
-            invdx2 = 1.0 / (dx * dx)
-            invdy2 = 1.0 / (dy * dy)
-            A = a * invdx2
-            B = b * (1.0 / (dx * dy))
-            D = d * invdy2
-            tr = A + D
-            det = A * D - B * B
-            tmp = np.sqrt(np.maximum(tr * tr / 4.0 - det, 0.0))
-            lam1 = tr / 2.0 + tmp
-            lam2 = tr / 2.0 - tmp
-            theta_p = 0.5 * np.arctan2(2 * B, A - D)
-            lam_max = np.maximum(lam1, lam2)
-            lam_min = np.minimum(lam1, lam2)
-            return (
-                np.sqrt(np.maximum(lam_max, 0.0)),
-                np.sqrt(np.maximum(lam_min, 0.0)),
-                theta_p,
-            )
-
-        sigma_major_pixel, sigma_minor_pixel, theta_pixel_math = xr.apply_ufunc(
-            _world_to_pixel_cov,
-            sx,
-            sy,
-            th_math,
-            dx_local,
-            dy_local,
-            input_core_dims=[["component"]] * 5,
-            output_core_dims=[["component"], ["component"], ["component"]],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float, float, float],
-        )
-        theta_pixel_pa = xr.apply_ufunc(
-            _theta_math_to_pa,
-            theta_pixel_math,
-            input_core_dims=[["component"]],
-            output_core_dims=[["component"]],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
-        theta_pixel = theta_pixel_pa if want_pa else theta_pixel_math
-        fwhm_major_pixel = sigma_major_pixel * _SIG2FWHM
-        fwhm_minor_pixel = sigma_minor_pixel * _SIG2FWHM
-        if publish_world:
-            theta_world = th_public
-            theta_world_err = th_public_err
-            theta_world_math = theta_math
-            theta_world_pa = theta_pa
-            theta_world_math_err = theta_math_err
-            theta_world_pa_err = theta_pa_err
-
-        def _fd_sigma_world_to_pixel(sigx, sigy, theta, dx, dy, epsx, epsy):
-            s1M, s1m, _ = _world_to_pixel_cov(sigx + epsx, sigy, theta, dx, dy)
-            s2M, s2m, _ = _world_to_pixel_cov(sigx - epsx, sigy, theta, dx, dy)
-            dM_dsx = (s1M - s2M) / (2.0 * epsx)
-            dm_dsx = (s1m - s2m) / (2.0 * epsx)
-            s1M, s1m, _ = _world_to_pixel_cov(sigx, sigy + epsy, theta, dx, dy)
-            s2M, s2m, _ = _world_to_pixel_cov(sigx, sigy - epsy, theta, dx, dy)
-            dM_dsy = (s1M - s2M) / (2.0 * epsy)
-            dm_dsy = (s1m - s2m) / (2.0 * epsy)
-            return dM_dsx, dm_dsx, dM_dsy, dm_dsy
-
-        epsx = xr.apply_ufunc(
-            lambda v: 1e-6 + 1e-3 * np.abs(v), sx, dask="parallelized"
-        )
-        epsy = xr.apply_ufunc(
-            lambda v: 1e-6 + 1e-3 * np.abs(v), sy, dask="parallelized"
-        )
-        dM_dsx, dm_dsx, dM_dsy, dm_dsy = xr.apply_ufunc(
-            _fd_sigma_world_to_pixel,
-            sx,
-            sy,
-            th_math,
-            dx_local,
-            dy_local,
-            epsx,
-            epsy,
-            input_core_dims=[["component"]] * 7,
-            output_core_dims=[
-                ["component"],
-                ["component"],
-                ["component"],
-                ["component"],
-            ],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float, float, float, float],
-        )
-        sigma_major_pixel_err = xr.apply_ufunc(
-            lambda a, b, c, d: np.sqrt((a * b) ** 2 + (c * d) ** 2),
-            dM_dsx,
-            sx_e,
-            dM_dsy,
-            sy_e,
-            input_core_dims=[["component"]] * 4,
-            output_core_dims=[["component"]],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
-        sigma_minor_pixel_err = xr.apply_ufunc(
-            lambda a, b, c, d: np.sqrt((a * b) ** 2 + (c * d) ** 2),
-            dm_dsx,
-            sx_e,
-            dm_dsy,
-            sy_e,
-            input_core_dims=[["component"]] * 4,
-            output_core_dims=[["component"]],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
-
-        def _dtheta_pix_dtheta_world(sigx, sigy, theta, dx, dy, eps):
-            _, _, t1 = _world_to_pixel_cov(sigx, sigy, theta + eps, dx, dy)
-            _, _, t2 = _world_to_pixel_cov(sigx, sigy, theta - eps, dx, dy)
-            return (t1 - t2) / (2.0 * eps)
-
-        epst = xr.apply_ufunc(
-            lambda v: 1e-6 + 1e-3 * np.abs(v), th_math, dask="parallelized"
-        )
-        dtdt = xr.apply_ufunc(
-            _dtheta_pix_dtheta_world,
-            sx,
-            sy,
-            th_math,
-            dx_local,
-            dy_local,
-            epst,
-            input_core_dims=[["component"]] * 6,
-            output_core_dims=[["component"]],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
-        theta_pixel_math_err = theta_pixel_err = xr.apply_ufunc(
-            np.multiply,
-            xr.apply_ufunc(np.abs, dtdt, dask="parallelized"),
-            fit["th_e"],
-            input_core_dims=[["component"], ["component"]],
-            output_core_dims=[["component"]],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
-        theta_pixel_pa_err = theta_pixel_math_err
-        x0_pixel_err = xr.apply_ufunc(
-            np.divide,
-            x0_e,
-            dx_local,
-            input_core_dims=[["component"], ["component"]],
-            output_core_dims=[["component"]],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
-        y0_pixel_err = xr.apply_ufunc(
-            np.divide,
-            y0_e,
-            dy_local,
-            input_core_dims=[["component"], ["component"]],
-            output_core_dims=[["component"]],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
-        if publish_world:
-            sigma_major_world = xr.apply_ufunc(np.maximum, sx, sy, dask="parallelized")
-            sigma_minor_world = xr.apply_ufunc(np.minimum, sx, sy, dask="parallelized")
-            is_sx_major_w = xr.apply_ufunc(
-                np.greater_equal, sx, sy, dask="parallelized"
-            )
-            sigma_major_world_err = xr.where(is_sx_major_w, sx_e, sy_e)
-            sigma_minor_world_err = xr.where(is_sx_major_w, sy_e, sx_e)
-            fwhm_major_world = sigma_major_world * _SIG2FWHM
-            fwhm_minor_world = sigma_minor_world * _SIG2FWHM
-            fwhm_major_world_err = sigma_major_world_err * _SIG2FWHM
-            fwhm_minor_world_err = sigma_minor_world_err * _SIG2FWHM
-        fwhm_major_pixel_err = sigma_major_pixel_err * _SIG2FWHM
-        fwhm_minor_pixel_err = sigma_minor_pixel_err * _SIG2FWHM
+        scales = []
+        for name, axis in (("x0", x1d), ("y0", y1d)):
+            # The world axes may ascend or descend, but np.interp requires an
+            # increasing source axis.
+            source, index = _prepare_interp_pair(axis, np.arange(axis.size))
+            if source is None:
+                raise ValueError(
+                    "world_mode requires strictly monotonic finite coordinate axes "
+                    "for world-to-pixel center interpolation."
+                )
+            center = _map_elements(np.interp, fit[name], xp=source, fp=index)
+            scale = _local_pixel_scale(axis, center)
+            centers[f"{name}_pixel"] = center
+            centers[f"{name}_pixel_err"] = fit[f"{name}_err"] / np.abs(scale)
+            scales.append(scale)
+        shapes = {
+            "pixel": _scaled_shape(*(1.0 / scale for scale in scales)),
+            "world": native_shape,
+        }
     else:
-        x0_pixel, y0_pixel = x0, y0
-        sigma_major_pixel = xr.apply_ufunc(np.maximum, sx, sy, dask="parallelized")
-        sigma_minor_pixel = xr.apply_ufunc(np.minimum, sx, sy, dask="parallelized")
-        theta_pixel_math = th_math
-        theta_pixel_pa = xr.apply_ufunc(
-            _theta_math_to_pa,
-            th_math,
-            input_core_dims=[["component"]],
-            output_core_dims=[["component"]],
-            vectorize=True,
-            dask="parallelized",
-            output_dtypes=[float],
-        )
-        theta_pixel = theta_pixel_pa if want_pa else theta_pixel_math
-        fwhm_major_pixel = xr.apply_ufunc(
-            np.maximum, sx * _SIG2FWHM, sy * _SIG2FWHM, dask="parallelized"
-        )
-        fwhm_minor_pixel = xr.apply_ufunc(
-            np.minimum, sx * _SIG2FWHM, sy * _SIG2FWHM, dask="parallelized"
-        )
-        theta_pixel_math_err = theta_math_err
-        theta_pixel_pa_err = theta_pa_err
-        theta_pixel_err = th_public_err
-        x0_pixel_err, y0_pixel_err = x0_e, y0_e
-        is_sx_major_p = xr.apply_ufunc(np.greater_equal, sx, sy, dask="parallelized")
-        sigma_major_pixel_err = xr.where(is_sx_major_p, sx_e, sy_e)
-        sigma_minor_pixel_err = xr.where(is_sx_major_p, sy_e, sx_e)
-        fwhm_major_pixel_err = sigma_major_pixel_err * _SIG2FWHM
-        fwhm_minor_pixel_err = sigma_minor_pixel_err * _SIG2FWHM
-
-        def _pixel_to_world_cov(sigx, sigy, theta, dx, dy):
-            c = np.cos(theta)
-            s = np.sin(theta)
-            Sxx = (c * c) * sigx * sigx + (s * s) * sigy * sigy
-            Sxy = (s * c) * (sigx * sigx - sigy * sigy)
-            Syy = (s * s) * sigx * sigx + (c * c) * sigy * sigy
-            A = (dx * dx) * Sxx
-            B = (dx * dy) * Sxy
-            D = (dy * dy) * Syy
-            tr = A + D
-            det = A * D - B * B
-            tmp = np.sqrt(np.maximum(tr * tr / 4.0 - det, 0.0))
-            lam1 = tr / 2.0 + tmp
-            lam2 = tr / 2.0 - tmp
-            theta_w = 0.5 * np.arctan2(2 * B, A - D)
-            lam_max = np.maximum(lam1, lam2)
-            lam_min = np.minimum(lam1, lam2)
-            return (
-                np.sqrt(np.maximum(lam_max, 0.0)),
-                np.sqrt(np.maximum(lam_min, 0.0)),
-                theta_w,
+        for name in ("x0", "y0"):
+            centers[f"{name}_pixel"] = fit[name]
+            centers[f"{name}_pixel_err"] = fit[f"{name}_err"]
+        shapes = {"pixel": native_shape}
+        if context.has_attached_world_axes:
+            shapes["world"] = _scaled_shape(
+                _local_pixel_scale(context.coord_x, fit["x0"]),
+                _local_pixel_scale(context.coord_y, fit["y0"]),
             )
 
-        def _fd_sigma_pixel_to_world(sigx, sigy, theta, dx, dy, epsx, epsy):
-            s1M, s1m, _ = _pixel_to_world_cov(sigx + epsx, sigy, theta, dx, dy)
-            s2M, s2m, _ = _pixel_to_world_cov(sigx - epsx, sigy, theta, dx, dy)
-            dM_dsx = (s1M - s2M) / (2.0 * epsx)
-            dm_dsx = (s1m - s2m) / (2.0 * epsx)
-            s1M, s1m, _ = _pixel_to_world_cov(sigx, sigy + epsy, theta, dx, dy)
-            s2M, s2m, _ = _pixel_to_world_cov(sigx, sigy - epsy, theta, dx, dy)
-            dM_dsy = (s1M - s2M) / (2.0 * epsy)
-            dm_dsy = (s1m - s2m) / (2.0 * epsy)
-            return dM_dsx, dm_dsx, dM_dsy, dm_dsy
-
-        def _dtheta_world_dtheta_pixel(sigx, sigy, theta, dx, dy, eps):
-            _, _, t1 = _pixel_to_world_cov(sigx, sigy, theta + eps, dx, dy)
-            _, _, t2 = _pixel_to_world_cov(sigx, sigy, theta - eps, dx, dy)
-            return (t1 - t2) / (2.0 * eps)
-
-        if publish_world:
-            gx = np.gradient(coord_x.astype(float))
-            gy = np.gradient(coord_y.astype(float))
-            x0i = (
-                xr.apply_ufunc(
-                    np.rint,
-                    x0_pixel,
-                    input_core_dims=[["component"]],
-                    output_core_dims=[["component"]],
-                    vectorize=True,
-                    dask="parallelized",
-                    output_dtypes=[float],
-                )
-                .clip(0, coord_x.shape[0] - 1)
-                .astype(int)
-            )
-            y0i = (
-                xr.apply_ufunc(
-                    np.rint,
-                    y0_pixel,
-                    input_core_dims=[["component"]],
-                    output_core_dims=[["component"]],
-                    vectorize=True,
-                    dask="parallelized",
-                    output_dtypes=[float],
-                )
-                .clip(0, coord_y.shape[0] - 1)
-                .astype(int)
-            )
-            dx_local = xr.apply_ufunc(
-                np.take,
-                xr.DataArray(gx, dims=[context.dim_x]),
-                x0i,
-                input_core_dims=[[context.dim_x], ["component"]],
-                output_core_dims=[["component"]],
-                kwargs={"axis": 0, "mode": "clip"},
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float],
-            )
-            dy_local = xr.apply_ufunc(
-                np.take,
-                xr.DataArray(gy, dims=[context.dim_y]),
-                y0i,
-                input_core_dims=[[context.dim_y], ["component"]],
-                output_core_dims=[["component"]],
-                kwargs={"axis": 0, "mode": "clip"},
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float],
-            )
-            sigma_major_world, sigma_minor_world, theta_world_math = xr.apply_ufunc(
-                _pixel_to_world_cov,
-                sx,
-                sy,
-                th_math,
-                dx_local,
-                dy_local,
-                input_core_dims=[["component"]] * 5,
-                output_core_dims=[["component"], ["component"], ["component"]],
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float, float, float],
-            )
-            theta_world_pa = xr.apply_ufunc(
-                _theta_math_to_pa,
-                theta_world_math,
-                input_core_dims=[["component"]],
-                output_core_dims=[["component"]],
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float],
-            )
-            theta_world = theta_world_pa if want_pa else theta_world_math
-            epst_w = xr.apply_ufunc(
-                lambda v: 1e-6 + 1e-3 * np.abs(v), th_math, dask="parallelized"
-            )
-            dtdt_w = xr.apply_ufunc(
-                _dtheta_world_dtheta_pixel,
-                sx,
-                sy,
-                th_math,
-                dx_local,
-                dy_local,
-                epst_w,
-                input_core_dims=[["component"]] * 6,
-                output_core_dims=[["component"]],
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float],
-            )
-            theta_world_math_err = xr.apply_ufunc(
-                np.multiply,
-                xr.apply_ufunc(np.abs, dtdt_w, dask="parallelized"),
-                fit["th_e"],
-                input_core_dims=[["component"], ["component"]],
-                output_core_dims=[["component"]],
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float],
-            )
-            theta_world_pa_err = theta_world_math_err
-            theta_world_err = theta_world_pa_err if want_pa else theta_world_math_err
-            epsx = xr.apply_ufunc(
-                lambda v: 1e-6 + 1e-3 * np.abs(v), sx, dask="parallelized"
-            )
-            epsy = xr.apply_ufunc(
-                lambda v: 1e-6 + 1e-3 * np.abs(v), sy, dask="parallelized"
-            )
-            dM_dsx, dm_dsx, dM_dsy, dm_dsy = xr.apply_ufunc(
-                _fd_sigma_pixel_to_world,
-                sx,
-                sy,
-                th_math,
-                dx_local,
-                dy_local,
-                epsx,
-                epsy,
-                input_core_dims=[["component"]] * 7,
-                output_core_dims=[
-                    ["component"],
-                    ["component"],
-                    ["component"],
-                    ["component"],
-                ],
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float, float, float, float],
-            )
-            sigma_major_world_err = xr.apply_ufunc(
-                lambda a, b, c, d: np.sqrt((a * b) ** 2 + (c * d) ** 2),
-                dM_dsx,
-                sx_e,
-                dM_dsy,
-                sy_e,
-                input_core_dims=[["component"]] * 4,
-                output_core_dims=[["component"]],
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float],
-            )
-            sigma_minor_world_err = xr.apply_ufunc(
-                lambda a, b, c, d: np.sqrt((a * b) ** 2 + (c * d) ** 2),
-                dm_dsx,
-                sx_e,
-                dm_dsy,
-                sy_e,
-                input_core_dims=[["component"]] * 4,
-                output_core_dims=[["component"]],
-                vectorize=True,
-                dask="parallelized",
-                output_dtypes=[float],
-            )
-            fwhm_major_world = sigma_major_world * _SIG2FWHM
-            fwhm_minor_world = sigma_minor_world * _SIG2FWHM
-            fwhm_major_world_err = sigma_major_world_err * _SIG2FWHM
-            fwhm_minor_world_err = sigma_minor_world_err * _SIG2FWHM
-
-    data_vars = dict(
-        amplitude=fit["amp"],
-        amplitude_err=fit["amp_e"],
-        peak=fit["peak"],
-        peak_err=fit["peak_err"],
-        x0_pixel=x0_pixel,
-        y0_pixel=y0_pixel,
-        x0_pixel_err=x0_pixel_err,
-        y0_pixel_err=y0_pixel_err,
-        sigma_major_pixel=sigma_major_pixel,
-        sigma_minor_pixel=sigma_minor_pixel,
-        sigma_major_pixel_err=sigma_major_pixel_err,
-        sigma_minor_pixel_err=sigma_minor_pixel_err,
-        theta_pixel=theta_pixel,
-        theta_pixel_err=theta_pixel_err,
-        theta_pixel_math=theta_pixel_math,
-        theta_pixel_math_err=theta_pixel_math_err,
-        theta_pixel_pa=theta_pixel_pa,
-        theta_pixel_pa_err=theta_pixel_pa_err,
-        fwhm_major_pixel=fwhm_major_pixel,
-        fwhm_minor_pixel=fwhm_minor_pixel,
-        fwhm_major_pixel_err=fwhm_major_pixel_err,
-        fwhm_minor_pixel_err=fwhm_minor_pixel_err,
-        offset=fit["offset"],
-        offset_err=fit["offset_e"],
-        success=fit["success"],
-        variance_explained=fit["varexp"],
-    )
-    if publish_world:
-        data_vars.update(
-            dict(
-                theta_world=theta_world,
-                theta_world_err=theta_world_err,
-                theta_world_math=theta_world_math,
-                theta_world_math_err=theta_world_math_err,
-                theta_world_pa=theta_world_pa,
-                theta_world_pa_err=theta_world_pa_err,
-                sigma_major_world=sigma_major_world,
-                sigma_minor_world=sigma_minor_world,
-                sigma_major_world_err=sigma_major_world_err,
-                sigma_minor_world_err=sigma_minor_world_err,
-                fwhm_major_world=fwhm_major_world,
-                fwhm_minor_world=fwhm_minor_world,
-                fwhm_major_world_err=fwhm_major_world_err,
-                fwhm_minor_world_err=fwhm_minor_world_err,
-            )
-        )
+    data_vars = {
+        "amplitude": fit["amplitude"],
+        "amplitude_err": fit["amplitude_err"],
+        "peak": fit["amplitude"] + fit["offset"],
+        "peak_err": np.hypot(fit["amplitude_err"], fit["offset_err"]),
+        **centers,
+        "offset": fit["offset"],
+        "offset_err": fit["offset_err"],
+        "success": fit["success"],
+        "variance_explained": fit["variance_explained"],
+    }
+    for frame, shape in shapes.items():
+        data_vars.update(_shape_variables(frame, shape, want_pa))
     ds = xr.Dataset(data_vars=data_vars)
     conv = "pa" if want_pa else "math"
     ds.attrs["axes_handedness"] = "left" if context.is_left_handed else "right"
     ds.attrs["theta_convention"] = conv
-    return _add_angle_attrs(ds, conv, "pixel")
+    _add_angle_attrs(ds, conv)
+    return ds
 
 
 def _attach_optional_plane_outputs(
     ds: xr.Dataset,
     fit: dict[str, xr.DataArray],
     context: _FitExecutionContext,
-    return_residual: bool,
-    return_model: bool,
-) -> xr.Dataset:
+    planes: Sequence[str],
+) -> None:
     """
     Attach optional model and residual planes using the public axis ordering.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Result dataset under construction.
+        Result dataset under construction; changed in place: the requested
+        image-plane outputs are added.
     fit : dict[str, xr.DataArray]
-        Canonicalized fit outputs containing optional plane data.
+        Canonicalized fit outputs containing the ``planes``.
     context : _FitExecutionContext
         Prepared fit context containing public x/y dimension names.
-    return_residual : bool
-        Whether residual planes were requested by the caller.
-    return_model : bool
-        Whether model planes were requested by the caller.
+    planes : Sequence[str]
+        Requested image planes, from ``"residual"`` and ``"model"``.
 
     Returns
     -------
-    xr.Dataset
-        Dataset with optional image-plane outputs attached.
+    None
 
     Notes
     -----
@@ -3231,23 +2192,8 @@ def _attach_optional_plane_outputs(
     transposed back to ``(..., x, y)`` so their named dimensions remain consistent
     with the rest of the dataset.
     """
-    if return_residual:
-        ds["residual"] = fit["residual"].transpose(
-            *(
-                d
-                for d in fit["residual"].dims
-                if d not in (context.dim_y, context.dim_x)
-            ),
-            context.dim_x,
-            context.dim_y,
-        )
-    if return_model:
-        ds["model"] = fit["model"].transpose(
-            *(d for d in fit["model"].dims if d not in (context.dim_y, context.dim_x)),
-            context.dim_x,
-            context.dim_y,
-        )
-    return ds
+    for name in planes:
+        ds[name] = fit[name].transpose(..., context.dim_x, context.dim_y)
 
 
 def _attach_world_center_outputs(
@@ -3255,14 +2201,15 @@ def _attach_world_center_outputs(
     fit: dict[str, xr.DataArray],
     context: _FitExecutionContext,
     world_mode: bool,
-) -> xr.Dataset:
+) -> None:
     """
     Publish component-center coordinates in world units when axis metadata permit it.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Result dataset under construction.
+        Result dataset under construction; changed in place: the
+        ``x0_world``/``y0_world`` variables are added when possible.
     fit : dict[str, xr.DataArray]
         Canonicalized fit outputs containing native center parameters.
     context : _FitExecutionContext
@@ -3272,8 +2219,7 @@ def _attach_world_center_outputs(
 
     Returns
     -------
-    xr.Dataset
-        Dataset with ``x0_world``/``y0_world`` variables attached when possible.
+    None
 
     Notes
     -----
@@ -3282,34 +2228,18 @@ def _attach_world_center_outputs(
     from the pixel centers using any explicit attached 1-D fit-axis coordinates from
     the public input, even when those coordinates numerically equal pixel indices.
     """
-    attached_world_axes = (
-        context.has_explicit_public_coords
-        and context.coord_x is not None
-        and context.coord_y is not None
-        and _axis_is_valid(np.asarray(context.coord_x, dtype=float))
-        and _axis_is_valid(np.asarray(context.coord_y, dtype=float))
-    )
-    if not world_mode and not attached_world_axes:
-        return ds
-
     if world_mode:
-        ds["x0_world"] = fit["x0"]
-        ds["y0_world"] = fit["y0"]
-        ds["x0_world_err"] = fit["x0_e"]
-        ds["y0_world_err"] = fit["y0_e"]
-        ds["x0_world"].attrs["description"] = "Component center x in world coordinates."
-        ds["y0_world"].attrs["description"] = "Component center y in world coordinates."
-        ds["x0_world_err"].attrs["description"] = "1-sigma uncertainty of x0_world."
-        ds["y0_world_err"].attrs["description"] = "1-sigma uncertainty of y0_world."
-        return ds
-
-    return _interp_centers_world(
-        ds,
-        np.asarray(context.coord_x),
-        np.asarray(context.coord_y),
-        context.dim_x,
-        context.dim_y,
-    )
+        for name in ("x0", "y0"):
+            ds[f"{name}_world"] = fit[name]
+            ds[f"{name}_world_err"] = fit[f"{name}_err"]
+            ds[f"{name}_world"].attrs["description"] = (
+                f"Component center {name[0]} in world coordinates."
+            )
+            ds[f"{name}_world_err"].attrs["description"] = (
+                f"1-sigma uncertainty of {name}_world."
+            )
+    elif context.has_attached_world_axes:
+        _interp_centers_world(ds, context.coord_x, context.coord_y)
 
 
 def _summarize_metadata_value(v, maxlen: int = 120):
@@ -3370,14 +2300,15 @@ def _attach_fit_invocation_metadata(
     unlabeled_axis_order: str | None,
     coords,
     world_mode: bool,
-) -> xr.Dataset:
+) -> None:
     """
     Attach call provenance and package metadata to the fit result dataset.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Result dataset under construction.
+        Result dataset under construction; changed in place: the provenance and
+        package metadata are stored in its attrs.
     n_components : int
         Number of Gaussian components used in the fit.
     dims : Sequence[str | int] | None
@@ -3413,25 +2344,17 @@ def _attach_fit_invocation_metadata(
 
     Returns
     -------
-    xr.Dataset
-        Dataset with invocation and package provenance stored in ``attrs``.
+    None
 
     Notes
     -----
     The stored parameter payload intentionally excludes the raw image data and
     summarizes complex objects compactly so that metadata stay readable.
     """
-    try:
-        import inspect as _inspect
-    except Exception:
-        _inspect = None
-    try:
-        from importlib import metadata as _ilm
-    except Exception:
-        _ilm = None
+    from importlib import metadata
 
     param = dict(
-        n_components=int(n_components),
+        n_components=n_components,
         dims=(list(dims) if dims is not None else None),
         min_threshold=min_threshold,
         max_threshold=max_threshold,
@@ -3448,39 +2371,34 @@ def _attach_fit_invocation_metadata(
         ),
         coords=_summarize_metadata_value(coords),
     )
-    call = _build_call(_inspect, param)
-    pkg = __package__.split(".")[0] if __package__ else "astroviper"
+    pkg = "astroviper"
     try:
-        ver = _ilm.version(pkg) if _ilm is not None else "unknown"
+        ver = metadata.version(pkg)
     except Exception:
-        try:
-            import astroviper as _av
+        import astroviper
 
-            ver = getattr(_av, "__version__", "unknown")
-        except Exception:
-            ver = "unknown"
+        ver = getattr(astroviper, "__version__", "unknown")
 
-    ds.attrs["call"] = call
+    ds.attrs["call"] = _build_call(param)
     ds.attrs["param"] = param
     ds.attrs["package"] = pkg
     ds.attrs["version"] = ver
     ds.attrs["fit_native_frame"] = "world" if world_mode else "pixel"
-    return ds
 
 
-def _apply_fit_variable_docs(ds: xr.Dataset) -> xr.Dataset:
+def _apply_fit_variable_docs(ds: xr.Dataset) -> None:
     """
     Attach self-documenting descriptions and units to published fit variables.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Result dataset returned by :func:`fit_multi_gaussian2d`.
+        Result dataset returned by :func:`fit_multi_gaussian2d`; changed in
+        place: the variable descriptions are populated.
 
     Returns
     -------
-    xr.Dataset
-        Dataset with variable descriptions and angle units populated.
+    None
 
     Notes
     -----
@@ -3539,11 +2457,8 @@ def _apply_fit_variable_docs(ds: xr.Dataset) -> xr.Dataset:
     for name, desc in dv_docs.items():
         if name in ds:
             ds[name].attrs.setdefault("description", desc)
-        if name.startswith("theta") and name in ds:
-            ds[name].attrs["units"] = "rad"
     if "variance_explained" in ds:
-        ds = _add_variance_explained(ds)
-    return ds
+        _add_variance_explained(ds)
 
 
 # ----------------------- Public API -----------------------
@@ -3558,10 +2473,8 @@ def fit_multi_gaussian2d(
     mask_source: Any | None = None,
     min_threshold: Number | None = None,
     max_threshold: Number | None = None,
-    initial_guesses: None
-    | (np.ndarray | Sequence[dict[str, Number]] | dict[str, Any]) = None,
-    bounds: None
-    | (dict[str, tuple[float, float] | Sequence[tuple[float, float]]]) = None,
+    initial_guesses: InitialGuesses = None,
+    bounds: Bounds = None,
     initial_is_fwhm: bool = True,
     max_nfev: int = 20000,
     return_model: bool = False,
@@ -3613,12 +2526,16 @@ def fit_multi_gaussian2d(
         • for ``n_components == 1``, a flat length-6 numeric sequence is accepted and treated as one component.
         • list of N dicts: keys {"amp"/"amplitude","x0","y0","fwhm_major"|"sigma_x"|"sx","fwhm_minor"|"sigma_y"|"sy","theta"}.
         • dict: {"offset": float (optional), "components": (N,6) array OR list[dict] as above}.
-      If omitted, peaks are auto-seeded and offset defaults to the median of threshold-masked data.
+      If omitted, the function finds the ``n_components`` sources with the highest ratio of signal
+      to noise and measures their positions and shapes, the brightest first. The offset is the
+      median of the pixels that the fit uses.
+      The centers and widths are in the units of the axes of the fit (see `coord_type`).
       Note: θ in `initial_guesses` is interpreted per `angle`.
       FWHM are converted to σ internally for the optimizer. Set ``initial_is_fwhm=False`` only if
       your array-form guesses use σ columns instead.
     bounds: dict[str, (float,float) | Sequence[(float,float)]] | None
       Bounds to constrain parameters. Keys may include {"offset","amp"/"amplitude","x0","y0","fwhm_major","fwhm_minor"}.
+      The centers and widths are in the units of the axes of the fit (see `coord_type`).
       Each parameter is either a single two element (low, high) tuple applied to all components,
       or a length-N sequence of
       (low, high) tuples for per-component bounds. To **fix** a parameter, use a very small, meaningless difference
@@ -3814,6 +2731,12 @@ def fit_multi_gaussian2d(
     """
     if n_components < 1:
         raise ValueError("n_components must be >= 1.")
+    n_components = int(n_components)
+    planes = [
+        name
+        for name, wanted in (("residual", return_residual), ("model", return_model))
+        if wanted
+    ]
     # Stage 1: normalize the public input layout and derive the fit-plane frame
     # metadata. For raw unlabeled arrays this is the point where the caller's
     # explicit public plane contract is resolved and then converted into the
@@ -3845,9 +2768,7 @@ def fit_multi_gaussian2d(
         bounds,
         initial_is_fwhm,
         angle,
-        int(n_components),
-        context.sx_sign,
-        context.sy_sign,
+        n_components,
         context.is_left_handed,
     )
     x1d, y1d, world_mode = _resolve_fit_coordinate_axes(
@@ -3860,18 +2781,17 @@ def fit_multi_gaussian2d(
         mask_da,
         x1d,
         y1d,
-        int(n_components),
+        n_components,
         min_threshold,
         max_threshold,
         init_for_fit,
         bounds_for_fit,
         int(max_nfev),
-        bool(return_model),
-        bool(return_residual),
+        planes,
     )
 
     # Stage 4: canonicalize the raw optimizer output into the public major-axis convention.
-    fit = _canonicalize_fit_outputs(raw_results, want_pa)
+    fit = _canonicalize_fit_outputs(raw_results, planes)
 
     # Stage 5: publish mirrored pixel/world parameter views and optional plane outputs.
     ds = _build_published_parameter_dataset(
@@ -3882,37 +2802,30 @@ def fit_multi_gaussian2d(
         world_mode,
         want_pa,
     )
-    ds = _attach_optional_plane_outputs(
-        ds,
-        fit,
-        context,
-        bool(return_residual),
-        bool(return_model),
-    )
-    ds = _attach_world_center_outputs(ds, fit, context, world_mode)
+    _attach_optional_plane_outputs(ds, fit, context, planes)
+    _attach_world_center_outputs(ds, fit, context, world_mode)
 
     # Stage 6: finish with call provenance and self-documenting variable metadata.
-    ds = _attach_fit_invocation_metadata(
+    _attach_fit_invocation_metadata(
         ds,
-        n_components=int(n_components),
+        n_components=n_components,
         dims=dims,
         min_threshold=min_threshold,
         max_threshold=max_threshold,
         initial_guesses=initial_guesses,
         bounds=bounds,
-        initial_is_fwhm=bool(initial_is_fwhm),
-        max_nfev=int(max_nfev),
-        return_model=bool(return_model),
-        return_residual=bool(return_residual),
-        angle=str(angle),
-        coord_type=str(coord_type),
-        unlabeled_axis_order=(
-            None if unlabeled_axis_order is None else str(unlabeled_axis_order)
-        ),
+        initial_is_fwhm=initial_is_fwhm,
+        max_nfev=max_nfev,
+        return_model=return_model,
+        return_residual=return_residual,
+        angle=angle,
+        coord_type=coord_type,
+        unlabeled_axis_order=unlabeled_axis_order,
         coords=coords,
         world_mode=world_mode,
     )
-    return _apply_fit_variable_docs(ds)
+    _apply_fit_variable_docs(ds)
+    return ds
 
 
 # TODO: move to a plotting module
@@ -3980,236 +2893,126 @@ def overlay_fit_components(
     None
         The function draws in place on ``ax`` and does not return a value.
     """
-    from matplotlib.patches import Ellipse as _Ellipse
+    from matplotlib.patches import Ellipse
 
-    res = fit  # local alias
-
-    # ---------- helpers ----------
-    def _present(name: str) -> bool:
-        try:
-            return name in res
-        except Exception:
-            return False
-
-    def _arr(name: str):
-        if not _present(name):
-            return None
-        v = res[name]
-        # xarray.DataArray or numpy/scalar
-        if hasattr(v, "values"):
-            a = np.asarray(v.values, dtype=float)
-        else:
-            a = np.asarray(v, dtype=float)
-        return np.atleast_1d(a)
-
-    def _first(*names):
-        """Return first present array among names, else None."""
-        for n in names:
-            a = _arr(n)
-            if a is not None:
-                return a
-        return None
-
-    def _ncomp_guess() -> int:
-        """Infer number of components from any present per-component field."""
-        candidates = [
-            f"x0_{frame}",
-            f"y0_{frame}",
-            "x0",
-            "y0",
-            f"sigma_{frame}_x",
-            f"sigma_{frame}_y",
-            f"sigma_{frame}_major",
-            f"sigma_{frame}_minor",
-            f"fwhm_{frame}_x",
-            f"fwhm_{frame}_y",
-            f"fwhm_{frame}_major",
-            f"fwhm_{frame}_minor",
-            "amp",
-            "amplitude",
-        ]
-        for k in candidates:
-            a = _arr(k)
-            if a is not None:
-                return int(a.shape[0])
-        return 1
-
-    def _broadcast(a, n):
-        """Broadcast 1-element array to length n."""
-        if a is None:
-            return None
-        if a.size == 1:
-            return np.full((n,), float(a[0]))
-        return a
-
-    # ---- resolve centers (cx, cy) ----
-    cx = _first(f"x0_{frame}", "x0", f"x_{frame}", "x")
-    cy = _first(f"y0_{frame}", "y0", f"y_{frame}", "y")
-
-    n = max(
-        _ncomp_guess(),
-        (1 if cx is None else cx.shape[0]),
-        (1 if cy is None else cy.shape[0]),
-    )
-    cx = _broadcast(cx, n) if cx is not None else np.zeros((n,), dtype=float)
-    cy = _broadcast(cy, n) if cy is not None else np.zeros((n,), dtype=float)
-
-    # ---- resolve sizes (semi-axes) with conversions & fallbacks ----
-    # For drawing we want radii (half-sizes in data units). We will compute:
-    #   if metric == "sigma":    rx = n_sigma * sigma_x;    width = 2*rx
-    #   if metric == "fwhm":     rx = 0.5 * n_sigma * fwhm_x; width = 2*rx = n_sigma*fwhm_x
-    FWHM_K = _SIG2FWHM
-
-    # Try x/y first; if not present, fall back to major/minor (both name orders)
-    sigx = _first(
-        f"sigma_{frame}_x",
-        "sigma_x",
-        f"sigma_{frame}_major",
-        f"sigma_major_{frame}",
-        "sigma_major",
-    )
-    sigy = _first(
-        f"sigma_{frame}_y",
-        "sigma_y",
-        f"sigma_{frame}_minor",
-        f"sigma_minor_{frame}",
-        "sigma_minor",
-    )
-
-    fwx = _first(
-        f"fwhm_{frame}_x",
-        "fwhm_x",
-        f"fwhm_{frame}_major",
-        f"fwhm_major_{frame}",
-        "fwhm_major",
-    )
-    fwy = _first(
-        f"fwhm_{frame}_y",
-        "fwhm_y",
-        f"fwhm_{frame}_minor",
-        f"fwhm_minor_{frame}",
-        "fwhm_minor",
-    )
-
-    # broadcast sizes to n
-    sigx = _broadcast(sigx, n)
-    sigy = _broadcast(sigy, n)
-    fwx = _broadcast(fwx, n)
-    fwy = _broadcast(fwy, n)
-
-    if metric == "sigma":
-        if (sigx is None or sigy is None) and (fwx is not None and fwy is not None):
-            # convert FWHM → sigma
-            sigx = (fwx / FWHM_K) if sigx is None else sigx
-            sigy = (fwy / FWHM_K) if sigy is None else sigy
-        if sigx is None or sigy is None:
-            warnings.warn(
-                "Missing size info (sigma/FWHM); drawing components without size.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            sigx = np.zeros((n,), dtype=float)
-            sigy = np.zeros((n,), dtype=float)
-        rx = n_sigma * sigx
-        ry = n_sigma * sigy
-    elif metric == "fwhm":
-        if (fwx is None or fwy is None) and (sigx is not None and sigy is not None):
-            # convert sigma → FWHM
-            fwx = (sigx * FWHM_K) if fwx is None else fwx
-            fwy = (sigy * FWHM_K) if fwy is None else fwy
-        if fwx is None or fwy is None:
-            warnings.warn(
-                "Missing size info (FWHM/sigma); drawing components without size.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            fwx = np.zeros((n,), dtype=float)
-            fwy = np.zeros((n,), dtype=float)
-        # radii are half of (n_sigma * FWHM)
-        rx = 0.5 * n_sigma * fwx
-        ry = 0.5 * n_sigma * fwy
-    else:
+    if metric not in ("sigma", "fwhm"):
         raise ValueError(f"Unknown metric {metric!r}; expected 'sigma' or 'fwhm'.")
 
-    # ---- resolve angles with graceful fallbacks ----
-    def _choose_theta(frame_name: str, prefer: str):
-        """
-        Return (theta_vals, kind) with kind in {'math','pa'}, values in radians.
-        """
-        # Branchless, behavior-preserving ordering (easier to cover)
-        first, second = ("pa", "math") if prefer == "pa" else ("math", "pa")
-        cands = [
+    def _first(*names: str) -> np.ndarray | None:
+        """Return the values of the first field in ``names`` that is present."""
+        for name in names:
+            if name in fit:
+                # np.asarray takes the values of a DataArray or a scalar
+                return np.atleast_1d(np.asarray(fit[name], dtype=float))
+        return None
+
+    def _width_fields(kind: str, letter: str, principal: str) -> tuple[str, ...]:
+        """Return the names of a width field: x/y first, then major/minor."""
+        return (
+            f"{kind}_{frame}_{letter}",
+            f"{kind}_{letter}",
+            f"{kind}_{frame}_{principal}",
+            f"{kind}_{principal}_{frame}",
+            f"{kind}_{principal}",
+        )
+
+    def _widths(kind: str) -> list[np.ndarray | None]:
+        return [
+            _first(*_width_fields(kind, letter, principal))
+            for letter, principal in (("x", "major"), ("y", "minor"))
+        ]
+
+    def _theta(frame_name: str) -> tuple[np.ndarray | None, str]:
+        """Return the angles in radians and their convention, ``math`` or ``pa``."""
+        first, second = ("pa", "math") if angle == "pa" else ("math", "pa")
+        for name, convention in (
             (f"theta_{frame_name}_{first}", first),
             (f"theta_{frame_name}_{second}", second),
-            (f"theta_{frame_name}", prefer if prefer in ("pa", "math") else "math"),
-            ("theta", prefer if prefer in ("pa", "math") else "math"),
-        ]
-        for nm, kind_hint in cands:
-            a = _arr(nm)
-            if a is not None:
-                if nm.endswith("_pa"):
-                    kind = "pa"
-                elif nm.endswith("_math"):
-                    kind = "math"
-                else:
-                    kind = kind_hint
-                return a, kind
-        return None, None
+            (f"theta_{frame_name}", first),
+            ("theta", first),
+        ):
+            values = _first(name)
+            if values is not None:
+                return values, convention
+        return None, first
 
-    prefer_kind = angle if angle in ("pa", "math") else "auto"
-    theta_vals, theta_kind = _choose_theta(frame, prefer_kind)
-    if theta_vals is None:
-        other = "pixel" if frame == "world" else "world"
-        theta_vals, theta_kind = _choose_theta(other, prefer_kind)
+    # ---- widths, converted from the other metric if they are missing ----
+    widths = _widths(metric)
+    other, convert = (
+        ("fwhm", _sigma_from_fwhm) if metric == "sigma" else ("sigma", _fwhm_from_sigma)
+    )
+    if any(width is None for width in widths):
+        other_widths = _widths(other)
+        if all(width is not None for width in other_widths):
+            widths = [
+                convert(other_width) if width is None else width
+                for width, other_width in zip(widths, other_widths, strict=True)
+            ]
+        else:
+            names = "sigma/FWHM" if metric == "sigma" else "FWHM/sigma"
+            warnings.warn(
+                f"Missing size info ({names}); drawing components without size.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            widths = [np.zeros(1), np.zeros(1)]
+    # The full axes of the ellipse: twice n_sigma * sigma, or n_sigma * FWHM.
+    full_axis = n_sigma * (2.0 if metric == "sigma" else 1.0)
 
-    if theta_vals is None:
-        # Final fallback: axis-aligned
+    # ---- angles, from the other frame if they are missing ----
+    theta, convention = _theta(frame)
+    if theta is None:
+        theta, convention = _theta("pixel" if frame == "world" else "world")
+    if theta is None:
         warnings.warn(
             f"Missing theta for frame '{frame}' (and fallback frame); drawing axis-aligned ellipses.",
             RuntimeWarning,
             stacklevel=2,
         )
-        theta_deg = np.zeros((n,), dtype=float)
+        rotation = np.zeros(1)
     else:
-        theta_vals = _broadcast(theta_vals, n)
-        if theta_kind == "pa":
-            # Matplotlib Ellipse angle is CCW from +x; PA is E of N
-            theta_deg = 90.0 - np.degrees(theta_vals)
-        else:
-            theta_deg = np.degrees(theta_vals)
+        # Matplotlib Ellipse angle is CCW from +x; PA is E of N
+        rotation = np.degrees(theta)
+        if convention == "pa":
+            rotation = 90.0 - rotation
+
+    # ---- one value for all components, or one value for each component ----
+    centers = [
+        _first(f"{axis}0_{frame}", f"{axis}0", f"{axis}_{frame}", axis)
+        for axis in ("x", "y")
+    ]
+    columns = [np.zeros(1) if center is None else center for center in centers]
+    columns += [full_axis * width for width in widths]
+    columns.append(rotation)
+    amplitude = _first("amp", "amplitude")
+    n = max(column.shape[0] for column in [*columns, amplitude] if column is not None)
 
     # ---- draw ----
     for i in range(n):
-        cx_i = float(cx[i if i < cx.size else 0])
-        cy_i = float(cy[i if i < cy.size else 0])
-        rx_i = float(rx[i if i < rx.size else 0])
-        ry_i = float(ry[i if i < ry.size else 0])
-        th_i = float(theta_deg[i if i < theta_deg.size else 0])
-
-        if not np.isfinite([cx_i, cy_i, rx_i, ry_i, th_i]).all():
-            continue
-        if rx_i <= 0 or ry_i <= 0:
-            # size missing/zero → skip drawing but continue
-            continue
-
-        e = _Ellipse(
-            (cx_i, cy_i),
-            width=2.0 * rx_i,
-            height=2.0 * ry_i,
-            angle=th_i,
-            facecolor="none",
-            edgecolor=edgecolor,
-            lw=lw,
-            alpha=alpha,
-            zorder=zorder,
+        x, y, width, height, rotation_deg = (
+            float(column[i if i < column.shape[0] else 0]) for column in columns
         )
-        ax.add_patch(e)
-
+        if not np.isfinite([x, y, width, height, rotation_deg]).all():
+            continue
+        if width <= 0 or height <= 0:
+            continue
+        ax.add_patch(
+            Ellipse(
+                (x, y),
+                width=width,
+                height=height,
+                angle=rotation_deg,
+                facecolor="none",
+                edgecolor=edgecolor,
+                lw=lw,
+                alpha=alpha,
+                zorder=zorder,
+            )
+        )
         if label:
-            # simple center label; offset a touch in x so it doesn’t sit on the edge
             ax.text(
-                cx_i,
-                cy_i,
+                x,
+                y,
                 f"{i + 1}",
                 ha="center",
                 va="center",
@@ -4272,10 +3075,8 @@ def plot_components(
     overlays are drawn in the matching frame so fitted x/y centers are interpreted in
     the same convention as the displayed axes.
     """
-    import numpy as _np
-
     try:
-        import matplotlib.pyplot as _plt
+        import matplotlib.pyplot as plt
     except Exception as exc:  # pragma: no cover
         raise RuntimeError("Matplotlib is required for plot_components()") from exc
 
@@ -4283,42 +3084,31 @@ def plot_components(
     # explicit dims= override, reuse the fit-time unlabeled-axis contract stored
     # in the result metadata so plotting interprets the same semantic x/y plane
     # that the fitter used before it normalized internally to trailing (y, x).
-    da = _ensure_dataarray(data)
-    unlabeled_input = not isinstance(data, xr.DataArray)
-    unlabeled_axis_order = None
-    dims_for_resolve = dims
-    if isinstance(getattr(result, "attrs", None), Mapping):
-        _param = result.attrs.get("param")
-        if isinstance(_param, Mapping):
-            if dims_for_resolve is None:
-                _stored_dims = _param.get("dims")
-                if isinstance(_stored_dims, list | tuple) and len(_stored_dims) == 2:
-                    dims_for_resolve = tuple(_stored_dims)
-            _stored = _param.get("unlabeled_axis_order")
-            if _stored is not None:
-                unlabeled_axis_order = str(_stored)
+    param = getattr(result, "attrs", {}).get("param", {})
+    if dims is None and param.get("dims") is not None:
+        dims = tuple(param["dims"])
+    image = _ensure_dataarray(data)
     dim_x, dim_y = _resolve_dims(
-        da,
-        dims_for_resolve,
-        unlabeled_input=unlabeled_input,
-        unlabeled_axis_order=unlabeled_axis_order,
+        image,
+        dims,
+        unlabeled_input=not isinstance(data, xr.DataArray),
+        unlabeled_axis_order=param.get("unlabeled_axis_order"),
     )
     # Plotting extracts a single stored image plane, so it follows the internal
     # row/column ordering (y, x) before labeling axes semantically.
-    da_tr = da.transpose(*(d for d in da.dims if d not in (dim_y, dim_x)), dim_y, dim_x)
-
-    # Select a single plane for plotting
-    if da_tr.ndim > 2:
+    data2d = image.transpose(..., dim_y, dim_x)
+    res_plane = result
+    if data2d.ndim > 2:
         if indexer is None:
-            indexer = {d: 0 for d in da_tr.dims[:-2]}
-        data2d = da_tr.isel(**indexer)
-        res_plane = result
-        for d, i in indexer.items():
-            if d in res_plane.dims and d not in ("component", dim_y, dim_x):
-                res_plane = res_plane.isel({d: i})
-    else:
-        data2d = da_tr
-        res_plane = result
+            indexer = {d: 0 for d in data2d.dims[:-2]}
+        data2d = data2d.isel(**indexer)
+        res_plane = result.isel(
+            {
+                d: i
+                for d, i in indexer.items()
+                if d in result.dims and d not in ("component", dim_y, dim_x)
+            }
+        )
 
     # If the caller passes a spatially subsetted data plane but an unsliced fit result,
     # align the result to the displayed x/y coordinates before plotting residual/model.
@@ -4333,40 +3123,10 @@ def plot_components(
             pass
 
     # Decide plotting coords (world if possible)
-    use_world = (dim_x in data2d.coords) and (dim_y in data2d.coords)
+    use_world = {dim_x, dim_y} <= set(data2d.coords)
     if use_world:
-        cx = _np.asarray(data2d.coords[dim_x].values)
-        cy = _np.asarray(data2d.coords[dim_y].values)
-        use_world = (
-            cx.ndim == 1
-            and cy.ndim == 1
-            and _np.all(_np.isfinite(cx))
-            and _np.all(_np.isfinite(cy))
-            and _np.all(_np.diff(cx) != 0)
-            and _np.all(_np.diff(cy) != 0)
-        )
-
-    # Figure and panels
-    if show_residual and ("residual" in res_plane):
-        fig, axes = _plt.subplots(1, 2, figsize=(12, 5), constrained_layout=True)
-        ax0, ax1 = axes
-    else:
-        fig, ax0 = _plt.subplots(1, 1, figsize=(6, 5), constrained_layout=True)
-        ax1 = None
-
-    Z = _np.asarray(data2d.values, dtype=float)
-    if use_world:
-        x = _np.asarray(data2d.coords[dim_x].values, dtype=float)
-        y = _np.asarray(data2d.coords[dim_y].values, dtype=float)
-        ax0.pcolormesh(x, y, Z, shading="auto")
-        frame_for_overlay = "world"
-    else:
-        ax0.imshow(Z, origin="lower", aspect="equal")
-        frame_for_overlay = "pixel"
-
-    ax0.set_title("Data with fitted components")
-    ax0.set_xlabel(dim_x)
-    ax0.set_ylabel(dim_y)
+        x, y = (np.asarray(data2d.coords[dim].values) for dim in (dim_x, dim_y))
+        use_world = _axis_is_valid(x) and _axis_is_valid(y)
 
     # Prefer world overlays only when the plotted axes are world-like *and* the
     # fit result actually publishes world-frame component variables. Raw inputs
@@ -4384,51 +3144,45 @@ def plot_components(
             "theta_world_pa",
         )
     )
-    frame_for_overlay = "world" if (use_world and has_world_overlay_vars) else "pixel"
 
-    overlay_fit_components(
-        ax0,
-        res_plane,
-        frame=frame_for_overlay,
-        metric=("fwhm" if fwhm else "sigma"),
-        n_sigma=1.0,
-        angle=(angle or "auto"),
-        edgecolor="k",
-        lw=1.5,
-        alpha=0.9,
-        label=True,
-    )
-    # Residual panel (if present)
-    if show_residual and ("residual" in res_plane):
-        residual_da = res_plane["residual"]
-        if (dim_x in residual_da.dims) and (dim_y in residual_da.dims):
-            # Convert the published residual plane back to stored (y, x) order for
-            # plotting routines that consume row/column image arrays.
-            residual_da = residual_da.transpose(
-                *(d for d in residual_da.dims if d not in (dim_y, dim_x)), dim_y, dim_x
-            )
-        R = _np.asarray(residual_da.values, dtype=float)
+    def _draw_panel(ax, plane: xr.DataArray, title: str, **overlay: Any) -> None:
+        """Draw a (y, x) plane and the fitted components."""
+        values = np.asarray(plane.values, dtype=float)
         if use_world:
-            ax1.pcolormesh(x, y, R, shading="auto")
+            ax.pcolormesh(x, y, values, shading="auto")
         else:
-            ax1.imshow(R, origin="lower", aspect="equal")
-        # Draw the same fitted-component ellipses on top for visual QA
+            ax.imshow(values, origin="lower", aspect="equal")
+        ax.set_title(title)
+        ax.set_xlabel(dim_x)
+        ax.set_ylabel(dim_y)
         overlay_fit_components(
-            ax1,
+            ax,
             res_plane,
-            frame=frame_for_overlay,
-            metric=("fwhm" if fwhm else "sigma"),
+            frame="world" if (use_world and has_world_overlay_vars) else "pixel",
+            metric="fwhm" if fwhm else "sigma",
             n_sigma=1.0,
-            angle=(angle or "auto"),
+            angle=angle or "auto",
+            **overlay,
+        )
+
+    # Figure and panels
+    if show_residual and ("residual" in res_plane):
+        fig, (ax0, ax1) = plt.subplots(1, 2, figsize=(12, 5), constrained_layout=True)
+        residual = res_plane["residual"]
+        if {dim_x, dim_y} <= set(residual.dims):
+            residual = residual.transpose(..., dim_y, dim_x)
+        _draw_panel(
+            ax1,
+            residual,
+            "Residual (data − model)",
             edgecolor="w",  # higher contrast on residuals
-            lw=1.5,
             alpha=0.95,
             label=False,
-            zorder=10.0,
         )
-        ax1.set_title("Residual (data − model)")
-        ax1.set_xlabel(dim_x)
-        ax1.set_ylabel(dim_y)
+    else:
+        fig, ax0 = plt.subplots(1, 1, figsize=(6, 5), constrained_layout=True)
+        ax1 = None
+    _draw_panel(ax0, data2d, "Data with fitted components")
 
     # Optional showing: avoid duplicate displays in notebooks.
     # If show is None, auto-detect: show in scripts, NOT in notebooks.
@@ -4443,6 +3197,6 @@ def plot_components(
         show = not in_ipy
 
     if show:
-        _plt.show()
+        plt.show()
 
     return fig, (ax0, ax1)

@@ -32,6 +32,7 @@ from astroviper.distributed_applications.image_analysis.selection import (
     combine_with_creation,
     select_mask,
 )
+from tests.utils.traced_memory import traced_memory
 
 # ------------------------- fixtures / helpers -------------------------
 
@@ -1435,7 +1436,7 @@ class TestToBoolDataArray:
 class TestCRTFMalformed:
     def test_crtf_invalid_line_raises(self) -> None:
         """
-        Public-API coverage of the ValueError raised by _split_shape_payload when a
+        Public-API coverage of the ValueError raised by _parse_crtf_line when a
         CRTF-looking string contains a malformed line that doesn't match
         '<shape>[[...]'. The '#CRTF' header routes parsing down the CRTF path.
         """
@@ -2632,3 +2633,21 @@ class TestCRTFPA:
         m_tm = select_mask(da_img, select=tm_txt)
         assert isinstance(m_pa, xr.DataArray) and isinstance(m_tm, xr.DataArray)
         np.testing.assert_array_equal(m_pa.values, m_tm.values)
+
+
+@pytest.mark.parametrize(
+    ("select", "planes"),
+    [
+        ("circle[[90pix,95pix],20pix]", 3.5),
+        ("rotbox[[90pix,95pix],[20pix,30pix],pa=30deg]", 5.6),
+        ("ellipse[[90pix,95pix],[20pix,10pix],pa=30deg]", 6.5),
+    ],
+)
+def test_memory_of_a_region(select, planes):
+    """The budgets are the measured peaks (3.0, 5.1 and 6.0 planes) and half a plane."""
+    image = xr.DataArray(np.zeros((1000, 1020)), dims=("x", "y"))
+    mask = select_mask(image, select=select)
+    assert mask.chunks is not None  # the memory is that of the computation
+    peak, held = traced_memory(mask.compute)
+    assert peak < planes * image.nbytes
+    assert held < 0.5 * mask.nbytes

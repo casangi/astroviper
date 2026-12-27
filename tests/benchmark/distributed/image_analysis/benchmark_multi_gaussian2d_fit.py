@@ -53,7 +53,7 @@ def make_scene_via_component_models(
     y_world: tuple[float, float] = (0.0, 1.0),
 ) -> xr.DataArray:
     """
-    Build a synthetic image using astroviper.distributed.model.component_models.make_gauss2d.
+    Build a synthetic image using astroviper.distributed_applications.model.component_models.make_gauss2d.
 
     components:
       - Single-channel: ``list[dict]`` — one dict per Gaussian component with

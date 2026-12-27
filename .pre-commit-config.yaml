@@ -1,3 +1,5 @@
+# Vendored from the ALMA pipeline; kept as close to its source as possible.
+exclude: ^src/astroviper/distributed_applications/imaging/find_continuum/findContinuum\.py$
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.3.0
@@ -18,7 +20,7 @@ repos:
         args: [--chars,"  "]
 
   - repo: https://github.com/asottile/pyupgrade
-    rev: v2.38.2
+    rev: v3.21.2
     hooks:
       - id: pyupgrade
         args:
@@ -31,7 +33,7 @@ repos:
         name: absolufy-imports
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.12.5
+    rev: v0.16.10
     hooks:
       - id: ruff-check        # linter + import sorting (see [tool.ruff.lint])
         args: [--fix]
@@ -42,8 +44,8 @@ repos:
     hooks:
       - id: nbstripout
 
-  # Verify the shared imaging-parameter docstrings are in sync with the central
-  # registry (src/astroviper/processing_functions/imaging/_param_docs.py).
+  # Verify the shared parameter docstrings are in sync with their registries
+  # (processing_functions/{imaging,image_analysis,simulation}/_param_docs.py).
   # Runs the tool as a standalone script so only libcst is needed (no package
   # build / C++ compile); fix drift with `python -m astroviper.utils.param_docs sync`.
   - repo: local
@@ -53,7 +55,7 @@ repos:
         entry: python src/astroviper/utils/param_docs.py check
         language: python
         additional_dependencies:
-          - libcst
+          - libcst==1.8.5
         pass_filenames: false
         files: >-
-          ^src/astroviper/(distributed_applications|node_tasks|processing_functions)/imaging/.*\.py$|^src/astroviper/utils/param_docs\.py$
+          ^src/astroviper/(distributed_applications|node_tasks|processing_functions)/(imaging|image_analysis)/.*\.py$|^src/astroviper/utils/param_docs\.py$

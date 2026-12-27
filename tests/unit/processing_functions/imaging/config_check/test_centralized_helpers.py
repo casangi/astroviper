@@ -1,0 +1,123 @@
+"""Direct helpers share configuration predicates while retaining runtime guards."""
+
+import importlib
+from unittest.mock import Mock
+
+import pytest
+
+from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+    check_max_cycles,
+)
+
+
+def test_kernel_resolver_delegates_without_rewriting_input(monkeypatch):
+    checks = importlib.import_module(
+        "astroviper.processing_functions.imaging.config_check.gridding"
+    )
+    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
+        resolve_gridding_kernel_params,
+    )
+
+    recipe = {"oversampling": 50}
+    check = Mock(wraps=checks.check_gridding_kernel_parameters)
+    monkeypatch.setattr(checks, "check_gridding_kernel_parameters", check)
+    result = resolve_gridding_kernel_params(recipe)
+    check.assert_called_once_with(recipe)
+    assert result["oversampling"] == 50
+    assert recipe == {"oversampling": 50}
+
+
+def test_beam_resolver_uses_the_preflight_predicate(monkeypatch):
+    checks = importlib.import_module(
+        "astroviper.processing_functions.imaging.config_check.primary_beam"
+    )
+    from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
+        resolve_primary_beam_model,
+    )
+
+    params = {"telescope": "alma"}
+    check = Mock(wraps=checks.check_cube_primary_beam)
+    monkeypatch.setattr(checks, "check_cube_primary_beam", check)
+    assert resolve_primary_beam_model(params)["dish_diameter"] > 0
+    check.assert_called_once_with(params)
+    assert params == {"telescope": "alma"}
+
+
+def test_cycle_count_accepts_an_integral_float_only_on_request():
+    from astroviper.processing_functions.imaging.utils.cycle_control import (
+        validate_max_cycles,
+    )
+
+    assert validate_max_cycles(5.0) == 5
+    with pytest.raises(TypeError, match="integer"):
+        check_max_cycles(5.0)
+    with pytest.raises(ValueError, match="integer"):
+        validate_max_cycles(5.5)
+
+
+def test_direct_psf_builder_rejects_config_before_accessing_data():
+    from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
+        make_point_spread_function_continuum_single_field,
+    )
+
+    with pytest.raises(ValueError, match="n_taylor_terms"):
+        make_point_spread_function_continuum_single_field(
+            None, None, {"n_taylor_terms": 0}
+        )
+
+
+def test_direct_restoration_rejects_cutoff_before_accessing_products():
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        restore_continuum_image,
+    )
+
+    with pytest.raises(ValueError, match="primary_beam_limit"):
+        restore_continuum_image(None, primary_beam_limit=1.01)
+
+
+def test_direct_prediction_rejects_order_before_accessing_products():
+    from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
+        make_visibility_model_continuum_single_field,
+    )
+
+    with pytest.raises(ValueError, match="n_taylor_terms"):
+        make_visibility_model_continuum_single_field(None, None, None, 0, 1e9)
+
+
+@pytest.mark.parametrize("reference", [0.0, float("nan"), [1e9, 2e9]])
+def test_an_invalid_reference_frequency_is_refused(reference):
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+        _get_reference_frequency,
+    )
+
+    with pytest.raises(ValueError, match="scalar, finite and positive"):
+        _get_reference_frequency({"reference_frequency": reference})
+
+
+def test_source_units_use_the_shared_metadata_check():
+    import xarray as xr
+
+    from astroviper.processing_functions.imaging.config_check import CUBE_SINGLE_FIELD
+    from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
+        check_input_metadata,
+    )
+
+    source = xr.Dataset(coords={"frequency": [1.0]})
+    source.frequency.attrs["units"] = ["GHz"]
+    with pytest.raises(ValueError, match="expressed in Hz"):
+        check_input_metadata(source, {}, mode=CUBE_SINGLE_FIELD)
+
+
+def test_append_validates_top_level_mode_before_product_access():
+    module = importlib.import_module(
+        "astroviper.node_tasks.imaging.image_continuum_single_field"
+    )
+    params = {
+        "continuum_mode": "typo",
+        "image_params": {
+            "n_taylor_terms": 1,
+            "reference_frequency": 1e9,
+        },
+    }
+    with pytest.raises(ValueError, match="continuum_mode"):
+        module._resolve_continuum_append_configuration(params)

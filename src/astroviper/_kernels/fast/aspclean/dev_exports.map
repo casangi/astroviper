@@ -1,0 +1,6 @@
+/* The dynamic symbol table of _aspclean_dev_ext (CMakeLists.txt): the module's
+   init function alone. */
+{
+    global: PyInit_*;
+    local: *;
+};

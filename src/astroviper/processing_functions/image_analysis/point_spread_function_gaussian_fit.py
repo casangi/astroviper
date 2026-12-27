@@ -1,4 +1,3 @@
-import os
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -7,12 +6,12 @@ import xarray as xr
 from scipy.interpolate import interpn
 from scipy.ndimage import label
 
+from astroviper.processing_functions.image_analysis.gaussian_math import SIG2FWHM
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
 )
 
-FWHM_factor = 2.355  # approx 2*sqrt(2*ln(2))
 beam_initial_guess = [2.5, 2.5, 0.0]  # initial guess for [bmaj, bmin, pa]
 expand_pixel = 5  # expand the fitting window by this many pixels on each side
 
@@ -28,6 +27,9 @@ def point_spread_function_gaussian_fit(
     cutoff: float = 0.35,
     interpolation_method: str = "splinef2d",
     processing_function_threads: int = 1,
+    fitting_method: str = "astroviper",
+    *,
+    input_checked: bool = False,
 ):
     """
     fit 2D gaussian to psf
@@ -41,6 +43,9 @@ def point_spread_function_gaussian_fit(
     ----------
     img_xds : xarray.Dataset
         The input data cube.
+        Changed in place: the beam-fit parameters and the maximum sidelobe are
+        added (named according to ``image_data_group_out_modified``), with the
+        ``beam_params_label`` coordinate.
     image_data_group_in_name : str
         The name of the image data group to fit. Default is 'image'.
     image_data_group_out_name : str
@@ -67,57 +72,52 @@ def point_spread_function_gaussian_fit(
     processing_function_threads : int, default 1
         Number of worker threads used to fit individual (time, frequency,
         polarization) PSF slices concurrently via a ``ThreadPoolExecutor``.
-        Values ``<= 0`` fall back to ``os.cpu_count()``.  Each slice writes to
+        A count below 1 runs one thread.  Each slice writes to
         its own output entry, so the threaded result is identical to the
         serial one.
 
+    fitting_method : str
+        ``"astroviper"`` (default) uses this module's spline-resampled
+        least-squares fit; ``"casa"`` uses the C++ port of CASA's
+        ``StokesImageUtil::FitGaussianPSF`` (CAS-13022, the fit behind
+        ``tclean``'s restoring beam), with ``cutoff`` as CASA ``psfcutoff``.
+        The maximum-sidelobe computation is identical for both.
+
+    input_checked : bool, optional
+        Skip shared configuration checks when an upper layer already ran them.
+        The original fitter and product guards still execute.
+
     Returns
     -------
-    xds : xarray.Dataset
-        The input image with two data variables added (named according to
-        ``image_data_group_out_modified``):
-
-        - ``BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION`` with dims
-          ``(time, frequency, polarization, beam_params)`` holding the fitted
-          ``[major, minor, pa]`` for each slice.
-        - ``MAX_SIDELOBE_POINT_SPREAD_FUNCTION`` with dims
-          ``(time, frequency, polarization)`` holding the maximum sidelobe
-          magnitude after subtracting the fitted main beam for each slice.
-
-        The l and m coordinates of the input data are assumed to be in radians.
-        The units of beam size (major and minor) and position angle are in radians.
+    None
 
     Notes:
     -----
     - Returns NaN values for beam parameters if the fitting fails
     - L-BFGS-B optimization method is used with bounds on parameters
+    - Fitted covariance is transformed from the resampled grid to angular
+      coordinates before extracting the major/minor FWHM and position angle.
+      This preserves rotated ellipses when the fitting window or sampling
+      has unequal axis scales. The major-axis direction is
+      ``(sin(pa), -cos(pa))`` in the physical ``(l, m)`` pixel-axis frame.
     - The maximum sidelobe level is a fraction of the PSF peak (dimensionless);
       it is ``0.0`` for an all-zero slice.
     """
+    if not input_checked:
+        from astroviper.processing_functions.imaging.config_check import (
+            CUBE_SINGLE_FIELD,
+            check_model_update,
+        )
+
+        check_model_update(
+            {**locals(), "psf_fitting_method": fitting_method}, mode=CUBE_SINGLE_FIELD
+        )
+
     if image_data_group_out_modified is None:
         image_data_group_out_modified = {
             "beam_fit_params_point_spread_function": "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
             "max_sidelobe_point_spread_function": "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
         }
-
-    if not isinstance(npix_window, list | tuple | np.ndarray):
-        raise TypeError("npix_window must be a list, tuple, or numpy array")
-    if npix_window[0] <= 0 or npix_window[1] <= 0:
-        raise ValueError("npix_window must be positive")
-    if type(npix_window[0]) is not int or type(npix_window[1]) is not int:
-        raise TypeError("npix_window must be integers")
-    if npix_window[0] % 2 == 0 or npix_window[1] % 2 == 0:
-        raise ValueError(
-            "npix_window must be odd so the search window is centered on the peak"
-        )
-    if not isinstance(sampling, list | tuple | np.ndarray):
-        raise TypeError("sampling must be a list, tuple, or numpy array")
-    if sampling[0] <= 1 or sampling[1] <= 1:
-        raise ValueError("sampling must contain at least two points per axis")
-    if type(sampling[0]) is not int or type(sampling[1]) is not int:
-        raise TypeError("sampling must be integers")
-    if cutoff < 0:
-        raise ValueError("cutoff must be non-negative")
 
     image_data_group_in, image_data_group_out = create_data_groups_in_and_out(
         img_xds,
@@ -126,8 +126,6 @@ def point_spread_function_gaussian_fit(
         data_group_out_modified=image_data_group_out_modified,
         overwrite=overwrite,
     )
-    # print(img_xds.attrs["data_groups"])
-    # print("image_data_group_in ", image_data_group_in)
     psf_name = image_data_group_in["point_spread_function"]
 
     sampling = np.array(sampling)
@@ -140,42 +138,45 @@ def point_spread_function_gaussian_fit(
             img_xds[psf_name]["m"][1] - img_xds[psf_name]["m"][0],
         ]
     )
-    # To make fitting result expressed in arcsecond uncomment the below
-    #    * 3600
-    #    * 180
-    #    / np.pi
 
-    # px, py, amp, psf2d = locate_peak_psf(img_xds[psf_name].values)
-    # print(" locate_peak_psf: px, py, amp=", px, py, amp)
-    # if amp < 1e-7:
-    #    raise ValueError("PSF peak amplitude is zero")
-
-    # npoints, blc, trc, x, y, sigma = find_n_points(
-    #    npix_window, cutoff, px, py, psf2d, delta
-    # )
-    # print(" after find_n_points blc, trc=", blc, trc)
-    main_lobe_im, blc, trc, max_sidelobe = extract_main_lobe(
+    # Only the per-slice boxes and sidelobe levels are needed here; the main-lobe
+    # cube extract_main_lobe also returns (one PSF-sized array) is dropped at once
+    # instead of being held through the fit and the sidelobe measurement.
+    psf_shape = img_xds[psf_name].shape
+    blc, trc, max_sidelobe = extract_main_lobe(
         npix_window, cutoff, img_xds[psf_name].values
-    )
+    )[1:]
     # blc/trc are per-slice arrays of shape (time, frequency, polarization, 2).
     # Expand each slice's fitting window and clamp it to the image bounds.
     blc = blc - expand_pixel
     trc = trc + expand_pixel
-    # print(" blc, trc after expanding=", blc, trc)
     blc = np.maximum(blc, 0)
-    trc[..., 0] = np.minimum(trc[..., 0], main_lobe_im.shape[3] - 1)
-    trc[..., 1] = np.minimum(trc[..., 1], main_lobe_im.shape[4] - 1)
+    trc[..., 0] = np.minimum(trc[..., 0], psf_shape[3] - 1)
+    trc[..., 1] = np.minimum(trc[..., 1], psf_shape[4] - 1)
 
-    ellipse_params = psf_gaussian_fit_core(
-        img_xds[psf_name].values,
-        blc,
-        trc,
-        sampling,
-        cutoff,
-        delta,
-        interpolation_method,
-        processing_function_threads=processing_function_threads,
-    )
+    if fitting_method == "casa":
+        from astroviper.processing_functions.image_analysis.psf_gaussian_fit_cpp import (
+            fit_psf_beam,
+        )
+
+        ellipse_params = fit_psf_beam(
+            img_xds[psf_name].values,
+            delta,
+            psfcutoff=cutoff,
+            processing_function_threads=processing_function_threads,
+        )
+    elif fitting_method == "astroviper":
+        ellipse_params = psf_gaussian_fit_core(
+            img_xds[psf_name].values,
+            blc,
+            trc,
+            sampling,
+            cutoff,
+            delta,
+            interpolation_method,
+            processing_function_threads=processing_function_threads,
+            input_checked=True,
+        )
     max_sidelobe = _max_sidelobe_after_gaussian_subtraction(
         img_xds[psf_name].values,
         ellipse_params,
@@ -183,28 +184,20 @@ def point_spread_function_gaussian_fit(
         fallback=max_sidelobe,
     )
 
-    # Uncomment line below to change beam_param units to arcsec and deg
-    # psf_gaussian_fit_core returns bmaj and bmin in  and pa in deg.
-    # Converting to radian for storing to the xradio image
-    # ellipse_params[..., :2] = np.deg2rad(ellipse_params[..., :2] / 3600.0)
-    # ellipse_params[..., 2] = np.deg2rad(ellipse_params[..., 2])
-
-    img_xds = img_xds.assign_coords(
-        beam_params_label=["major", "minor", "pa"],
-    )
+    img_xds.coords["beam_params_label"] = ["major", "minor", "pa"]
 
     img_xds[image_data_group_out["beam_fit_params_point_spread_function"]] = (
         xr.DataArray(
             ellipse_params,
             dims=["time", "frequency", "polarization", "beam_params"],
-            attrs={"unit": "rad"},
+            attrs={"unit": "rad", "type": "point_spread_function_metadata"},
         )
     )
 
     img_xds[image_data_group_out["max_sidelobe_point_spread_function"]] = xr.DataArray(
         max_sidelobe,
         dims=["time", "frequency", "polarization"],
-        attrs={"unit": ""},
+        attrs={"unit": "", "type": "point_spread_function_metadata"},
     )
 
     modify_data_groups_xds(
@@ -213,8 +206,6 @@ def point_spread_function_gaussian_fit(
         image_data_group_out,
         description="Added UV sampling grid to img_xds with add_uv_sampling_grid_single_field.",
     )
-
-    return img_xds
 
 
 def _max_sidelobe_after_gaussian_subtraction(
@@ -229,42 +220,70 @@ def _max_sidelobe_after_gaussian_subtraction(
     output = np.zeros(psf_image.shape[:3], dtype=np.float64)
 
     for index in np.ndindex(psf_image.shape[:3]):
-        psf_2d = psf_image[index]
-        finite = np.isfinite(psf_2d)
-        beam = ellipse_params[index]
-        valid_beam = np.all(np.isfinite(beam)) and np.all(beam[:2] > 0.0)
-        if not np.any(finite) or not valid_beam:
+        sidelobe = _max_sidelobe_2d(psf_image[index], ellipse_params[index], delta)
+        if sidelobe is None:
             if fallback is not None:
                 output[index] = fallback[index]
             continue
-
-        finite_psf = np.where(finite, psf_2d, 0.0)
-        peak_l, peak_m = np.unravel_index(np.argmax(finite_psf), psf_2d.shape)
-        peak = finite_psf[peak_l, peak_m]
-        if peak <= 0.0:
-            if fallback is not None:
-                output[index] = fallback[index]
-            continue
-
-        l_offset = (np.arange(psf_2d.shape[0]) - peak_l) * abs(delta[0])
-        m_offset = (np.arange(psf_2d.shape[1]) - peak_m) * abs(delta[1])
-        l_grid, m_grid = np.meshgrid(l_offset, m_offset, indexing="ij")
-        cos_pa = np.cos(beam[2])
-        sin_pa = np.sin(beam[2])
-        major_offset = l_grid * cos_pa - m_grid * sin_pa
-        minor_offset = l_grid * sin_pa + m_grid * cos_pa
-        sigma_major = beam[0] / FWHM_factor
-        sigma_minor = beam[1] / FWHM_factor
-        fitted_main_beam = peak * np.exp(
-            -0.5
-            * ((major_offset / sigma_major) ** 2 + (minor_offset / sigma_minor) ** 2)
-        )
-
-        delobed_maximum = np.max(np.where(finite, psf_2d - fitted_main_beam, -np.inf))
-        original_minimum = np.min(np.where(finite, psf_2d, np.inf))
-        output[index] = max(abs(original_minimum), abs(delobed_maximum))
+        output[index] = sidelobe
 
     return output
+
+
+def _max_sidelobe_2d(psf_2d, beam, delta):
+    """Sidelobe level of one (l, m) PSF slice after subtracting its fitted beam.
+
+    Returns ``None`` when the slice has no finite pixel, no valid beam or no
+    positive peak. Every plane-sized array lives in this function, so nothing
+    is carried from one slice to the next, and every plane-sized step writes
+    into an existing buffer: the peak is two planes and a boolean mask, the
+    same whether or not NumPy can reuse the temporaries of a chained
+    expression (it cannot on the GitHub Linux runner builds of Python 3.12 and
+    3.13). The arithmetic is the same, element by element, as evaluating
+    ``peak * exp(-((major / sigma_major)**2 + (minor / sigma_minor)**2) / 2)``
+    on meshgrids, so the result is identical.
+    """
+    finite = np.isfinite(psf_2d)
+    valid_beam = np.all(np.isfinite(beam)) and np.all(beam[:2] > 0.0)
+    if not np.any(finite) or not valid_beam:
+        return None
+
+    finite_psf = psf_2d if finite.all() else np.where(finite, psf_2d, 0.0)
+    peak_l, peak_m = np.unravel_index(np.argmax(finite_psf), psf_2d.shape)
+    peak = finite_psf[peak_l, peak_m]
+    del finite_psf
+    if peak <= 0.0:
+        return None
+
+    l_offset = (np.arange(psf_2d.shape[0]) - peak_l) * abs(delta[0])
+    m_offset = (np.arange(psf_2d.shape[1]) - peak_m) * abs(delta[1])
+    # Match the fitted/restoring-beam PA convention: the major axis
+    # points along (sin(PA), -cos(PA)), so theta = pi/2 - PA.
+    theta = 0.5 * np.pi - beam[2]
+    cos_theta = np.cos(theta)
+    sin_theta = np.sin(theta)
+    sigma_major = beam[0] / SIG2FWHM
+    sigma_minor = beam[1] / SIG2FWHM
+
+    # (major / sigma_major)**2 with major = l cos(theta) - m sin(theta)
+    work = np.subtract.outer(l_offset * cos_theta, m_offset * sin_theta)
+    work /= sigma_major
+    np.square(work, out=work)
+    # (minor / sigma_minor)**2 with minor = l sin(theta) + m cos(theta)
+    minor = np.add.outer(l_offset * sin_theta, m_offset * cos_theta)
+    minor /= sigma_minor
+    np.square(minor, out=minor)
+    work += minor
+    del minor
+    # fitted main beam, then the PSF minus the fitted main beam
+    work *= -0.5
+    np.exp(work, out=work)
+    work *= peak
+    np.subtract(psf_2d, work, out=work)
+
+    delobed_maximum = np.max(work, where=finite, initial=-np.inf)
+    original_minimum = np.min(psf_2d, where=finite, initial=np.inf)
+    return max(abs(original_minimum), abs(delobed_maximum))
 
 
 def _get_main_lobe_bounding_box(masked_psf_2d):
@@ -355,11 +374,15 @@ def _extract_main_lobe_2d(npix_window, threshold, psf_2d):
     main_lobe_label = labels[peak_l, peak_m]
     main_lobe_only = np.where(labels == main_lobe_label, windowed_psf, 0)
 
-    # Largest value that does not belong to the main lobe.
-    # Cycle control depends on the largest sidelobe magnitude. A negative
-    # sidelobe is just as capable of destabilizing a minor cycle as a positive
+    # The per cycle threshold depends on the largest sidelobe magnitude. A negative
+    # sidelobe is just as capable of destabilizing a model update as a positive
     # one, so do not discard it when estimating the safe cycle threshold.
-    max_sidelobe = np.max(np.abs(psf_2d) * (labels != main_lobe_label))
+    # In place, so that no third plane is made whether or not NumPy reuses the
+    # temporary of a chained expression.
+    sidelobes = np.abs(psf_2d)
+    sidelobes *= labels != main_lobe_label
+    max_sidelobe = np.max(sidelobes)
+    del sidelobes
 
     blc, trc = _get_main_lobe_bounding_box(main_lobe_only)
     if blc is None:
@@ -413,6 +436,8 @@ def extract_main_lobe(npix_window, threshold, psf_image):
                     npix_window, threshold, psf_image[itime, ifreq, ipol]
                 )
                 main_lobe_only[itime, ifreq, ipol] = lobe_2d
+                # free the slice before the next one is extracted
+                del lobe_2d
                 blc[itime, ifreq, ipol] = slice_blc
                 trc[itime, ifreq, ipol] = slice_trc
                 max_sidelobe[itime, ifreq, ipol] = slice_sidelobe
@@ -446,6 +471,8 @@ def psf_gaussian_fit_core(
     delta,
     interpolation_method="linear",
     processing_function_threads: int = 1,
+    *,
+    input_checked=False,
 ):
     """
     core function to fit gaussian to psf
@@ -472,13 +499,20 @@ def psf_gaussian_fit_core(
         The pixel size in radians.
     processing_function_threads : int, default 1
         Number of worker threads used to fit (time, chan, pol) slices
-        concurrently via a ``ThreadPoolExecutor``. Values ``<= 0`` fall
-        back to ``os.cpu_count()``. Each slice writes to its own entry in
+        concurrently via a ``ThreadPoolExecutor``. A count below 1 runs
+        one thread. Each slice writes to its own entry in
         the output, so results are independent of the thread count.
+    input_checked : bool, optional
+        Skip fitting-grid checks already performed by the calling layer.
+        Checks and handling of the actual PSF remain active.
     """
+    if not input_checked:
+        from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+            check_psf_fit_counts,
+        )
+
+        check_psf_fit_counts("sampling", sampling)
     sampling = np.asarray(sampling)
-    if np.any(sampling <= 1):
-        raise ValueError("sampling must contain at least two points per axis")
 
     ellipse_params = np.zeros(image_to_fit.shape[0:3] + (3,), dtype=np.float64)
     if np.all(np.isnan(image_to_fit)):
@@ -497,17 +531,12 @@ def psf_gaussian_fit_core(
         blc = np.broadcast_to(blc, (n_time, n_chan, n_pol, 2))
         trc = np.broadcast_to(trc, (n_time, n_chan, n_pol, 2))
 
-    # Pre-compute centred coordinate grids for beam_chi2 (depend only on sampling)
-    half_s = sampling // 2
-    ix = np.arange(sampling[0]) - half_s[0]
-    iy = np.arange(sampling[1]) - half_s[1]
-    x_grid = (
-        np.repeat(ix, sampling[1]).reshape(sampling[0], sampling[1]).astype(np.float64)
-    )
-    y_grid = (
-        np.repeat(iy, sampling[0])
-        .reshape(sampling[1], sampling[0])
-        .T.astype(np.float64)
+    # The interpolated image is transposed into (m, l) for the fit. Keep
+    # that order explicitly, including rectangular/even sampling grids.
+    x_grid, y_grid = np.meshgrid(
+        np.arange(sampling[1]) - (sampling[1] - 1) / 2.0,
+        np.arange(sampling[0]) - (sampling[0] - 1) / 2.0,
+        indexing="ij",
     )
 
     bound = [(None, None), (None, None), (-np.pi / 2, np.pi / 2)]
@@ -547,7 +576,7 @@ def psf_gaussian_fit_core(
                 points,
                 method=interpolation_method,
             ),
-            [sampling[1], sampling[0]],
+            tuple(sampling),
         ).T
         interp_image_to_fit[interp_image_to_fit < cutoff] = np.nan
 
@@ -561,25 +590,31 @@ def psf_gaussian_fit_core(
             args=(psf_ravel_masked, x_grid, y_grid, psf_mask),
             bounds=bound,
         )
-        if not res.success:
-            # Could retry with a lowered cutoff as CASA does, but since the
-            # cutoff is also used outside the loop, implementing retry would
-            # require some refactoring.
-            res_x = np.array([np.nan, np.nan, np.nan])
-        else:
-            res_x = res.x
+        if not res.success or not np.all(np.isfinite(res.x)):
+            # Preserve the failed-fit convention without passing NaNs to eigh.
+            ellipse_params[time, chan, pol] = np.nan
+            return
 
-        fitted_fwhm = np.abs(res_x[0:2]) * resampled_pixel_size * FWHM_factor
+        # Principal widths in the resampled frame cannot be scaled separately
+        # by the l/m pixel increments: a rectangular fitting window generally
+        # makes those increments unequal. Transform the full covariance back
+        # to angular (l, m) coordinates before extracting axes and position angle.
+        width_x, width_y, rotation = res.x
+        cos_r, sin_r = np.cos(rotation), np.sin(rotation)
+        rotate = np.array([[cos_r, -sin_r], [sin_r, cos_r]])
+        covariance = rotate.T @ np.diag([width_x**2, width_y**2]) @ rotate
+        covariance = covariance[::-1, ::-1]  # undo the interpolation transpose
+        covariance *= np.outer(resampled_pixel_size, resampled_pixel_size)
+        variances, directions = np.linalg.eigh(covariance)
+        major_direction = directions[:, -1]
 
-        phi = res_x[2]
-        if np.argmax(fitted_fwhm) == 1:
-            phi = -(np.pi / 2 - phi)
-        if phi < 0:
-            phi = (phi + np.pi) % np.pi
-
-        ellipse_params[time, chan, pol, 0] = np.max(fitted_fwhm)
-        ellipse_params[time, chan, pol, 1] = np.min(fitted_fwhm)
-        ellipse_params[time, chan, pol, 2] = phi
+        ellipse_params[time, chan, pol, :2] = (
+            np.sqrt(np.maximum(variances[::-1], 0.0)) * SIG2FWHM
+        )
+        # Match restoration: the major axis is (sin(pa), -cos(pa)) in (l, m).
+        ellipse_params[time, chan, pol, 2] = (
+            np.arctan2(major_direction[0], -major_direction[1]) % np.pi
+        )
 
     tasks = [
         (time, chan, pol)
@@ -588,11 +623,7 @@ def psf_gaussian_fit_core(
         for pol in range(n_pol)
     ]
 
-    if processing_function_threads <= 0:
-        resolved_threads = os.cpu_count() or 1
-    else:
-        resolved_threads = processing_function_threads
-    resolved_threads = max(1, min(resolved_threads, len(tasks)))
+    resolved_threads = max(1, min(processing_function_threads, len(tasks)))
 
     if resolved_threads == 1 or len(tasks) <= 1:
         for t, c, p in tasks:

@@ -1,9 +1,29 @@
 import numpy as np
+import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
-    model_update_mtmfs_single_field,
+from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+    DECONVOLVERS,
 )
+from astroviper.processing_functions.imaging.utils.imaging_dict import Key
+
+pytest.importorskip("resolve.re.fast_deconvolution")
+
+
+def _update(image, name, params, previous_model_xds=None, deconvolver_state=None):
+    context = {"state": deconvolver_state}
+    if previous_model_xds is not None:
+        image["SKY_MODEL"] = previous_model_xds.SKY_MODEL.copy(deep=True)
+    stats, timing = DECONVOLVERS[name].deconvolve(
+        image,
+        {**params, "resolve_context": context},
+        "SKY_RESIDUAL",
+        "POINT_SPREAD_FUNCTION",
+        "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
+        "residual",
+        "model",
+    )
+    return stats, timing, context["state"]
 
 
 def _continuum_image(shape=(12, 12)):
@@ -60,7 +80,7 @@ def _continuum_image(shape=(12, 12)):
 
 def test_resolve_continuum_backend_returns_increment_and_state():
     image = _continuum_image()
-    stats, timing, state = model_update_mtmfs_single_field(
+    stats, timing, state = _update(
         image,
         "resolve",
         {
@@ -87,13 +107,13 @@ def test_resolve_continuum_backend_returns_increment_and_state():
     assert (
         image.attrs["resolve_deconvolution"]["noise_kernel"]["minimum_eigenvalue"] > 0
     )
-    assert stats.sel(time=0, pol=0, chan=0)["iter_done"] == [0]
+    assert stats[Key(0, 0, 0)]["iter_done"] == [0]
 
 
 def test_resolve_continuum_backend_allows_clipped_noise_kernel():
     image = _continuum_image()
 
-    model_update_mtmfs_single_field(
+    _update(
         image,
         "resolve",
         {
@@ -113,7 +133,7 @@ def test_resolve_continuum_backend_constructs_primary_beam_mask():
     image = _continuum_image()
     image["PRIMARY_BEAM"].data[..., :3, :] = 0.1
 
-    model_update_mtmfs_single_field(
+    _update(
         image,
         "resolve",
         {
@@ -123,9 +143,7 @@ def test_resolve_continuum_backend_constructs_primary_beam_mask():
         },
     )
 
-    mask_name = image.attrs["data_groups"]["residual"]["mask"]
-    assert mask_name in image
-    assert not np.any(image[mask_name].values[..., :3, :])
+    assert np.any(image["SKY_MODEL"].values[..., 3:, :])
     assert not np.any(image["SKY_MODEL"].values[..., :3, :])
 
 
@@ -134,7 +152,7 @@ def test_resolve_continuum_backend_reuses_first_automatic_noise_scale():
 
     ResolveDeconvolver.clear_convolution_cache()
     first_image = _continuum_image()
-    _, _, first_state = model_update_mtmfs_single_field(
+    _, _, first_state = _update(
         first_image,
         "resolve",
         {
@@ -145,7 +163,7 @@ def test_resolve_continuum_backend_reuses_first_automatic_noise_scale():
 
     second_image = _continuum_image()
     second_image["VISIBILITY_NORMALIZATION"].data[...] = 50.0
-    _, timing, second_state = model_update_mtmfs_single_field(
+    _, timing, second_state = _update(
         second_image,
         "resolve",
         {
@@ -158,6 +176,7 @@ def test_resolve_continuum_backend_reuses_first_automatic_noise_scale():
 
     assert first_state.noise_covariance_scale == 0.01
     assert second_state.noise_covariance_scale == 0.01
+    np.testing.assert_allclose(second_image.SKY_MODEL, second_image.SKY_POSTERIOR_MEAN)
     assert second_image.attrs["resolve_deconvolution"]["noise_covariance_scale"] == 0.01
     assert (
         second_image.attrs["resolve_deconvolution"]["diagnostics"]["operator_changed"]
@@ -176,7 +195,7 @@ def test_resolve_continuum_backend_uses_registered_mvc_weight_sum():
         "MVC_RESIDUAL_WEIGHT_SUM"
     )
 
-    _, _, state = model_update_mtmfs_single_field(
+    _, _, state = _update(
         image,
         "resolve",
         {
@@ -198,7 +217,7 @@ def test_resolve_continuum_backend_rejects_missing_automatic_noise_scale():
         ValueError,
         "requires a positive image-noise normalization",
     ):
-        model_update_mtmfs_single_field(
+        _update(
             image,
             "resolve",
             {
@@ -211,7 +230,7 @@ def test_resolve_continuum_backend_rejects_missing_automatic_noise_scale():
 def test_resolve_continuum_backend_accepts_explicit_noise_scale_without_weights():
     image = _continuum_image().drop_vars("VISIBILITY_NORMALIZATION")
 
-    _, _, state = model_update_mtmfs_single_field(
+    _, _, state = _update(
         image,
         "resolve",
         {
@@ -236,7 +255,7 @@ def test_resolve_continuum_backend_rejects_multiple_taylor_terms():
     ).assign_coords(taylor_term=[0, 1])
 
     with np.testing.assert_raises_regex(NotImplementedError, "requires nterms=1"):
-        model_update_mtmfs_single_field(
+        _update(
             image,
             "resolve",
             {"resolve": {"n_vi_iterations": 0}},

@@ -1,0 +1,80 @@
+# How users build AstroVIPER (#499): a plain editable install (`pip install -e .`, as the README says) on Linux
+# aarch64 and macOS arm64, and a wheel built from the sdist (what pip builds where no wheel matches). Each checks
+# the build manifest (python -m astroviper._kernels --report) and the fast kernels (--check fast).
+name: Build checks
+
+on:
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - '**.rst'
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - '**.rst'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  editable:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+            cxx: g++-14   # Ubuntu 24.04's default GCC is 13; the README says CXX=g++-14 pip install -e .
+          - os: macos-15
+            cxx: ""       # the runner's Apple Clang
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: GCC 14
+        if: ${{ matrix.cxx != '' }}
+        run: sudo apt-get update && sudo apt-get install -y gcc-14 g++-14
+      - name: pip install -e .
+        run: |
+          python -m pip install --upgrade pip
+          if [ -n "${{ matrix.cxx }}" ]; then export CXX=${{ matrix.cxx }}; fi
+          python -m pip install -e .
+      - name: Report
+        run: |
+          cd "$RUNNER_TEMP"
+          python -m astroviper._kernels --report
+          python -m astroviper._kernels --check fast
+
+  sdist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: GCC 14
+        run: sudo apt-get update && sudo apt-get install -y gcc-14 g++-14
+      - name: sdist, then a wheel from it
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --sdist
+          CXX=g++-14 python -m pip wheel --no-deps dist/astroviper-*.tar.gz -w wheel
+          python -m pip install wheel/astroviper-*.whl
+      - name: Report
+        run: |
+          cd "$RUNNER_TEMP"
+          python -m astroviper._kernels --report
+          python -m astroviper._kernels --check fast

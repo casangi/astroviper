@@ -10,30 +10,99 @@ from typing import Any
 
 import toolviper.utils.parameter
 import zarr
-from numcodecs import Blosc
+from zarr.codecs import BloscCodec
 
 import astroviper.node_tasks as node_tasks
+from astroviper.distributed_applications.imaging.continuum_timing import (
+    accumulate_graph_timings,
+    combine_graph_timing_frames,
+    graph_timing_record,
+)
+from astroviper.node_tasks.imaging.image_continuum_single_field import (
+    prepare_continuum_result_for_transfer,
+)
+from astroviper.utils.io.continuum_cache import (
+    CONTINUUM_WEIGHT_CACHE_GROUP,
+    CONTINUUM_WEIGHT_CACHE_VARIABLE,
+    WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
+    cache_array_dims,
+    create_cache_arrays,
+    kept_caches,
+    mapping_with_task_caches,
+    merge_task_caches,
+    open_cache_group,
+    remove_cache_group,
+    replace_cache_group,
+)
 from astroviper.utils.param_docs import shares_param_docs
 
-_PARAM_CONFIG_DIR = os.path.dirname(__file__)
+# toolviper reads the parameter-check schemas of this module's functions from
+# parameter_json/<module name>.param.json beside it.
+_PARAM_CONFIG_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "parameter_json"
+)
 
 DISTRIBUTED_APPLICATION_TIMING_PHASES = [
     (
-        "DISTRIBUTED APPLICATION (driver)",
+        "DRIVER SETUP",
         None,
         [
             ("create empty image xds", "T_make_empty_image_xds"),
-            ("write empty image to disk", "T_write_empty_image"),
             (
                 "determine chunks + parallel coords",
                 "T_determine_chunks_and_parallel_coords",
             ),
-            ("create empty data vars on disk", "T_create_empty_data_variables"),
             ("open processing set", "T_open_processing_set"),
             ("interpolate data coords", "T_interpolate_data_coords"),
-            ("create map/reduce/append graph", "T_create_map_reduce_graph"),
+            ("input preflight", "T_input_preflight"),
+            ("write empty image", "T_write_empty_image"),
+            ("get compute resources", "T_get_compute_resources"),
+        ],
+    ),
+    (
+        "GLOBAL WEIGHTING GRAPHS",
+        None,
+        [
+            ("create density graph", "T_create_imaging_weight_graph"),
+            ("generate density graph", "T_generate_imaging_weight_dask_graph"),
+            ("compute density graph", "T_compute_imaging_weight_graph"),
+            ("calculate Briggs factors", "T_calculate_global_briggs_factors"),
+            ("create weight-degrid graph", "T_create_imaging_weight_degrid_graph"),
+            (
+                "generate weight-degrid graph",
+                "T_generate_imaging_weight_degrid_dask_graph",
+            ),
+            ("compute weight-degrid graph", "T_compute_imaging_weight_degrid_graph"),
+        ],
+    ),
+    (
+        "CACHE MANAGEMENT",
+        None,
+        [
+            ("create weight cache", "T_create_in_place_weight_cache"),
+            ("activate imaging weights", "T_persist_imaging_weights"),
+            ("create visibility cache", "T_create_in_place_visibility_cache"),
+            ("create wideband-PB cache", "T_create_in_place_widebandpb_cache"),
+            ("remove weight cache", "T_remove_in_place_weight_cache"),
+        ],
+    ),
+    (
+        "CONTINUUM IMAGING GRAPHS",
+        None,
+        [
+            (
+                "create map/reduce/append graphs",
+                "T_create_map_reduce_append_graph",
+            ),
             ("generate dask graph", "T_generate_dask_graph"),
             ("compute graph", "T_compute_dask_graph"),
+        ],
+    ),
+    (
+        "FINAL OUTPUT",
+        None,
+        [
+            ("install final model", "T_install_final_model"),
             ("write final continuum image", "T_write_final_image"),
             ("consolidate metadata", "T_consolidate_metadata"),
         ],
@@ -42,32 +111,22 @@ DISTRIBUTED_APPLICATION_TIMING_PHASES = [
 
 DISTRIBUTED_APPLICATION_TIMING_TOTAL_KEY = "T_total"
 
-_CONTINUUM_WEIGHT_CACHE_VARIABLE = "WEIGHT_IMAGING_CONTINUUM_CACHE"
-_WIDEBAND_PRIMARY_BEAM_CACHE_GROUP = "_WIDEBAND_PRIMARY_BEAM_CACHE"
-_WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE = "PRIMARY_BEAM"
-
 
 def _create_wideband_primary_beam_cache_store(
     image_store,
     img_xds,
     frequency_values,
-    instrument_polarization_basis,
+    correlations,
     single_precision_image,
     compressor,
 ):
     """Create the temporary MVC channel-primary-beam cache in the image store."""
     import numpy as np
 
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _WIDEBAND_PRIMARY_BEAM_CACHE_GROUP in root:
-        del root[_WIDEBAND_PRIMARY_BEAM_CACHE_GROUP]
-    cache = root.create_group(_WIDEBAND_PRIMARY_BEAM_CACHE_GROUP)
+    cache = replace_cache_group(image_store, "wideband_primary_beam")
 
     frequencies = np.asarray(frequency_values, dtype=np.float64)
-    polarizations = {
-        "linear": ("XX", "YY"),
-        "circular": ("RR", "LL"),
-    }[instrument_polarization_basis]
+    polarizations = tuple(correlations)
     dimensions = ("time", "frequency", "polarization", "l", "m")
     shape = (
         int(img_xds.sizes["time"]),
@@ -83,7 +142,6 @@ def _create_wideband_primary_beam_cache_store(
         min(512, shape[-2]),
         min(512, shape[-1]),
     )
-    zarr_format = root.metadata.zarr_format
     array_options = {
         "shape": shape,
         "dtype": np.dtype("<f4" if single_precision_image else "<f8"),
@@ -100,96 +158,204 @@ def _create_wideband_primary_beam_cache_store(
         "data": frequencies,
         "chunks": (min(1024, max(1, frequencies.size)),),
     }
-    if zarr_format == 3:
-        array_options["dimension_names"] = dimensions
-        frequency_options["dimension_names"] = ("frequency",)
-    else:
-        array_options["compressor"] = compressor
-
-    primary_beam = cache.create_array(
-        _WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
-        **array_options,
+    create_cache_arrays(
+        cache,
+        {
+            WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE: (dimensions, array_options),
+            "frequency": (("frequency",), frequency_options),
+        },
+        cache.metadata.zarr_format,
+        compressor,
     )
-    frequency = cache.create_array("frequency", **frequency_options)
-    if zarr_format == 2:
-        primary_beam.attrs["_ARRAY_DIMENSIONS"] = list(dimensions)
-        frequency.attrs["_ARRAY_DIMENSIONS"] = ["frequency"]
 
     zarr.consolidate_metadata(image_store)
 
 
-def _remove_wideband_primary_beam_cache(image_store):
-    """Remove the temporary MVC primary-beam cache if it exists."""
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _WIDEBAND_PRIMARY_BEAM_CACHE_GROUP in root:
-        del root[_WIDEBAND_PRIMARY_BEAM_CACHE_GROUP]
+def _create_mfs_visibility_grid_cache_store(
+    image_store,
+    img_xds,
+    image_params,
+    correlations,
+    single_precision_image,
+    compressor,
+):
+    """Create the temporary globally reduced MFS observed-grid cache."""
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.utils.fft_sizing import (
+        padded_grid_size,
+    )
+
+    cache = replace_cache_group(image_store, "mfs_visibility_grid")
+
+    n_taylor_terms = int(image_params["n_taylor_terms"])
+    polarizations = np.asarray(tuple(correlations))
+    n_u, n_v = padded_grid_size(
+        (img_xds.sizes["l"], img_xds.sizes["m"]),
+        image_params["fft_padding"],
+    )
+    visibility_dims = ("time", "taylor_term", "polarization", "u", "v")
+    normalization_dims = ("time", "taylor_term", "polarization")
+    visibility_shape = (
+        int(img_xds.sizes["time"]),
+        n_taylor_terms,
+        int(polarizations.size),
+        int(n_u),
+        int(n_v),
+    )
+    normalization_shape = visibility_shape[:3]
+    zarr_format = cache.metadata.zarr_format
+
+    visibility_options = {
+        "shape": visibility_shape,
+        "dtype": np.dtype("<c8" if single_precision_image else "<c16"),
+        "chunks": (
+            1,
+            1,
+            1,
+            min(256, int(n_u)),
+            min(256, int(n_v)),
+        ),
+        "fill_value": np.nan + 1j * np.nan,
+        "attributes": {"description": "Temporary MFS observed visibility grid."},
+    }
+    normalization_options = {
+        "shape": normalization_shape,
+        "dtype": np.dtype("<f8"),
+        "chunks": (1, 1, 1),
+        "fill_value": np.nan,
+        "attributes": {"description": "Temporary MFS visibility normalization."},
+    }
+    create_cache_arrays(
+        cache,
+        {
+            "VISIBILITY": (visibility_dims, visibility_options),
+            "VISIBILITY_NORMALIZATION": (normalization_dims, normalization_options),
+        },
+        zarr_format,
+        compressor,
+    )
+
+    coordinate_values = {
+        "time": np.asarray(img_xds.coords["time"].values),
+        "taylor_term": np.arange(n_taylor_terms, dtype=np.int64),
+        "polarization": polarizations,
+    }
+    for name, values in coordinate_values.items():
+        options = {
+            "data": values,
+            "chunks": (max(1, values.size),),
+            # Coordinate values such as time=0 and Taylor order zero are valid
+            # data, not missing-value sentinels for xarray's Zarr decoder.
+            "fill_value": None,
+        }
+        create_cache_arrays(cache, {name: ((name,), options)}, zarr_format, compressor)
+
+    cache.attrs["data_groups"] = {
+        "residual": {
+            "visibility": "VISIBILITY",
+            "visibility_normalization": "VISIBILITY_NORMALIZATION",
+        }
+    }
+    cache.attrs["visibility_grid_source"] = "observed_data"
+    zarr.consolidate_metadata(image_store)
 
 
-def _mapping_with_task_primary_beams(node_task_data_mapping, pb_cache_mapping):
-    """Attach only each task's own in-memory MVC primary beam to its mapping."""
-    expected = {int(task_id) for task_id in node_task_data_mapping}
-    actual = {int(task_id) for task_id in pb_cache_mapping}
-    if actual != expected:
-        raise ValueError(
-            "The MVC primary-beam cache does not match the continuum tasks: "
-            f"expected={sorted(expected)}, received={sorted(actual)}."
-        )
+def _create_mvc_visibility_grid_cache_store(
+    image_store,
+    img_xds,
+    image_params,
+    frequency_values,
+    correlations,
+    single_precision_image,
+    compressor,
+):
+    """Create the temporary frequency-resolved MVC observed-grid cache."""
+    import numpy as np
 
-    task_mapping = {}
-    for task_id, mapping in node_task_data_mapping.items():
-        task_id = int(task_id)
-        task_mapping[task_id] = dict(mapping)
-        task_mapping[task_id]["primary_beam_xds"] = pb_cache_mapping[task_id]
-    return task_mapping
+    from astroviper.processing_functions.imaging.utils.fft_sizing import (
+        padded_grid_size,
+    )
+
+    cache = replace_cache_group(image_store, "mvc_visibility_grid")
+
+    frequencies = np.asarray(frequency_values, dtype=np.float64)
+    polarizations = tuple(correlations)
+    n_u, n_v = padded_grid_size(
+        (img_xds.sizes["l"], img_xds.sizes["m"]),
+        image_params["fft_padding"],
+    )
+    visibility_dims = ("time", "frequency", "polarization", "u", "v")
+    normalization_dims = ("time", "frequency", "polarization")
+    visibility_shape = (
+        int(img_xds.sizes["time"]),
+        int(frequencies.size),
+        len(polarizations),
+        int(n_u),
+        int(n_v),
+    )
+    normalization_shape = visibility_shape[:3]
+
+    visibility_options = {
+        "shape": visibility_shape,
+        "dtype": np.dtype("<c8" if single_precision_image else "<c16"),
+        "chunks": (
+            1,
+            1,
+            1,
+            min(256, int(n_u)),
+            min(256, int(n_v)),
+        ),
+        "fill_value": np.nan + 1j * np.nan,
+        "attributes": {"description": "Temporary MVC observed visibility grid."},
+    }
+    normalization_options = {
+        "shape": normalization_shape,
+        "dtype": np.dtype("<f8"),
+        "chunks": (1, 1, 1),
+        "fill_value": np.nan,
+        "attributes": {"description": "Temporary MVC visibility normalization."},
+    }
+    frequency_options = {
+        "data": frequencies,
+        "chunks": (min(1024, max(1, frequencies.size)),),
+    }
+    create_cache_arrays(
+        cache,
+        {
+            "VISIBILITY": (visibility_dims, visibility_options),
+            "VISIBILITY_NORMALIZATION": (normalization_dims, normalization_options),
+            "frequency": (("frequency",), frequency_options),
+        },
+        cache.metadata.zarr_format,
+        compressor,
+    )
+
+    zarr.consolidate_metadata(image_store)
 
 
 def _create_continuum_weight_cache_store(
     ps_xdt,
     ps_store,
+    image_store,
     processing_set_data_group_name,
+    compressor,
 ):
-    """Create empty, frequency-safe arrays for task-local imaging weights.
-
-    The cache variable is deliberately not registered in the processing-set
-    data group here.  Registration happens only after every weight-producing
-    map task has completed, so an interrupted preparation cannot make a
-    partially populated cache appear valid to later imaging tasks.
-
-    Returns
-    -------
-    dict
-        Original data-group mappings keyed by processing-set child name.  The
-        mappings are used to restore the input Processing Set when temporary
-        in-place weights are removed after imaging.
-    """
+    """Create a temporary disk-backed weight cache beside the output image."""
     import numpy as np
 
-    original_data_groups = {}
-    root = zarr.open_group(ps_store, mode="r+")
+    weight_sources = []
+    ps_root = zarr.open_group(ps_store, mode="r", use_consolidated=False)
+    image_root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
 
     for ms_name, ms_xdt in ps_xdt.items():
-        data_groups = ms_xdt.ds.attrs.get("data_groups", {})
+        data_groups = ms_xdt.dataset.attrs.get("data_groups", {})
         if processing_set_data_group_name not in data_groups:
             raise KeyError(
                 f"Processing-set child {ms_name!r} does not contain data group "
                 f"{processing_set_data_group_name!r}."
             )
 
-        original_data_groups[ms_name] = copy.deepcopy(data_groups)
-        # A previously interrupted in-place run may have left this private cache
-        # registered.  Treat that registration as transient so a successful
-        # rerun restores the Processing Set to its true pre-cache state.
-        for group in original_data_groups[ms_name].values():
-            if group.get("weight_imaging") == _CONTINUUM_WEIGHT_CACHE_VARIABLE:
-                group.pop("weight_imaging")
-        # Apply the same cleanup to the live in-memory metadata. Otherwise a
-        # rerun over a retained/interrupted cache sees the freshly reset NaN
-        # array as an already valid imaging-weight input and skips recomputing
-        # local weights.
-        for group in data_groups.values():
-            if group.get("weight_imaging") == _CONTINUUM_WEIGHT_CACHE_VARIABLE:
-                group.pop("weight_imaging")
-        root[ms_name].attrs["data_groups"] = copy.deepcopy(data_groups)
         data_group = data_groups[processing_set_data_group_name]
         source_weight_name = data_group.get("weight")
         if source_weight_name is None:
@@ -198,17 +364,25 @@ def _create_continuum_weight_cache_store(
                 f"{ms_name!r} does not register an input weight."
             )
 
-        ms_group = root[ms_name]
+        # Open the child directly: disabling root consolidation does not
+        # disable a child's own consolidated metadata.
+        ms_group = zarr.open_group(
+            ps_root.store, path=ms_name, mode="r", use_consolidated=False
+        )
         if source_weight_name not in ms_group:
             raise KeyError(
                 f"Registered input weight {source_weight_name!r} is absent "
                 f"from processing-set child {ms_name!r}."
             )
+        weight_sources.append((ms_name, ms_xdt, ms_group[source_weight_name]))
 
-        if _CONTINUUM_WEIGHT_CACHE_VARIABLE in ms_group:
-            del ms_group[_CONTINUUM_WEIGHT_CACHE_VARIABLE]
+    # The output image belongs to this run, so separate image stores provide
+    # independent caches without locking or per-run names in the input PS.
+    cache_root = replace_cache_group(image_store, "imaging_weights")
+    output_zarr_format = image_root.metadata.zarr_format
 
-        source = ms_group[source_weight_name]
+    for ms_name, ms_xdt, source in weight_sources:
+        ms_cache = cache_root.create_group(ms_name)
         zarr_format = source.metadata.zarr_format
         if zarr_format == 3:
             dimensions = tuple(source.metadata.dimension_names)
@@ -228,34 +402,49 @@ def _create_continuum_weight_cache_store(
             # so in-place and in-memory execution remain numerically identical.
             "dtype": np.dtype("<f8"),
             "chunks": tuple(chunks),
-            "filters": source.filters,
             "fill_value": np.nan,
             "attributes": dict(source.attrs),
         }
-        if zarr_format == 3:
-            create_options.update(
-                compressors=source.compressors,
-                serializer=source.serializer,
-                dimension_names=dimensions,
-            )
-        else:
-            create_options["compressor"] = source.compressor
-
-        ms_group.create_array(
-            _CONTINUUM_WEIGHT_CACHE_VARIABLE,
-            **create_options,
+        create_cache_arrays(
+            ms_cache,
+            {CONTINUUM_WEIGHT_CACHE_VARIABLE: (dimensions, create_options)},
+            output_zarr_format,
+            compressor,
         )
 
-    zarr.consolidate_metadata(ps_store)
-    return original_data_groups
+        for dimension, size in zip(dimensions, source.shape, strict=True):
+            if dimension not in ms_xdt.dataset.coords:
+                raise KeyError(
+                    f"Coordinate {dimension!r} required by the imaging weights "
+                    f"is missing from processing-set child {ms_name!r}."
+                )
+            values = np.asarray(ms_xdt.dataset.coords[dimension].values)
+            if values.shape != (size,):
+                raise ValueError(
+                    f"Coordinate {dimension!r} in processing-set child "
+                    f"{ms_name!r} has shape {values.shape}; expected {(size,)}."
+                )
+            coordinate_options = {
+                "data": values,
+                "chunks": (min(1024, max(1, size)),),
+            }
+            create_cache_arrays(
+                ms_cache,
+                {dimension: ((dimension,), coordinate_options)},
+                output_zarr_format,
+                compressor,
+            )
+
+    zarr.consolidate_metadata(image_store)
 
 
-def _activate_continuum_weight_cache(
+def _persist_continuum_weight_cache_to_processing_set(
     ps_xdt,
     ps_store,
+    image_store,
     processing_set_data_group_name,
 ):
-    """Register the fully populated in-place weight cache for later loads."""
+    """Copy a completed external weight cache into the input PS on request."""
     import numpy as np
 
     from astroviper.utils.data_group_tools import (
@@ -263,64 +452,167 @@ def _activate_continuum_weight_cache(
         modify_data_groups_xds,
     )
 
-    root = zarr.open_group(ps_store, mode="r+")
+    cache_root = open_cache_group(
+        image_store,
+        "imaging_weights",
+        "r",
+        "The continuum imaging-weight cache is missing.",
+    )
+    ps_root = zarr.open_group(ps_store, mode="r+", use_consolidated=False)
+
+    # Validate all children before modifying the input Processing Set.
+    for ms_name in ps_xdt:
+        if ms_name not in cache_root:
+            raise KeyError(f"No cached imaging weights exist for {ms_name!r}.")
+
     for ms_name, ms_xdt in ps_xdt.items():
-        weight_array = root[ms_name][_CONTINUUM_WEIGHT_CACHE_VARIABLE]
-        has_finite_positive_weight = False
-        for block_index in np.ndindex(weight_array.cdata_shape):
-            block = np.asarray(weight_array.blocks[block_index])
-            if np.any(np.isfinite(block) & (block > 0)):
-                has_finite_positive_weight = True
-                break
-        if not has_finite_positive_weight:
-            raise RuntimeError(
-                "The in-place continuum imaging-weight cache is incomplete: "
-                f"{ms_name!r}/{_CONTINUUM_WEIGHT_CACHE_VARIABLE!r} has no "
-                "finite positive values. Rebuild the generated Processing Set "
-                "before imaging."
+        cached = cache_root[ms_name][CONTINUUM_WEIGHT_CACHE_VARIABLE]
+        ms_group = zarr.open_group(
+            ps_root.store, path=ms_name, mode="r+", use_consolidated=False
+        )
+        if CONTINUUM_WEIGHT_CACHE_VARIABLE in ms_group:
+            del ms_group[CONTINUUM_WEIGHT_CACHE_VARIABLE]
+
+        dimensions = cache_array_dims(cached)
+        options = {
+            "shape": cached.shape,
+            "dtype": cached.dtype,
+            "chunks": cached.chunks,
+            "fill_value": np.nan,
+            "attributes": dict(cached.attrs),
+        }
+        if ms_group.metadata.zarr_format == 3:
+            options["dimension_names"] = dimensions
+        else:
+            # The temporary image-store cache can be Zarr v3 while Processing
+            # Sets are commonly Zarr v2. A v3 codec pipeline cannot be passed
+            # through the deprecated v2 ``compressor`` argument.
+            options["compressor"] = (
+                cached.compressor if cached.metadata.zarr_format == 2 else None
             )
+        destination = ms_group.create_array(
+            CONTINUUM_WEIGHT_CACHE_VARIABLE,
+            **options,
+        )
+        if ms_group.metadata.zarr_format == 2:
+            destination.attrs["_ARRAY_DIMENSIONS"] = list(dimensions)
+
+        frequency_axis = dimensions.index("frequency")
+        for channel in range(cached.shape[frequency_axis]):
+            selection = [slice(None)] * len(dimensions)
+            selection[frequency_axis] = slice(channel, channel + 1)
+            selection = tuple(selection)
+            destination[selection] = cached[selection]
 
         _, data_group_out = create_data_groups_in_and_out(
-            ms_xdt.ds,
+            ms_xdt.dataset,
             data_group_in_name=processing_set_data_group_name,
             data_group_out_name=processing_set_data_group_name,
             data_group_out_modified={
-                "weight_imaging": _CONTINUUM_WEIGHT_CACHE_VARIABLE,
+                "weight_imaging": CONTINUUM_WEIGHT_CACHE_VARIABLE,
             },
             overwrite=True,
         )
         modify_data_groups_xds(
-            ms_xdt.ds,
+            ms_xdt.dataset,
             data_group_out_name=processing_set_data_group_name,
             data_group_out=data_group_out,
-            description="AstroVIPER continuum imaging-weight cache.",
+            description="AstroVIPER continuum imaging weights retained by request.",
         )
-        root[ms_name].attrs["data_groups"] = copy.deepcopy(
-            ms_xdt.ds.attrs["data_groups"]
+        ms_group.attrs["data_groups"] = copy.deepcopy(
+            ms_xdt.dataset.attrs["data_groups"]
         )
-
+        zarr.consolidate_metadata(ps_store, path=ms_name)
     zarr.consolidate_metadata(ps_store)
 
 
-def _remove_continuum_weight_cache(
-    ps_xdt,
-    ps_store,
-    original_data_groups,
+def _write_continuum_fits(
+    image_store,
+    output_image,
+    image_data_variables_keep,
+    double_precision,
+    telescope,
+    frequency_attrs,
+    restoring_beam=None,
 ):
-    """Remove temporary in-place weights and restore original data groups."""
-    root = zarr.open_group(ps_store, mode="r+")
-    for ms_name, ms_xdt in ps_xdt.items():
-        ms_group = root[ms_name]
-        if _CONTINUUM_WEIGHT_CACHE_VARIABLE in ms_group:
-            del ms_group[_CONTINUUM_WEIGHT_CACHE_VARIABLE]
-        restored = copy.deepcopy(original_data_groups[ms_name])
-        ms_xdt.ds.attrs["data_groups"] = restored
-        ms_group.attrs["data_groups"] = copy.deepcopy(restored)
+    """Write the finished continuum image as FITS, one file per variable and
+    Taylor term (``<VARIABLE>.tt<k>.fits``) with the reference frequency on the
+    spectral axis (with ``frequency_attrs``, the spectral frame of the image
+    setup) and the beam fit in the BEAMS tables; with a ``restoring_beam`` the
+    restored images carry it as their header beam."""
+    import shutil
 
-    zarr.consolidate_metadata(ps_store)
+    import xarray as xr
+
+    from astroviper.utils.io.chunk_io import write_fits_image
+    from astroviper.utils.io.image_store import (
+        beam_params_dims,
+        full_dims_lm,
+        imaging_data_variables_and_dims_double_precision,
+    )
+
+    registry = imaging_data_variables_and_dims_double_precision
+    kept = [
+        key
+        for key in image_data_variables_keep
+        if registry[key]["name"] in output_image
+    ]
+    beam_keys = [key for key in kept if key.startswith("beam_fit_params")]
+    frequency = output_image.frequency.copy()
+    frequency.attrs = {**frequency_attrs, **frequency.attrs}
+    beams = {}
+    for key in beam_keys:
+        beam = output_image[registry[key]["name"]]
+        # The restored beam is labelled as xradio's beam fits already.
+        if "beam_params" in beam.dims:
+            beam = beam.rename({"beam_params": "beam_params_label"})
+        if "frequency" not in beam.dims:
+            beam = beam.expand_dims(frequency=frequency.values, axis=1)
+        beams[key] = beam.transpose(*beam_params_dims)
+    os.makedirs(image_store)
+    for key in kept:
+        if key in beam_keys:
+            continue
+        name = registry[key]["name"]
+        variable = output_image[name]
+        term_dim = next(
+            (d for d in ("taylor_term", "psf_taylor_order") if d in variable.dims),
+            None,
+        )
+        terms = [None] if term_dim is None else range(variable.sizes[term_dim])
+        for term in terms:
+            plane = variable if term is None else variable.isel({term_dim: term})
+            if "frequency" not in plane.dims:
+                plane = plane.expand_dims(frequency=frequency.values, axis=1)
+            xds = xr.Dataset(
+                {name: plane.transpose(*full_dims_lm)},
+                attrs=output_image.attrs,
+            )
+            for beam_key, beam in beams.items():
+                xds[registry[beam_key]["name"]] = beam
+            xds = xds.assign_coords(frequency=frequency)
+            suffix = "" if term is None else f".tt{term}"
+            scratch = os.path.join(image_store, f".{name}{suffix}")
+            write_fits_image(
+                scratch,
+                xds,
+                [key, *beam_keys],
+                data_variable_definitions={
+                    key: {"dims": full_dims_lm},
+                    **{beam_key: {"dims": beam_params_dims} for beam_key in beam_keys},
+                },
+                double_precision=double_precision,
+                telescope_name=telescope,
+                restoring_beam=restoring_beam,
+            )
+            os.replace(
+                os.path.join(scratch, f"{name}.fits"),
+                os.path.join(image_store, f"{name}{suffix}.fits"),
+            )
+            shutil.rmtree(scratch)
 
 
-def _continuum_image_for_disk(img_xds, image_data_variables_keep, pbcor=False):
+def _continuum_image_for_disk(img_xds, image_data_variables_keep):
     """Return a lazy view containing the requested finalized continuum products.
 
     Continuum products carry Taylor-term and PSF-Taylor-order dimensions that
@@ -330,13 +622,16 @@ def _continuum_image_for_disk(img_xds, image_data_variables_keep, pbcor=False):
     """
     import copy
 
-    from astroviper.utils.io import imaging_data_variables_and_dims_double_precision
+    from astroviper.utils.io.image_store import (
+        imaging_data_variables_and_dims_double_precision,
+    )
 
     registry = imaging_data_variables_and_dims_double_precision
     requested_names = {registry[key]["name"] for key in image_data_variables_keep}
-    if pbcor and "SKY_RESTORED_PBCOR" in img_xds:
-        requested_names.add("SKY_RESTORED_PBCOR")
-
+    # The MVC PB Taylor fit is a compact diagnostic product requested as part
+    # of the continuum result, not a configurable intermediate/cache variable.
+    if "PRIMARY_BEAM_TAYLOR" in img_xds:
+        requested_names.add("PRIMARY_BEAM_TAYLOR")
     output = img_xds.copy(deep=False)
     # The XRADIO deletion accessor mutates its dataset in place; isolate the
     # attributes while retaining zero-copy views of the large arrays.
@@ -355,90 +650,15 @@ def _continuum_image_for_disk(img_xds, image_data_variables_keep, pbcor=False):
 ###############################################################################
 
 
-def _graph_timing_record(stage, graph_result, graph_timings):
-    """Package one graph's compact task stream without changing its result."""
-    timing_node_tasks = graph_result.get("timing_node_tasks")
-    if timing_node_tasks is None:
-        return None
+def _resolve_append_worker():
+    """Keep the fitted Resolve convolution operators on one Dask worker."""
+    from distributed import get_client
 
-    timing_node_tasks = timing_node_tasks.copy(deep=True)
-    if "T_image_cube_task" not in timing_node_tasks:
-        for total_column in (
-            "T_weight_density_node",
-            "T_imaging_weight_degrid_node",
-        ):
-            if total_column in timing_node_tasks:
-                timing_node_tasks["T_image_cube_task"] = timing_node_tasks[total_column]
-                break
-    if "T_make_empty_image" not in timing_node_tasks:
-        timing_node_tasks["T_make_empty_image"] = 0.0
-    if "T_load" not in timing_node_tasks:
-        timing_node_tasks["T_load"] = 0.0
-    if "T_write" not in timing_node_tasks:
-        write_columns = [
-            column for column in timing_node_tasks if column.startswith("T_write_")
-        ]
-        timing_node_tasks["T_write"] = (
-            timing_node_tasks[write_columns].sum(axis=1) if write_columns else 0.0
-        )
-
-    # The application-wide stream needs only scalar timing and worker identity.
-    # Retain sampled CPU/memory/I/O series in the historical final-graph frame
-    # instead of multiplying their memory cost by every major cycle.
-    timing_node_tasks = timing_node_tasks.drop(
-        columns=[
-            "time_seconds",
-            "cpu_percent",
-            "memory_rss_bytes",
-            "read_chars",
-            "write_chars",
-        ],
-        errors="ignore",
-    )
-
-    compute_duration = graph_timings.get("T_compute_dask_graph")
-    if compute_duration is None:
-        for duration_key in (
-            "T_compute_imaging_weight_graph",
-            "T_compute_imaging_weight_degrid_graph",
-        ):
-            if duration_key in graph_timings:
-                compute_duration = graph_timings[duration_key]
-                break
-
-    return {
-        "stage": stage,
-        "timing_node_tasks": timing_node_tasks,
-        "timing_model_update": graph_result.get("timing_model_update"),
-        "compute_start_unixtime": graph_timings.get("compute_start_unixtime"),
-        "compute_end_unixtime": graph_timings.get("compute_end_unixtime"),
-        "T_compute": compute_duration,
-    }
-
-
-def _accumulate_graph_timings(destination, graph_timings):
-    """Add duration values while excluding absolute wall-clock anchors."""
-    for key, value in graph_timings.items():
-        if key in {"compute_start_unixtime", "compute_end_unixtime"}:
-            continue
-        destination[key] = destination.get(key, 0.0) + value
-
-
-def _select_dask_append_worker():
-    """Choose one stable worker for stateful global append tasks.
-
-    A Resolve append keeps its fitted convolution operators in a process-local
-    cache. The continuum application computes each major cycle as a separate
-    Dask graph, so unrestricted append tasks can migrate between workers even
-    though the parallel map/reduce tasks should remain freely schedulable.
-    """
     try:
-        from distributed import get_client
-
-        workers = sorted(get_client().scheduler_info().get("workers", {}))
-    except (ImportError, ValueError):
+        workers = get_client().scheduler_info()["workers"]
+    except ValueError:
         return None
-    return workers[0] if workers else None
+    return min(workers, default=None)
 
 
 def compute_continuum_graph(
@@ -461,59 +681,55 @@ def compute_continuum_graph(
 
     map -> reduce -> append_node
 
-     Parameters
-     ----------
-     ps_xdt
-         Processing set used as the map input.
-     node_task_data_mapping
-         Mapping between processing-set coordinates and map-task coordinates.
-     cycle_input_params : dict
-         Parameters forwarded to each residual major-cycle map task.
-     reduce_input_params : dict
-         Parameters forwarded to :func:`combine_continuum_chunks`.
-     disk_chunk_sizes : dict or None
-         Native disk-level chunk sizes used by the GraphVIPER map stage.
-     processing_set_data_group_name : str
-         Processing-set data group loaded by each map task.
-     monitor_resources_seconds : float or None
-         Resource-monitor sampling interval for map tasks.
-     task_priorities
-         Optional GraphVIPER task priorities.
-     reduce_mode : str
-         GraphVIPER reduction mode.
-     reduce_n_batch : int
-         Number of inputs combined per reduction batch.
-     append_node : callable, optional
-         Global node executed after reduction.
+    Parameters
+    ----------
+    ps_xdt
+        Processing set used as the map input.
+    node_task_data_mapping
+        Mapping between processing-set coordinates and map-task coordinates.
+    cycle_input_params : dict
+        Parameters forwarded to each residual imaging-cycle map task.
+    reduce_input_params : dict
+        Parameters forwarded to :func:`combine_continuum_chunks`.
+    disk_chunk_sizes : dict or None
+        Native disk-level chunk sizes used by the GraphVIPER map stage.
+    processing_set_data_group_name : str
+        Processing-set data group loaded by each map task.
+    monitor_resources_seconds : float or None
+        Resource-monitor sampling interval for map tasks.
+    task_priorities
+        Optional GraphVIPER task priorities.
+    reduce_mode : str
+        GraphVIPER reduction mode.
+    reduce_n_batch : int
+        Number of inputs combined per reduction batch.
+    append_node : callable, optional
+        Global node executed after reduction.
     append_input_params : dict, optional
         Parameters forwarded to ``append_node``.
     append_worker : str, optional
-        Dask worker address on which the appended node must run. Map and reduce
-        tasks remain unrestricted. This is used to preserve process-local
-        state such as Resolve's fitted convolution-operator cache across major
-        cycles.
+        Dask worker address for the global model update.
 
-     Returns
-     -------
-     dict
-         Computed result of the map/reduce or map/reduce/append graph.
+    Returns
+    -------
+    tuple
+        Graph result and graph-construction/execution timing dictionary.
 
-     Raises
-     ------
-     ValueError
-         If only one of ``append_node`` and ``append_input_params`` is supplied.
+    Raises
+    ------
+    ValueError
+        If only one of ``append_node`` and ``append_input_params`` is supplied.
     """
     import time
 
     import dask
     from graphviper.graph_tools import append, generate_dask_workflow, map, reduce
 
-    # Some sanity checks
-    if append_node is None and append_input_params is not None:
-        raise ValueError("append_input_params was supplied without an append_node.")
+    from astroviper.processing_functions.imaging.config_check.param_check_driver_workflow import (
+        check_continuum_graph_arguments,
+    )
 
-    if append_node is not None and append_input_params is None:
-        raise ValueError("append_node was supplied without append_input_params.")
+    check_continuum_graph_arguments(append_node, append_input_params)
 
     timings = {}
 
@@ -544,7 +760,7 @@ def compute_continuum_graph(
         n_batch=reduce_n_batch,
     )
 
-    # Append node: Either minor cycle or finalization
+    # Append node: Either model update or finalization
     if append_node is not None and append_worker is None:
         viper_graph = append(
             viper_graph,
@@ -557,14 +773,8 @@ def compute_continuum_graph(
     start = time.time()
     dask_graph = generate_dask_workflow(viper_graph)
     if append_node is not None and append_worker is not None:
-        with dask.annotate(
-            workers=(append_worker,),
-            allow_other_workers=False,
-        ):
-            dask_graph = dask.delayed(append_node)(
-                dask_graph,
-                append_input_params,
-            )
+        with dask.annotate(workers=(append_worker,), allow_other_workers=False):
+            dask_graph = dask.delayed(append_node)(dask_graph, append_input_params)
     timings["T_generate_dask_graph"] = time.time() - start
 
     start = time.time()
@@ -574,6 +784,50 @@ def compute_continuum_graph(
     timings["T_compute_dask_graph"] = timings["compute_end_unixtime"] - start
 
     return graph_result, timings
+
+
+def compute_continuum_finalization_graph(input_data, input_params):
+    """Run one final node after residual convergence, without visibility I/O.
+
+    Restoration-only state enters this graph once. Intermediate imaging graphs
+    neither receive it nor return the unchanged static cache after cycle one.
+
+    Parameters
+    ----------
+    input_data : dict
+        Verified final image, without iterative cache payloads.
+    input_params : dict
+        Accumulated model, final beam-fit inputs, and restoration controls.
+
+    Returns
+    -------
+    result : dict
+        Finalized image, model, and node timing records.
+    timings : dict
+        Graph construction and execution timings.
+    """
+    import time
+
+    import dask
+
+    import astroviper.node_tasks as node_tasks
+
+    start = time.time()
+    task = dask.delayed(node_tasks.imaging.continuum_finalize_node, pure=False)(
+        input_data,
+        input_params,
+        input_checked=True,
+    )
+    timings = {
+        "T_create_map_reduce_append_graph": time.time() - start,
+        "T_generate_dask_graph": 0.0,
+    }
+    start = time.time()
+    timings["compute_start_unixtime"] = start
+    result = dask.compute(task)[0]
+    timings["compute_end_unixtime"] = time.time()
+    timings["T_compute_dask_graph"] = timings["compute_end_unixtime"] - start
+    return result, timings
 
 
 def prepare_continuum_imaging_weights_global(
@@ -588,6 +842,40 @@ def prepare_continuum_imaging_weights_global(
     reduce_mode="tree",
     reduce_n_batch=2,
 ):
+    """Prepare global weights with density-reduction and lookup graphs.
+
+    Collapse density frequency planes before reduction, calculate Briggs
+    factors, then attach or persist each partition's imaging weights.
+    Return the weight mapping and graph timings.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or mapping
+        Processing Set used as the input to both weighting graphs.
+    node_task_data_mapping : dict
+        GraphVIPER mapping from task identifiers to Processing Set selections.
+    input_params : dict
+        Parameters forwarded to the density-grid and weight-degridding nodes.
+    disk_chunk_sizes : dict or None
+        Disk-level chunk sizes used when loading each map-task partition.
+    processing_set_data_group_name : str
+        Processing Set data group loaded by the weighting nodes.
+    monitor_resources_seconds : float or None
+        Resource-monitor sampling interval for map tasks.
+    task_priorities : dict or None
+        Optional GraphVIPER task-priority configuration.
+    reduce_mode : {"tree", "single_node", "tree_n"}, optional
+        GraphVIPER reduction topology.
+    reduce_n_batch : int, optional
+        Number of inputs combined by each ``"tree_n"`` reduction task.
+
+    Returns
+    -------
+    weight_result : dict
+        Task-indexed imaging-weight cache mapping and graph timing records.
+    timings : dict
+        Graph construction, execution, and Briggs-factor timings.
+    """
     import time
 
     import dask
@@ -595,12 +883,12 @@ def prepare_continuum_imaging_weights_global(
     import xarray as xr
     from graphviper.graph_tools import generate_dask_workflow, map, reduce
 
-    from astroviper.processing_functions.imaging.calculate_imaging_weights import (
-        collapse_continuum_weight_density,
-        normalize_imaging_weight_params,
-    )
-    from astroviper.processing_functions.imaging.imaging_weighting.briggs_weighting import (
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.briggs_weighting import (
         calculate_briggs_params,
+    )
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
+        check_continuum_briggs_factor_shape,
+        check_continuum_weight_density_products,
     )
 
     timings = {}
@@ -647,10 +935,11 @@ def prepare_continuum_imaging_weights_global(
         "T_compute_dask_graph"
     ]
     graph_records = []
-    record = _graph_timing_record(
+    record = graph_timing_record(
         "global weight density",
         weight_density_result,
         weight_density_timings,
+        stage_kind="weighting",
     )
     if record is not None:
         graph_records.append(record)
@@ -668,81 +957,8 @@ def prepare_continuum_imaging_weights_global(
 
     global_weight_density_xds = weight_density_result["weight_density"]
 
-    if not isinstance(global_weight_density_xds, xr.Dataset):
-        raise TypeError(
-            "weight_density_result['weight_density'] must be an "
-            f"xarray.Dataset; received "
-            f"{type(global_weight_density_xds).__name__}."
-        )
-
-    required_variables = (
-        "WEIGHT_DENSITY_GRID",
-        "SUM_WEIGHT",
-    )
-
-    missing_variables = [
-        variable_name
-        for variable_name in required_variables
-        if variable_name not in global_weight_density_xds
-    ]
-
-    if missing_variables:
-        raise KeyError(
-            "The globally reduced weight-density dataset is missing "
-            f"variables {missing_variables}."
-        )
-
-    global_weight_density_da = global_weight_density_xds["WEIGHT_DENSITY_GRID"]
-    global_sum_weight_da = global_weight_density_xds["SUM_WEIGHT"]
-
-    expected_density_dims = (
-        "frequency",
-        "weight_polarization",
-        "u",
-        "v",
-    )
-    expected_sum_weight_dims = (
-        "frequency",
-        "weight_polarization",
-    )
-
-    if global_weight_density_da.dims != expected_density_dims:
-        raise ValueError(
-            "WEIGHT_DENSITY_GRID has dimensions "
-            f"{global_weight_density_da.dims}; expected "
-            f"{expected_density_dims}."
-        )
-
-    if global_sum_weight_da.dims != expected_sum_weight_dims:
-        raise ValueError(
-            "SUM_WEIGHT has dimensions "
-            f"{global_sum_weight_da.dims}; expected "
-            f"{expected_sum_weight_dims}."
-        )
-
-    if (
-        global_weight_density_da.sizes["frequency"]
-        != global_sum_weight_da.sizes["frequency"]
-    ):
-        raise ValueError(
-            "WEIGHT_DENSITY_GRID and SUM_WEIGHT have different frequency-axis lengths."
-        )
-
-    if (
-        global_weight_density_da.sizes["weight_polarization"]
-        != global_sum_weight_da.sizes["weight_polarization"]
-    ):
-        raise ValueError(
-            "WEIGHT_DENSITY_GRID and SUM_WEIGHT have different "
-            "weight-polarization-axis lengths."
-        )
-
-    # CASA continuum weighting (including specmode="mvc") forms one common
-    # density plane from every selected frequency before calculating the
-    # Briggs factor. The preceding tree reduction deliberately retains the
-    # physical planes so partitions can first be aligned exactly.
-    global_weight_density_xds = collapse_continuum_weight_density(
-        global_weight_density_xds
+    check_continuum_weight_density_products(
+        global_weight_density_xds, name="weight_density_result['weight_density']"
     )
     global_weight_density_da = global_weight_density_xds["WEIGHT_DENSITY_GRID"]
     global_sum_weight_da = global_weight_density_xds["SUM_WEIGHT"]
@@ -756,37 +972,32 @@ def prepare_continuum_imaging_weights_global(
         dtype=np.float64,
     )
 
-    normalized_weight_params = normalize_imaging_weight_params(
-        input_params["imaging_weights_params"]
-    )
-
-    if normalized_weight_params["weighting"] != "briggs":
-        raise ValueError(
-            "Global Briggs-factor calculation requires Briggs or uniform "
-            "weighting. After normalization, received weighting="
-            f"{normalized_weight_params['weighting']!r}."
+    weight_params = input_params["imaging_weights_params"]
+    if not input_params.get("input_checked", False):
+        from astroviper.processing_functions.imaging.config_check import (
+            CONTINUUM_SINGLE_FIELD,
+            check_residual_update,
         )
+        from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
+            check_weight_density_method,
+        )
+
+        check_residual_update(
+            {"imaging_weights_params": weight_params}, mode=CONTINUUM_SINGLE_FIELD
+        )
+        check_weight_density_method(weight_params)
 
     global_briggs_factors = calculate_briggs_params(
         global_weight_density_grid,
         global_sum_weight,
-        normalized_weight_params,
+        weight_params,
     )
 
     global_briggs_factors = np.asarray(global_briggs_factors)
 
-    expected_factor_shape = (
-        2,
-        global_weight_density_da.sizes["frequency"],
-        global_weight_density_da.sizes["weight_polarization"],
+    check_continuum_briggs_factor_shape(
+        global_briggs_factors, global_weight_density_xds
     )
-
-    if global_briggs_factors.shape != expected_factor_shape:
-        raise ValueError(
-            "calculate_briggs_params returned an unexpected shape: "
-            f"{global_briggs_factors.shape}; expected "
-            f"{expected_factor_shape}."
-        )
 
     if not np.all(np.isfinite(global_briggs_factors)):
         raise ValueError("The global Briggs factors contain non-finite values.")
@@ -822,8 +1033,8 @@ def prepare_continuum_imaging_weights_global(
                 "Global Briggs factors calculated from the reduced "
                 "continuum weight-density grid."
             ),
-            "weighting": normalized_weight_params["weighting"],
-            "robust": normalized_weight_params["robust"],
+            "weighting": weight_params["weighting"],
+            "robust": weight_params.get("robust"),
         },
     )
 
@@ -856,11 +1067,12 @@ def prepare_continuum_imaging_weights_global(
         reduce_n_batch=reduce_n_batch,
     )
 
-    _accumulate_graph_timings(timings, weight_degrid_timings)
-    record = _graph_timing_record(
+    accumulate_graph_timings(timings, weight_degrid_timings)
+    record = graph_timing_record(
         "global weight degridding",
         weight_result,
         weight_degrid_timings,
+        stage_kind="weighting",
     )
     if record is not None:
         graph_records.append(record)
@@ -898,7 +1110,37 @@ def compute_continuum_imaging_weight_degrid_graph(
     reduce_mode="tree",
     reduce_n_batch=2,
 ):
-    """Compute final per-visibility weights from global weighting products."""
+    """Compute final per-visibility weights from global weighting products.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or mapping
+        Processing Set used as the map input.
+    node_task_data_mapping : dict
+        GraphVIPER mapping from task identifiers to Processing Set selections.
+    input_params : dict
+        Parameters forwarded to each weight-degridding node. Must contain
+        ``global_weighting_xds``.
+    disk_chunk_sizes : dict or None
+        Disk-level chunk sizes used when loading each map-task partition.
+    processing_set_data_group_name : str
+        Processing Set data group loaded by each map task.
+    monitor_resources_seconds : float or None
+        Resource-monitor sampling interval for map tasks.
+    task_priorities : dict or None
+        Optional GraphVIPER task-priority configuration.
+    reduce_mode : {"tree", "single_node", "tree_n"}, optional
+        GraphVIPER reduction topology.
+    reduce_n_batch : int, optional
+        Number of inputs combined by each ``"tree_n"`` reduction task.
+
+    Returns
+    -------
+    result : dict
+        Task-indexed imaging-weight cache mapping and node timing records.
+    timings : dict
+        Graph construction and execution timings.
+    """
     import time
 
     import dask
@@ -1021,14 +1263,29 @@ def combine_continuum_chunks(input_data, input_params):
     ``UV_SAMPLING_NORMALIZATION``
         ``(time, psf_taylor_order, polarization)``.
 
-    MVC supplies a mode-specific additive list. Every major cycle reduces
-    ``MVC_RESIDUAL_TAYLOR_NUMERATOR`` and ``MVC_RESIDUAL_WEIGHT_SUM``; the
-    first cycle additionally reduces ``MVC_PSF_TAYLOR_NUMERATOR``,
-    ``MVC_PSF_WEIGHT_SUM``, and ``MVC_PRIMARY_BEAM_WEIGHTED_SUM``. None of
-    these products has a frequency dimension.
+    MFS with the direct Fourier transform
+    (``gridder="direct_fourier_transform"``) supplies the unnormalised Taylor
+    images ``SKY_RESIDUAL`` and ``POINT_SPREAD_FUNCTION`` in place of the two
+    grids.
+
+    MVC supplies a mode-specific additive list. Every imaging cycle reduces
+    ``MVC_RESIDUAL_TAYLOR_NUMERATOR`` and ``MVC_RESIDUAL_WEIGHT_SUM``; the first
+    cycle additionally reduces ``MVC_PSF_TAYLOR_NUMERATOR``,
+    ``MVC_PSF_WEIGHT_SUM``, ``MVC_PRIMARY_BEAM_WEIGHTED_SUM``,
+    ``MVC_PRIMARY_BEAM_TAYLOR_NUMERATOR``, and
+    ``MVC_PRIMARY_BEAM_FIT_WEIGHT_MOMENTS``. For ``local_beam_moments`` it also
+    reduces the squared-beam moments, beam-free spectral moments, and valid
+    channel count in that first cycle. After the complete reduction, the append
+    caches Boolean channel support together with the fixed spectral moments.
+    None of those MVC products has a frequency dimension.
 
     MFS also carries ``PRIMARY_BEAM_REFERENCE`` with dimensions
-    ``(time, polarization, l, m)`` as a non-additive static product.
+    ``(time, polarization, l, m)`` as a non-additive static product. When
+    restoration is requested, first-cycle map tasks additionally form the
+    additive ``MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR`` and
+    ``MFS_PRIMARY_BEAM_FIT_MOMENTS``. The first append node fits their globally
+    reduced polynomial and keeps that final-only diagnostic outside subsequent
+    iterative graphs.
 
     All remaining dataset variables (for example metadata, coordinates, primary
     beam products, and other non-additive quantities) are copied from the first
@@ -1086,12 +1343,12 @@ def combine_continuum_chunks(input_data, input_params):
     accumulation.
     """
     import numpy as np
-    import pandas as pd
     import xarray as xr
 
-    from astroviper.processing_functions.imaging.utils.iteration_control import (
-        merge_return_dicts,
+    from astroviper.processing_functions.imaging.utils.cycle_control import (
+        merge_imaging_dicts,
     )
+    from astroviper.utils.task_records import gather_timing
 
     if input_params is None:
         input_params = {}
@@ -1112,50 +1369,37 @@ def combine_continuum_chunks(input_data, input_params):
     if not input_data:
         raise ValueError("combine_continuum_chunks received no inputs.")
 
-    # Extract the specmode
-    specmode = input_params.get("specmode")
-
-    if specmode is None:
-        specmode = (
-            input_data[0]["image"]
-            .attrs.get(
-                "continuum_imaging",
-                {},
-            )
-            .get("specmode", "mfs")
+    # Execution policy comes only from the reduce-stage parameters. Image
+    # metadata records how a product was formed; it does not select the path.
+    if "static_variables" in input_params:
+        static_variables = tuple(input_params["static_variables"])
+    else:
+        from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+            check_imager,
         )
+        from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
-    static_variables = tuple(
-        input_params.get(
-            "static_variables",
-            ("PRIMARY_BEAM_REFERENCE",) if specmode == "mfs" else (),
-        )
-    )
-
-    frequency_cube_variables = tuple(
-        input_params.get(
-            "frequency_cube_variables",
-            (),
-        )
-    )
+        imager = input_params.get("imager", "continuum_mvc_single_field")
+        check_imager(imager, imaging_kind="continuum")
+        static_variables = IMAGERS[imager].static_variables
 
     # ------------------------------------------------------------------
     # Helper functions
     # ------------------------------------------------------------------
 
-    # Kept inline due ti their shortness
+    # Kept inline due to their shortness.
     # returns dictionary of metadata
     def _continuum_metadata(dataset):
         metadata = dataset.attrs.get("continuum_imaging", {})
 
         return {
-            "nterms": metadata.get(
-                "nterms",
-                dataset.attrs.get("nterms"),
+            "n_taylor_terms": metadata.get(
+                "n_taylor_terms",
+                dataset.attrs.get("n_taylor_terms"),
             ),
-            "reference_frequency_hz": metadata.get(
-                "reference_frequency_hz",
-                dataset.attrs.get("reference_frequency_hz"),
+            "reference_frequency": metadata.get(
+                "reference_frequency",
+                dataset.attrs.get("reference_frequency"),
             ),
             "n_psf_taylor_terms": metadata.get(
                 "n_psf_taylor_terms",
@@ -1169,7 +1413,7 @@ def combine_continuum_chunks(input_data, input_params):
         candidate = _continuum_metadata(candidate_dataset)
 
         for key in (
-            "nterms",
+            "n_taylor_terms",
             "n_psf_taylor_terms",
         ):
             reference_value = reference[key]
@@ -1186,8 +1430,8 @@ def combine_continuum_chunks(input_data, input_params):
                     f"input[{input_index}]={candidate_value}."
                 )
 
-        reference_frequency = reference["reference_frequency_hz"]
-        candidate_frequency = candidate["reference_frequency_hz"]
+        reference_frequency = reference["reference_frequency"]
+        candidate_frequency = candidate["reference_frequency"]
 
         if (
             reference_frequency is not None
@@ -1240,170 +1484,29 @@ def combine_continuum_chunks(input_data, input_params):
                 f"Coordinate mismatch for {variable_name!r} in input[{input_index}]."
             ) from exc
 
-    def _merge_weight_mapping(
-        destination,
-        incoming,
-        *,
-        input_index,
-    ):
-        if not isinstance(incoming, dict):
+    def _check_task_weights(task_id, weight_datasets):
+        if not isinstance(weight_datasets, dict):
             raise TypeError(
-                "Imaging-weight mapping from "
-                f"input[{input_index}] must be a "
-                f"dictionary; received "
-                f"{type(incoming).__name__}."
+                "Imaging weights for task "
+                f"{task_id} must be a dictionary; "
+                f"received "
+                f"{type(weight_datasets).__name__}."
             )
 
-        for task_id, weight_datasets in incoming.items():
-            task_id = int(task_id)
-
-            if task_id in destination:
-                raise ValueError(f"Duplicate imaging-weight result for task {task_id}.")
-
-            if not isinstance(weight_datasets, dict):
-                raise TypeError(
-                    "Imaging weights for task "
-                    f"{task_id} must be a dictionary; "
-                    f"received "
-                    f"{type(weight_datasets).__name__}."
-                )
-
-            if not weight_datasets:
-                raise ValueError(f"Imaging-weight mapping for task {task_id} is empty.")
-
-            destination[task_id] = weight_datasets
-
-    def _combine_frequency_cube_variable(
-        images,
-        variable_name,
-    ):
-        """Combine task-local MVC frequency cubes."""
-        import numpy as np
-        import xarray as xr
-
-        expanded = []
-
-        for input_index, image_xds in enumerate(images):
-            if variable_name not in image_xds:
-                raise KeyError(
-                    f"{variable_name!r} is missing from MVC input {input_index}."
-                )
-
-            array = image_xds[variable_name]
-
-            if "frequency" not in array.dims:
-                raise ValueError(
-                    f"{variable_name!r} in MVC input {input_index} "
-                    "does not have a frequency dimension."
-                )
-
-            if "frequency" in array.coords:
-                frequency = np.asarray(
-                    array.coords["frequency"].values,
-                    dtype=np.float64,
-                )
-            elif "frequency" in image_xds.coords:
-                frequency = np.asarray(
-                    image_xds.coords["frequency"].values,
-                    dtype=np.float64,
-                )
-            else:
-                raise KeyError(
-                    f"Neither {variable_name!r} nor its parent "
-                    f"dataset in MVC input {input_index} contains "
-                    "a frequency coordinate."
-                )
-
-            if frequency.ndim != 1:
-                raise ValueError(
-                    f"The frequency coordinate in MVC input "
-                    f"{input_index} must be one-dimensional."
-                )
-
-            if frequency.size != array.sizes["frequency"]:
-                raise ValueError(
-                    f"Frequency length mismatch for {variable_name!r} "
-                    f"in MVC input {input_index}: "
-                    f"{frequency.size} != "
-                    f"{array.sizes['frequency']}."
-                )
-
-            if not np.all(np.isfinite(frequency)):
-                raise ValueError(
-                    f"The frequency coordinate in MVC input "
-                    f"{input_index} contains non-finite values."
-                )
-
-            # Discard task-dependent auxiliary coordinates such as velocity.
-            # Preserve only true dimension coordinates.
-            clean_coords = {
-                dim: array.coords[dim]
-                for dim in array.dims
-                if dim != "frequency" and dim in array.coords
-            }
-
-            clean_array = xr.DataArray(
-                data=array.data,
-                dims=array.dims,
-                coords=clean_coords,
-                attrs=array.attrs.copy(),
-                name=variable_name,
-            )
-
-            clean_array = clean_array.rename({"frequency": "_mvc_frequency_sample"})
-
-            clean_array = clean_array.assign_coords(
-                frequency=(
-                    "_mvc_frequency_sample",
-                    frequency,
-                )
-            )
-
-            expanded.append(clean_array)
-
-        concatenated = xr.concat(
-            expanded,
-            dim="_mvc_frequency_sample",
-            join="exact",
-            compat="override",
-            coords="minimal",
-        )
-
-        combined_frequency = np.asarray(
-            concatenated.coords["frequency"].values,
-            dtype=np.float64,
-        )
-        unique_frequency, frequency_counts = np.unique(
-            combined_frequency,
-            return_counts=True,
-        )
-        duplicate_frequency = unique_frequency[frequency_counts > 1]
-        if duplicate_frequency.size:
-            raise ValueError(
-                "MVC node-local normalized image cubes require exclusive "
-                "frequency ownership. Duplicate channel coordinates were "
-                f"returned by multiple map tasks: {duplicate_frequency}."
-            )
-
-        combined = concatenated.swap_dims(
-            {"_mvc_frequency_sample": "frequency"}
-        ).drop_vars("_mvc_frequency_sample", errors="ignore")
-        combined = combined.sortby("frequency")
-        combined.attrs = images[0][variable_name].attrs.copy()
-
-        return combined
+        if not weight_datasets:
+            raise ValueError(f"Imaging-weight mapping for task {task_id} is empty.")
 
     # ------------------------------------------------------------------
     # Timing and deconvolution metadata
     # ------------------------------------------------------------------
 
-    # Concatenate timing and deconvolution return dictionaries
-    combined_timing = pd.DataFrame()
     deconvolution_dicts = []
     # Optional: gather imaging weights
     weight_cache_mapping = {}
     # Optional: gather channelized primary beams
     pb_cache_mapping = {}
+    # Optional: gather task-local MVC observed visibility grids
+    observed_visibility_grid_mapping = {}
 
     for input_index, result in enumerate(input_data):
         if not isinstance(result, dict):
@@ -1418,75 +1521,45 @@ def combine_continuum_chunks(input_data, input_params):
                 "Every continuum map/reduce result must contain 'timing_node_tasks'."
             )
 
-        timing = result["timing_node_tasks"]
-
-        # Preserve GraphViper's optional leaf-level resource monitor output in
-        # the same way as the existing cube reducer. Partially reduced inputs
-        # have already folded this information into their timing dataframe.
-        resource_usage = result.get("resource_usage")
-
-        if resource_usage is not None:
-            timing = timing.copy()
-
-            for key, value in resource_usage.items():
-                timing[key] = [value] if isinstance(value, list) else value
-
-        combined_timing = pd.concat(
-            [combined_timing, timing],
-            ignore_index=True,
-        )
-
         if "deconvolution" in result:
             deconvolution_dicts.append(result["deconvolution"])
 
-        # Leaf result from a first-major-cycle map task.
-        #
-        # Check for weight_datasets rather than task_id because
-        # ordinary map tasks may also carry a task_id.
-        if "weight_datasets" in result:
-            if "task_id" not in result:
-                raise KeyError(
-                    f"input[{input_index}] contains "
-                    "'weight_datasets' but does not contain "
-                    "'task_id'."
-                )
-
-            _merge_weight_mapping(
-                weight_cache_mapping,
-                {int(result["task_id"]): (result["weight_datasets"])},
-                input_index=input_index,
-            )
-
-        # Partially reduced result from an earlier tree level.
-        if "weight_cache_mapping" in result:
-            _merge_weight_mapping(
-                weight_cache_mapping,
-                result["weight_cache_mapping"],
-                input_index=input_index,
-            )
-
-        # Gather primary beam mapping
-        if "pb_xds" in result:
-            task_id = int(result["task_id"])
-
-            if task_id in pb_cache_mapping:
-                raise ValueError(f"Duplicate MVC PB cache for task {task_id}.")
-
-            pb_cache_mapping[task_id] = result["pb_xds"]
-
-        if "pb_cache_mapping" in result:
-            incoming = result["pb_cache_mapping"]
-
-            if not isinstance(incoming, dict):
-                raise TypeError("pb_cache_mapping must be a dictionary.")
-
-            for task_id, pb_xds in incoming.items():
-                task_id = int(task_id)
-
-                if task_id in pb_cache_mapping:
-                    raise ValueError(f"Duplicate MVC PB cache for task {task_id}.")
-
-                pb_cache_mapping[task_id] = pb_xds
+        # The caches held per task: a first-imaging-cycle map task's leaf, or
+        # the mapping of a partially reduced result from an earlier tree level.
+        merge_task_caches(
+            weight_cache_mapping,
+            result,
+            "imaging_weights",
+            input_index,
+            duplicate_message="Duplicate imaging-weight result for task {task_id}.",
+            mapping_message=(
+                "Imaging-weight mapping from input[{input_index}] must be a "
+                "dictionary; received {type_name}."
+            ),
+            task_id_message=(
+                "input[{input_index}] contains 'weight_datasets' but does not "
+                "contain 'task_id'."
+            ),
+            check=_check_task_weights,
+        )
+        merge_task_caches(
+            pb_cache_mapping,
+            result,
+            "wideband_primary_beam",
+            input_index,
+            duplicate_message="Duplicate MVC PB cache for task {task_id}.",
+            mapping_message="pb_cache_mapping must be a dictionary.",
+        )
+        merge_task_caches(
+            observed_visibility_grid_mapping,
+            result,
+            "mvc_visibility_grid",
+            input_index,
+            duplicate_message=(
+                "Duplicate MVC visibility-grid cache for task {task_id}."
+            ),
+            mapping_message="observed_visibility_grid_mapping must be a dictionary.",
+        )
 
     # ------------------------------------------------------------------
     # Taylor-image reduction
@@ -1511,61 +1584,6 @@ def combine_continuum_chunks(input_data, input_params):
     # In this way, dimensions, shapes, metadata and coordinates are going to be correct
     combined_image = first_image.copy(deep=copy_image_deep)
 
-    # MVC frequency-cube products are reconstructed globally below.
-    # Do not retain the first map task's local frequency coordinate or
-    # frequency-dependent variables in the accumulator.
-    if specmode == "mvc" and frequency_cube_variables:
-        local_frequency_variables = [
-            name
-            for name, data_array in combined_image.data_vars.items()
-            if "frequency" in data_array.dims
-        ]
-
-        if local_frequency_variables:
-            combined_image = combined_image.drop_vars(
-                local_frequency_variables,
-                errors="ignore",
-            )
-
-        if "frequency" in combined_image.dims:
-            combined_image = combined_image.drop_dims(
-                "frequency",
-                errors="ignore",
-            )
-
-    # explicitly build the frequency cubes
-    for variable_name in frequency_cube_variables:
-        images = []
-
-        for input_index, result in enumerate(input_data):
-            if "image" not in result:
-                raise KeyError(f"input[{input_index}] does not contain 'image'.")
-
-            candidate_image = result["image"]
-
-            if variable_name not in candidate_image:
-                if strict:
-                    raise KeyError(
-                        f"Frequency-cube variable {variable_name!r} "
-                        f"is missing from input[{input_index}]."
-                    )
-                continue
-
-            images.append(candidate_image)
-
-        if images:
-            combined_variable = _combine_frequency_cube_variable(
-                images,
-                variable_name,
-            )
-
-            # Remove the copy inherited from the first image before installing the
-            # globally combined frequency cube.
-            if variable_name in combined_image:
-                combined_image = combined_image.drop_vars(variable_name)
-
-            combined_image[variable_name] = combined_variable
-
     for variable_name in additive_variables:
         if variable_name not in combined_image:
             if strict:
@@ -1575,10 +1593,18 @@ def combine_continuum_chunks(input_data, input_params):
                 )
             continue
 
-        # Ensure the accumulator owns a writable array. This is particularly
-        # relevant when copy_image_deep=False or when an input is backed by a
-        # read-only array.
-        combined_image[variable_name] = combined_image[variable_name].copy(deep=True)
+        # A deep Dataset copy already owns this array. For a shallow copy, or
+        # an unusual non-NumPy/read-only backend, materialize one writable
+        # accumulator now so later inputs can be added without temporaries.
+        accumulator_data = combined_image[variable_name].data
+        if (
+            not copy_image_deep
+            or not isinstance(accumulator_data, np.ndarray)
+            or not accumulator_data.flags.writeable
+        ):
+            combined_image[variable_name] = combined_image[variable_name].copy(
+                data=np.array(accumulator_data, copy=True)
+            )
 
     # Main loop: Loop over input data to combine
     for input_index, result in enumerate(input_data[1:], start=1):
@@ -1653,25 +1679,20 @@ def combine_continuum_chunks(input_data, input_params):
                 input_index,
             )
 
-            # xarray keeps dimension labels and coordinates while performing
-            # the numerical sum. Assignment avoids relying on in-place
-            # behavior for lazy, read-only, or non-NumPy-backed arrays.
-            combined_image[variable_name] = accumulator + candidate
+            np.add(
+                accumulator.data,
+                np.asarray(candidate.data),
+                out=accumulator.data,
+            )
 
+    combined_timing, _ = gather_timing(input_data)
     # Record how many original map-task rows contributed to this partial or
     # complete reduction. Because timing rows are concatenated at each tree
     # level, this remains correct for partially reduced inputs.
     combined_image.attrs["n_continuum_chunks_combined"] = int(len(combined_timing))
     combined_image.attrs["continuum_additive_variables"] = list(additive_variables)
 
-    if deconvolution_dicts:
-        combined_deconvolution = merge_return_dicts(deconvolution_dicts)
-    else:
-        # Keep the output schema stable even when no input supplied
-        # deconvolution metadata.
-        from astroviper.processing_functions.imaging.utils.return_dict import ReturnDict
-
-        combined_deconvolution = ReturnDict()
+    combined_deconvolution = merge_imaging_dicts(deconvolution_dicts)
 
     return_dict = {
         "image": combined_image,
@@ -1679,12 +1700,30 @@ def combine_continuum_chunks(input_data, input_params):
         "deconvolution": combined_deconvolution,
     }
 
+    auto_weight_summaries = [result.get("auto_weight_sums") for result in input_data]
+    if any(summary is not None for summary in auto_weight_summaries):
+        if any(summary is None for summary in auto_weight_summaries):
+            raise ValueError(
+                "Automatic sensitivity weight sums are missing from a continuum partition."
+            )
+        combined = auto_weight_summaries[0].copy(deep=True)
+        for summary in auto_weight_summaries[1:]:
+            first, second = xr.align(combined, summary, join="exact")
+            combined = first + second
+        return_dict["auto_weight_sums"] = combined
+
     if weight_cache_mapping:
         return_dict["weight_cache_mapping"] = weight_cache_mapping
 
     if pb_cache_mapping:
         return_dict["pb_cache_mapping"] = pb_cache_mapping
 
+    if observed_visibility_grid_mapping:
+        return_dict["observed_visibility_grid_mapping"] = (
+            observed_visibility_grid_mapping
+        )
+
+    prepare_continuum_result_for_transfer(return_dict)
     return return_dict
 
 
@@ -1719,13 +1758,11 @@ def combine_continuum_weight_density_chunks(
     Partially reduced inputs have the same structure, except that ``task_id``
     is omitted.
 
-    Inputs are aligned on their physical frequency coordinates using an outer
-    join. Contributions at matching frequencies are added, while disjoint
-    frequency planes are retained. Consequently, the reducer supports both
-
-    * frequency partitioning, where tasks usually own disjoint channels; and
-    * time or baseline partitioning, where multiple tasks contribute to the
-      same frequency planes.
+    Every input must carry ``continuum_frequency_collapsed=True`` and contain
+    one frequency plane. These planes are added positionally, without aligning
+    their representative frequency coordinates or expanding channel grids.
+    Channel counts and their representative frequencies are combined across
+    tree levels; geometry, weighting metadata and timing remain validated.
 
     Parameters
     ----------
@@ -1738,14 +1775,6 @@ def combine_continuum_weight_density_chunks(
         ``copy_density_deep`` : bool, optional
             Whether to deep-copy the first density dataset before
             accumulation. Defaults to ``True``.
-
-        ``frequency_rtol`` : float, optional
-            Relative tolerance used when validating frequency coordinates.
-            Defaults to ``1e-12``.
-
-        ``frequency_atol`` : float, optional
-            Absolute tolerance used when validating frequency coordinates.
-            Defaults to ``0.0``.
 
     Returns
     -------
@@ -1770,12 +1799,12 @@ def combine_continuum_weight_density_chunks(
     import pandas as pd
     import xarray as xr
 
+    from astroviper.utils.task_records import gather_timing
+
     if input_params is None:
         input_params = {}
 
     copy_density_deep = bool(input_params.get("copy_density_deep", True))
-    frequency_rtol = float(input_params.get("frequency_rtol", 1.0e-12))
-    frequency_atol = float(input_params.get("frequency_atol", 0.0))
 
     if not input_data:
         raise ValueError("combine_continuum_weight_density_chunks received no inputs.")
@@ -1783,6 +1812,10 @@ def combine_continuum_weight_density_chunks(
     required_variables = (
         "WEIGHT_DENSITY_GRID",
         "SUM_WEIGHT",
+    )
+
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
+        check_continuum_weight_density_products,
     )
 
     # -------------------------------------------------------------
@@ -1800,80 +1833,9 @@ def combine_continuum_weight_density_chunks(
 
         density_xds = result["weight_density"]
 
-        if not isinstance(density_xds, xr.Dataset):
-            raise TypeError(
-                f"input[{input_index}]['weight_density'] must be an "
-                f"xarray.Dataset; received "
-                f"{type(density_xds).__name__}."
-            )
-
-        missing_variables = [
-            name for name in required_variables if name not in density_xds
-        ]
-
-        if missing_variables:
-            raise KeyError(
-                f"input[{input_index}]['weight_density'] is missing "
-                f"variables {missing_variables}."
-            )
-
-        if "frequency" not in density_xds.coords:
-            raise KeyError(
-                f"input[{input_index}]['weight_density'] does not "
-                "contain a frequency coordinate."
-            )
-
-        frequency = np.asarray(
-            density_xds.coords["frequency"].values,
-            dtype=np.float64,
+        check_continuum_weight_density_products(
+            density_xds, name=f"input[{input_index}]['weight_density']"
         )
-
-        if frequency.ndim != 1:
-            raise ValueError(
-                f"input[{input_index}] frequency coordinate must be "
-                f"one-dimensional; received shape {frequency.shape}."
-            )
-
-        if frequency.size == 0:
-            raise ValueError(f"input[{input_index}] contains no frequency channels.")
-
-        if not np.all(np.isfinite(frequency)):
-            raise ValueError(
-                f"input[{input_index}] frequency coordinate contains non-finite values."
-            )
-
-        if np.unique(frequency).size != frequency.size:
-            raise ValueError(
-                f"input[{input_index}] frequency coordinate contains duplicate values."
-            )
-
-        density = density_xds["WEIGHT_DENSITY_GRID"]
-        sum_weight = density_xds["SUM_WEIGHT"]
-
-        expected_density_dims = (
-            "frequency",
-            "weight_polarization",
-            "u",
-            "v",
-        )
-        expected_sum_weight_dims = (
-            "frequency",
-            "weight_polarization",
-        )
-
-        if density.dims != expected_density_dims:
-            raise ValueError(
-                f"input[{input_index}] WEIGHT_DENSITY_GRID has "
-                f"dimensions {density.dims}; expected "
-                f"{expected_density_dims}."
-            )
-
-        if sum_weight.dims != expected_sum_weight_dims:
-            raise ValueError(
-                f"input[{input_index}] SUM_WEIGHT has dimensions "
-                f"{sum_weight.dims}; expected "
-                f"{expected_sum_weight_dims}."
-            )
 
         return density_xds
 
@@ -1934,8 +1896,8 @@ def combine_continuum_weight_density_chunks(
                 if not np.isclose(
                     float(reference_value),
                     float(candidate_value),
-                    rtol=frequency_rtol,
-                    atol=frequency_atol,
+                    rtol=1.0e-12,
+                    atol=0.0,
                 ):
                     raise ValueError(
                         f"Weight-density metadata {key!r} differs for "
@@ -1954,20 +1916,15 @@ def combine_continuum_weight_density_chunks(
     # -------------------------------------------------------------
     # Initialize accumulation.
     # -------------------------------------------------------------
-    first_xds = _get_density_dataset(
-        input_data[0],
-        0,
-    )
-
-    combined_xds = first_xds.copy(
-        deep=copy_density_deep,
-    )
+    density_inputs = [
+        _get_density_dataset(result, input_index)
+        for input_index, result in enumerate(input_data)
+    ]
+    combined_xds = density_inputs[0].copy(deep=copy_density_deep)
 
     # Ensure the two numerical accumulators own writable arrays.
     for variable_name in required_variables:
         combined_xds[variable_name] = combined_xds[variable_name].copy(deep=True)
-
-    combined_timing = pd.DataFrame()
 
     # -------------------------------------------------------------
     # Collect timing from every input, including the first.
@@ -1987,82 +1944,57 @@ def combine_continuum_weight_density_chunks(
                 f"{type(timing_df).__name__}."
             )
 
-        resource_usage = result.get("resource_usage")
-
-        if resource_usage is not None:
-            timing_df = timing_df.copy()
-
-            for key, value in resource_usage.items():
-                timing_df[key] = [value] if isinstance(value, list) else value
-
-        combined_timing = pd.concat(
-            [combined_timing, timing_df],
-            ignore_index=True,
-        )
+    combined_timing, _ = gather_timing(input_data)
 
     # -------------------------------------------------------------
     # Accumulate remaining density datasets.
     # -------------------------------------------------------------
-    for input_index, result in enumerate(
-        input_data[1:],
-        start=1,
-    ):
-        candidate_xds = _get_density_dataset(
-            result,
-            input_index,
-        )
-
-        _validate_compatible_layout(
-            combined_xds,
-            candidate_xds,
-            input_index,
-        )
-
-        # Outer alignment has the desired behavior:
-        #
-        # - overlapping frequencies are placed on the same planes and added;
-        # - disjoint frequencies are retained;
-        # - missing planes are filled with zero.
-        combined_xds, candidate_xds = xr.align(
-            combined_xds,
-            candidate_xds,
-            join="outer",
-            copy=False,
-            fill_value=0.0,
-        )
-
+    for input_index, candidate_xds in enumerate(density_inputs[1:], start=1):
+        _validate_compatible_layout(combined_xds, candidate_xds, input_index)
         for variable_name in required_variables:
-            combined_xds[variable_name] = (
-                combined_xds[variable_name] + candidate_xds[variable_name]
+            combined_xds[variable_name].data[...] += np.asarray(
+                candidate_xds[variable_name].values
             )
 
-    # Sort the final frequency axis because tree reduction and outer
-    # alignment do not guarantee that channels remain globally ordered.
-    combined_xds = combined_xds.sortby("frequency")
+    input_frequency_counts = np.asarray(
+        [
+            int(dataset.attrs.get("n_input_frequency_channels", 1))
+            for dataset in density_inputs
+        ],
+        dtype=np.int64,
+    )
+    representative_frequencies = np.asarray(
+        [float(dataset.frequency.values[0]) for dataset in density_inputs],
+        dtype=np.float64,
+    )
+    total_input_frequency_channels = int(input_frequency_counts.sum())
+    combined_xds = combined_xds.assign_coords(
+        frequency=[
+            float(
+                np.average(
+                    representative_frequencies,
+                    weights=input_frequency_counts,
+                )
+            )
+        ]
+    )
+    combined_xds.attrs["n_input_frequency_channels"] = total_input_frequency_channels
 
     combined_xds.attrs["n_weight_density_chunks_combined"] = int(len(combined_timing))
 
     # This count is additive across tree-reduction levels because the input
     # datasets carry the number of original MS datasets represented.
-    combined_xds.attrs["n_processing_set_datasets_gridded"] = int(
-        sum(
-            int(
-                _get_density_dataset(
-                    result,
-                    input_index,
-                ).attrs.get(
-                    "n_processing_set_datasets_gridded",
-                    0,
-                )
-            )
-            for input_index, result in enumerate(input_data)
-        )
+    combined_xds.attrs["n_processing_set_datasets_gridded"] = sum(
+        int(dataset.attrs.get("n_processing_set_datasets_gridded", 0))
+        for dataset in density_inputs
     )
 
-    return {
+    result = {
         "weight_density": combined_xds,
         "timing_node_tasks": combined_timing,
     }
+    prepare_continuum_result_for_transfer(result)
+    return result
 
 
 def combine_continuum_imaging_weight_chunks(
@@ -2073,8 +2005,21 @@ def combine_continuum_imaging_weight_chunks(
 
     The function is associative and can therefore be used by GraphViper's
     tree, tree_n, and single-node reduction modes.
+
+    Parameters
+    ----------
+    input_data : list of dict
+        Leaf or partially reduced imaging-weight results.
+    input_params : dict
+        Reserved reducer configuration; currently unused.
+
+    Returns
+    -------
+    dict
+        Combined ``weight_cache_mapping`` and concatenated node-task timings.
     """
-    import pandas as pd
+
+    from astroviper.utils.task_records import gather_timing
 
     del input_params
 
@@ -2082,7 +2027,6 @@ def combine_continuum_imaging_weight_chunks(
         raise ValueError("combine_continuum_imaging_weight_chunks received no inputs.")
 
     weight_cache_mapping = {}
-    combined_timing = pd.DataFrame()
 
     for input_index, result in enumerate(input_data):
         if not isinstance(result, dict):
@@ -2124,24 +2068,12 @@ def combine_continuum_imaging_weight_chunks(
                 "'task_id' nor 'weight_cache_mapping'."
             )
 
-        timing_df = result.get("timing_node_tasks")
-
-        resource_usage = result.get("resource_usage")
-        if resource_usage is not None and timing_df is not None:
-            timing_df = timing_df.copy()
-            for key, value in resource_usage.items():
-                timing_df[key] = [value] if isinstance(value, list) else value
-
-        if timing_df is not None:
-            combined_timing = pd.concat(
-                [combined_timing, timing_df],
-                ignore_index=True,
-            )
-
-    return {
+    result = {
         "weight_cache_mapping": weight_cache_mapping,
-        "timing_node_tasks": combined_timing,
+        "timing_node_tasks": gather_timing(input_data)[0],
     }
+    prepare_continuum_result_for_transfer(result)
+    return result
 
 
 ###############################################################################
@@ -2149,167 +2081,21 @@ def combine_continuum_imaging_weight_chunks(
 ###############################################################################
 
 
-def _apply_exact_frequency_selection_to_continuum_mapping(
-    node_task_data_mapping,
-    ps_xdt,
-    *,
-    frequency_rtol=1.0e-12,
-    frequency_atol=0.0,
-):
-    """Replace interpolated continuum frequency selections with exact indexers.
-
-    GraphVIPER's generic coordinate interpolation converts chunk edges to
-    positional slices with ``searchsorted``.  CASA channel selections can leave a
-    Processing Set child with a non-monotonic frequency coordinate, for which
-    those interpolated slices are not valid.  This continuum-specific helper
-    retains the mapping and task coordinates created by GraphVIPER, but rebuilds
-    each child's frequency ``isel`` indexer from physical channel matches.
-
-    Consecutive ascending indices remain lazy slices.  Reordered or otherwise
-    irregular indices use an integer array, which also makes the loaded child
-    frequency order agree with the task image frequency order.
-
-    Parameters
-    ----------
-    node_task_data_mapping : dict
-        Mapping returned by
-        :func:`graphviper.graph_tools.coordinate_utils.interpolate_data_coords_onto_parallel_coords`.
-        It is updated in place and returned.
-    ps_xdt : xarray.DataTree
-        Open Processing Set whose children supply the on-disk frequency axes.
-    frequency_rtol, frequency_atol : float
-        Relative and absolute tolerances used only to accommodate floating-point
-        representations of the same physical channel coordinate.
-
-    Returns
-    -------
-    dict
-        ``node_task_data_mapping`` with exact per-child frequency indexers.
-
-    Raises
-    ------
-    ValueError
-        If a frequency coordinate is not one-dimensional, a match is ambiguous,
-        or any Processing Set channel is not assigned exactly once.
-    """
-    import numpy as np
-
-    def _slice_or_array(indices):
-        indices = np.asarray(indices, dtype=np.int64)
-        if indices.size == 1:
-            start = int(indices[0])
-            return slice(start, start + 1)
-
-        steps = np.diff(indices)
-        if np.all(steps == 1):
-            return slice(int(indices[0]), int(indices[-1]) + 1)
-
-        return indices
-
-    child_frequencies = {}
-    child_selection_counts = {}
-    for child_name, child_xdt in ps_xdt.items():
-        if "frequency" not in child_xdt.coords:
-            raise ValueError(
-                f"Processing Set child {child_name!r} has no frequency coordinate."
-            )
-
-        frequencies = np.asarray(child_xdt.coords["frequency"].values, dtype=float)
-        if frequencies.ndim != 1:
-            raise ValueError(
-                f"Processing Set child {child_name!r} frequency coordinate must "
-                f"be one-dimensional; received shape {frequencies.shape}."
-            )
-
-        child_frequencies[child_name] = frequencies
-        child_selection_counts[child_name] = np.zeros(frequencies.size, dtype=np.int64)
-
-    for task_id, task_mapping in node_task_data_mapping.items():
-        task_coords = task_mapping.get("task_coords", {})
-        if "frequency" not in task_coords:
-            raise ValueError(f"Continuum task {task_id} has no frequency coordinate.")
-
-        task_frequencies = np.asarray(
-            task_coords["frequency"]["data"],
-            dtype=float,
-        )
-        if task_frequencies.ndim != 1:
-            raise ValueError(
-                f"Continuum task {task_id} frequency coordinate must be "
-                f"one-dimensional; received shape {task_frequencies.shape}."
-            )
-
-        previous_selection = task_mapping.get("data_selection", {})
-        exact_selection = {}
-        task_match_counts = np.zeros(task_frequencies.size, dtype=np.int64)
-
-        for child_name, frequencies in child_frequencies.items():
-            matches = np.isclose(
-                task_frequencies[:, np.newaxis],
-                frequencies[np.newaxis, :],
-                rtol=frequency_rtol,
-                atol=frequency_atol,
-            )
-            matches_per_task_channel = matches.sum(axis=1)
-            matches_per_child_channel = matches.sum(axis=0)
-
-            if np.any(matches_per_task_channel > 1):
-                raise ValueError(
-                    f"Continuum task {task_id} has a frequency that matches more "
-                    f"than one channel in Processing Set child {child_name!r}."
-                )
-            if np.any(matches_per_child_channel > 1):
-                raise ValueError(
-                    f"Processing Set child {child_name!r} has a frequency that "
-                    f"matches more than one channel in continuum task {task_id}."
-                )
-
-            task_indices, child_indices = np.nonzero(matches)
-            if child_indices.size == 0:
-                continue
-
-            order = np.argsort(task_indices, kind="stable")
-            child_indices = child_indices[order]
-            task_indices = task_indices[order]
-
-            child_selection = dict(previous_selection.get(child_name, {}))
-            child_selection["frequency"] = _slice_or_array(child_indices)
-            exact_selection[child_name] = child_selection
-
-            task_match_counts[task_indices] += 1
-            child_selection_counts[child_name][child_indices] += 1
-
-        if np.any(task_match_counts == 0):
-            missing = task_frequencies[task_match_counts == 0]
-            raise ValueError(
-                f"Continuum task {task_id} contains frequencies that are absent "
-                f"from every Processing Set child: {missing}."
-            )
-
-        task_mapping["data_selection"] = exact_selection
-
-    for child_name, selection_counts in child_selection_counts.items():
-        if np.any(selection_counts != 1):
-            frequencies = child_frequencies[child_name][selection_counts != 1]
-            counts = selection_counts[selection_counts != 1]
-            raise ValueError(
-                f"Processing Set child {child_name!r} channels were not assigned "
-                "exactly once across continuum tasks. "
-                f"Frequencies={frequencies}; assignment counts={counts}."
-            )
-
-    return node_task_data_mapping
-
-
 def calculate_number_of_chunks_for_continuum_imaging(
-    img_xds, single_precision_image, n_chunks, thread_info
+    img_xds,
+    single_precision_image,
+    n_frequency_chunks,
+    thread_info,
+    n_taylor_terms=1,
+    n_correlations=2,
+    fft_padding=1.2,
 ):
     """Determine the number of frequency chunks for continuum imaging.
 
     Computes the memory required per single-frequency chunk and delegates to
-    :func:`calculate_data_chunking` to find a chunk count that satisfies both
-    memory and parallelism constraints. If ``n_chunks`` is already provided it
-    is returned unchanged.
+    :func:`~astroviper.utils.data_partitioning.calculate_data_chunking` to find a chunk count that satisfies both
+    memory and parallelism constraints. If ``n_frequency_chunks`` is already
+    provided it is returned unchanged.
 
     Parameters
     ----------
@@ -2319,11 +2105,17 @@ def calculate_number_of_chunks_for_continuum_imaging(
         If ``True``, use single-precision (complex64 / float32) memory estimates
         for the image-domain arrays; otherwise double-precision
         (complex128 / float64).
-    n_chunks : int or None
+    n_frequency_chunks : int or None
         If not ``None``, this value is returned directly without any computation.
     thread_info : dict or None
-        Thread information as returned by :func:`get_thread_info`.
+        Thread information as returned by :func:`~astroviper.utils.data_partitioning.get_thread_info`.
         If ``None``, thread information is queried automatically.
+    n_taylor_terms : int, optional
+        Number of continuum Taylor terms held by every map task.
+    n_correlations : int, optional
+        Number of instrument-basis correlation planes gridded by each task.
+    fft_padding : float, optional
+        FFT padding used to size the task-local UV grids.
 
     Returns
     -------
@@ -2332,85 +2124,90 @@ def calculate_number_of_chunks_for_continuum_imaging(
     """
     import toolviper.utils.logger as logger
 
-    if n_chunks is None:
-        # Calculate n_chunks
+    if n_frequency_chunks is None:
+        from astroviper.processing_functions.imaging.utils.fft_sizing import (
+            padded_grid_size,
+        )
         from astroviper.utils.data_partitioning import bytes_in_dtype
 
-        ## Determine the amount of memory required by the node task if all dimensions that chunking will occur on are singleton.
-        ## For example cube_imaging does chunking only only frequency, so memory_singleton_chunk should be the amount of memory requered by _feather when there is a single frequency channel.
-
-        n_pixels_single_frequency = (
-            img_xds.sizes["l"]
-            * img_xds.sizes["m"]
-            * img_xds.sizes["polarization"]
-            * img_xds.sizes["time"]
+        float_bytes, complex_bytes = (
+            (bytes_in_dtype["float32"], bytes_in_dtype["complex64"])
+            if single_precision_image
+            else (bytes_in_dtype["float64"], bytes_in_dtype["complex128"])
         )
+        n_image_pixels = img_xds.sizes["l"] * img_xds.sizes["m"] * img_xds.sizes["time"]
+        n_u, n_v = padded_grid_size(
+            (img_xds.sizes["l"], img_xds.sizes["m"]), fft_padding
+        )
+        n_uv_pixels = int(n_u) * int(n_v) * img_xds.sizes["time"]
         fudge_factor = 1.2
-        if single_precision_image:
-            memory_singleton_chunk = fudge_factor * (
-                3 * n_pixels_single_frequency * bytes_in_dtype["complex64"] / (1024**3)
-                + 3 * n_pixels_single_frequency * bytes_in_dtype["float32"] / (1024**3)
+        # Selected-channel scratch grows with the number of channels in a task.
+        memory_per_frequency = fudge_factor * (
+            n_image_pixels
+            * n_correlations
+            * (3 * complex_bytes + 3 * float_bytes)
+            / (1024**3)
+        )
+        # Taylor grids are allocated once per task, not once per input channel.
+        # The residual has n_taylor_terms UV grids and the PSF has 2*n_taylor_terms-1, all in
+        # the correlation basis. Taylor residual/model work arrays are in the
+        # requested Stokes basis and are constant per task as well.
+        n_taylor_uv_grids = n_taylor_terms + (2 * n_taylor_terms - 1)
+        constant_memory = (
+            fudge_factor
+            * (
+                n_uv_pixels * n_correlations * n_taylor_uv_grids * complex_bytes
+                + n_image_pixels
+                * img_xds.sizes["polarization"]
+                * 3
+                * n_taylor_terms
+                * float_bytes
             )
-        else:
-            memory_singleton_chunk = fudge_factor * (
-                3 * n_pixels_single_frequency * bytes_in_dtype["complex128"] / (1024**3)
-                + 3 * n_pixels_single_frequency * bytes_in_dtype["float64"] / (1024**3)
-            )
+            / (1024**3)
+        )
 
         logger.info(
-            "Memory required for a single frequency channel: "
-            + str(memory_singleton_chunk)
-            + " GiB"
+            "Continuum task memory model: "
+            f"{memory_per_frequency} GiB per frequency channel + "
+            f"{constant_memory} GiB task-local Taylor grids"
         )
 
-        chunking_dims_sizes = {
-            "frequency": img_xds.sizes["frequency"]
-        }  # Need to know how many frequency channels there are.
-        from astroviper.utils.data_partitioning import (
-            calculate_data_chunking,
-            get_thread_info,
-        )
+        from astroviper.utils.data_partitioning import calculate_frequency_chunking
 
-        if thread_info is None:
-            thread_info = get_thread_info()
-            logger.info("Thread info " + str(thread_info))
-        n_chunks = calculate_data_chunking(
-            memory_singleton_chunk,
-            chunking_dims_sizes,
-            thread_info,
-            constant_memory=0,
+        n_frequency_chunks = calculate_frequency_chunking(
+            img_xds.sizes["frequency"],
+            memory_per_frequency,
+            constant_memory,
+            n_chunks=None,
+            thread_info=thread_info,
             tasks_per_thread=4,
-        )["frequency"]
+        )
         logger.info(
             "Number of frequency chunks: "
-            + str(n_chunks)
+            + str(n_frequency_chunks)
             + " frequency channels: "
-            + str(chunking_dims_sizes)
+            + str(img_xds.sizes["frequency"])
         )
-    return n_chunks
+    return n_frequency_chunks
 
 
-def _load_continuum_clean_mask(clean_mask, image_size):
-    """Load and validate an optional two-dimensional continuum CLEAN mask."""
-    if clean_mask is None:
-        return None
+def _warn_on_disabled_momentum(previous_state_xds, state_xds):
+    """Warn when Nesterov momentum has switched off on further planes."""
+    import toolviper.utils.logger as logger
 
-    import numpy as np
-
-    clean_mask_array = np.squeeze(np.asarray(np.load(clean_mask)))
-    expected_shape = tuple(int(value) for value in image_size)
-    if clean_mask_array.ndim != 2 or clean_mask_array.shape != expected_shape:
-        raise ValueError(
-            "clean_mask must contain one 2-D image plane with shape "
-            f"{expected_shape}; received {clean_mask_array.shape}."
+    if state_xds is None or "MOMENTUM_DISABLED" not in state_xds:
+        return
+    disabled = state_xds["MOMENTUM_DISABLED"]
+    if previous_state_xds is not None:
+        disabled = disabled & ~previous_state_xds["MOMENTUM_DISABLED"]
+    if disabled.any():
+        planes = disabled.stack(plane=disabled.dims)
+        logger.warning(
+            f"Nesterov momentum is switched off on the {disabled.dims} planes "
+            f"{planes.plane.values[planes.values].tolist()}: their residual norm "
+            "grew twice after steps with momentum. Any later model increment "
+            "of these planes is added without momentum."
         )
-    if not np.all(np.isfinite(clean_mask_array)):
-        raise ValueError("clean_mask contains non-finite values.")
-
-    clean_mask_array = np.ascontiguousarray(clean_mask_array > 0.5)
-    if not np.any(clean_mask_array):
-        raise ValueError("clean_mask does not select any pixels.")
-    return clean_mask_array
 
 
 ###############################################################################
@@ -2425,280 +2222,1046 @@ def image_continuum_single_field(
     image_store: str,
     image_params: dict[str, Any],
     imaging_weights_params: dict[str, Any],
-    iteration_control_params: dict[str, Any],
-    gridder: str = "prolate_spheroidal",
+    cycle_control_params: dict[str, Any],
+    gridder: str = "anti_alias",
     deconvolver: str = "hogbom",
-    resolve_deconvolver_params: dict[str, Any] | None = None,
-    pbcor: bool = False,
-    pblimit: float = 0.2,
-    exact_residual_stopping: bool = False,
-    specmode: str = "mfs",
+    primary_beam_limit: float = 0.2,
+    continuum_mode: str = "mvc",
+    mvc_model_update_approximation: str = "local_beam_moments",
     instrument_polarization_basis: str = "linear",
     scan_intents: list[str] = ["OBSERVE_TARGET#ON_SOURCE"],  # noqa: B006 - param.json requires list/str (not nullable); never mutated
     field_name: str | None = None,
     clean_mask: str | None = None,
+    auto_mask_params: dict[str, Any] | None = None,
     image_data_variables_keep: list[str] = [  # noqa: B006 - param.json requires a list (not nullable); never mutated
+        "sky_model",
         "sky_residual",
         "point_spread_function",
         "primary_beam",
         "beam_fit_params_point_spread_function",
     ],
     compressor=None,
-    processing_set_data_group_name: str = "base",
-    single_precision_image: bool = False,
+    processing_set_data_group_name: str = "corrected",
+    single_precision_image: bool = True,
     thread_info: dict | None = None,
     processing_function_threads: int = 1,
-    n_chunks: int | None = None,
+    n_mapping_parallelism: dict[str, int | None] | None = None,
     overwrite: bool = False,
     memory_mode: str = "in_memory",
-    weight_memory_mode: str = "in_memory",
-    visibility_memory_mode: str = "in_place",
-    widebandpb_memory_mode: str = "in_memory",
+    weight_memory_mode: str = "in_place",
+    visibility_memory_mode: str = "recompute",
+    wideband_primary_beam_memory_mode: str = "recompute",
     cache_directory: str | None = None,
     write_visibility_model_to_ps: bool = False,
     write_imaging_weights_to_ps: bool = False,
     clear_cache: bool = True,
     vizualize_graph: bool = False,
     disk_chunk_sizes: dict[str, int] | str | None = None,
-    fft_backend: str = "pyfftw",
+    fft_backend: str = "scipy",
     restore: bool = False,
-    skunk_works: bool = False,
+    restoration_output: str = "primary_beam_corrected",
+    restoring_beam: list[float] | None = None,
+    gridding_kernel_params: dict[str, Any] | None = None,
+    io_engine: str = "chunk",
+    output_image_format: str = "zarr",
     compute_backend: str = "dask",
     mpi_cluster_setup: dict[str, Any] | None = None,
     reduce_mode: str = "tree",
     reduce_n_batch: int = 2,
-    output_shard_channels: int | None = None,
+    image_sharding: dict[str, int] | None = None,
+    image_chunking: dict[str, int] | None = None,
     task_time_kill_switch_seconds: float | None = None,
     monitor_resources_seconds: float | None = None,
+    cycle_acceleration: str = "none",
+    momentum_coefficient: float = 0.5,
+    *,
+    resolve_deconvolver_params: dict[str, Any] | None = None,
+    exact_residual_stopping: bool = False,
+    kernels: str | dict | None = None,
+    input_checked: bool = False,
 ) -> dict:
-    """
-    Distributed MT-MFS continuum imaging.
+    """Run distributed MFS or MVC continuum imaging.
 
-    Pipeline
-    --------
+    MFS reduces Taylor UV grids before the global inverse FFT. MVC performs
+    channel FFTs and PB correction in map tasks, then reduces Taylor
+    contributions. Native MT-MFS updates the complete Taylor model; Högbom
+    updates Taylor term zero. Asp (``"asp"``) updates Taylor term zero as
+    Högbom does and requires ``image_params["n_taylor_terms"] = 1``; with
+    more Taylor terms it raises ``ValueError`` before anything is written.
+    In MVC the significance test of Asp (``asp_scale_significance``) needs a
+    suitable ``clean_mask`` or automatic mask (see ``deconvolver``). All verify
+    refreshed residuals before finalization. MT-MFS needs two to four Taylor
+    terms.
+    Restoration is optional. ``cycle_acceleration`` optionally replaces each
+    model increment by a conjugate gradient or Nesterov momentum step.
+    Incompatible algorithm/order combinations raise without substitution.
 
-    Initialization
-        - prepare static imaging quantities
-        - build Dask graph
+    The imaging cycle loop (``cycle_control_params``) does not run separately
+    for every frequency channel as in cube imaging. Continuum performs one
+    model update after reduction across frequency partitions: Högbom and Asp
+    update Taylor term zero, while MT-MFS jointly updates all Taylor terms.
+    Higher terms never run independent imaging-cycle loops.
 
-    Major cycle
-        - predict model visibilities
-        - compute residual visibilities
-        - grid Taylor residuals
-        - reduce across frequency partitions
-        - inverse FFT
-        - minor cycle
+    ``imaging_weights_params`` also accepts ``weighting_scope``, the uv
+    weight density that uniform and Briggs weights are made from:
+    ``"local"`` (default) grids the density of each channel on its own, as
+    cube imaging does; ``"global"`` grids one density from all channels, the
+    density of the continuum image, and refuses ``"briggs_abs"``. Natural
+    weights use no density, so the scope does not change them.
 
-    Finalization
-        - final residual image
-        - restoration
-        - write products
+    When ``deconvolver="mtmfs"``, ``cycle_control_params`` also accepts
+    ``scales``, ``small_scale_bias``, and ``mask_threshold``. These names are
+    passed unchanged through the Python and native layers.
 
-    Unlike cube imaging, FFTs are performed only once after each
-    minor cycle. Workers operate directly on UV-domain Taylor grids.
-    The Taylor-zero minor loop accepts ``deconvolver="hogbom"`` for the shared
-    C++ CLEAN implementation or ``deconvolver="resolve"`` for image-domain
-    Bayesian deconvolution. Resolve currently updates Stokes I only.
+    With ``deconvolver="mtmfs"`` the divergence test of a model update
+    (``max_iter_divergence``) is made on the Taylor-zero residual with the
+    RMS limit of Asp and the peak limit of Hogbom: a plane is stopped as
+    diverged when its RMS has been above ``(1 + gain)`` times the lowest RMS
+    of the model update for ``max_iter_divergence`` consecutive iterations,
+    or at once when its peak exceeds ``(1 + gain)`` times its peak at the
+    start of the model update.
+
+    With ``gridder="direct_fourier_transform"`` the residuals, the PSFs and
+    the model visibilities are made by the exact direct Fourier transform, w
+    term included, over the unpadded image
+    (:mod:`~astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform`):
+    the map tasks return sums of images, which are reduced and divided by the
+    sum of the imaging weights, and the model is predicted from its images
+    without an FFT. Each image costs one transform of its samples: one per
+    channel with MVC, and one per residual Taylor term, PSF order and model
+    Taylor term with MFS. ``visibility_memory_mode="in_memory"`` or
+    ``"in_place"`` and a kept ``visibility`` or ``uv_sampling`` grid are
+    refused with it, before anything is written, as they are made of uv grids.
+
+    Continuum imaging has no ``exact_psf_subtraction`` (it makes no PSF of
+    twice the image size): ``exact_psf_subtraction=True`` raises
+    ``ValueError`` before anything is written.
 
     Parameters
     ----------
-    iteration_control_params : dict
-        CLEAN minor/major-cycle iteration controls, matching the meaning of the
-        corresponding CASA ``tclean`` parameters. Iteration control is performed
-        **independently per** ``(time, frequency, polarization)`` **plane**: each
-        plane carries its own iteration budget and stopping thresholds, and the
-        major-cycle loop continues until *every* selected plane has stopped --
-        the one deliberate difference from CASA, whose ``niter`` budget is global
-        across the image. Keys:
-
-        - ``niter`` : Maximum number of minor-cycle CLEAN iterations (flux
-          components) per plane, summed over all major cycles. A plane stops once
-          it has spent this budget; ``niter=0`` makes only the dirty image (no
-          deconvolution).
-        - ``nmajor`` : Maximum number of deconvolving major cycles (each a
-          residual update followed by a minor cycle). ``nmajor=N`` performs ``N``
-          deconvolutions -- the dirty image is computed inside the first such
-          cycle, matching CASA's ``nmajor`` -- and ``nmajor=-1`` removes the
-          major-cycle limit. Shared across planes (not tracked per plane).
-        - ``threshold`` : Absolute stopping threshold, given as a float in Jy. A
-          plane stops when its peak residual inside the clean mask falls to or
-          below ``threshold``; the value is also a hard floor on the
-          per-minor-cycle ``cyclethreshold`` (below). ``threshold=0`` disables
-          the absolute stop.
-        - ``primary_beam_limit`` : Primary-beam mask cutoff as a fraction of the
-          peak primary beam, in ``[0, 1]`` (the analogue of CASA's ``pblimit`` /
-          ``pbmask``). Pixels where the primary beam is below this fraction are
-          excluded from cleaning. A masking cutoff, distinct from ``threshold``.
-        - ``gain`` : CLEAN loop gain -- the fraction of the selected peak flux
-          subtracted from the residual image each minor iteration
-          (``0 < gain <= 1``).
-        - ``cyclefactor`` : Scaling applied to the largest-magnitude PSF
-          sidelobe after subtracting the fitted Gaussian main beam. Both
-          positive and negative sidelobes constrain the minor-cycle stopping
-          depth (see ``cyclethreshold`` below). Larger values trigger the next
-          major cycle sooner; smaller values clean deeper before each residual
-          update.
-        - ``cycleniter`` : Maximum number of minor-cycle iterations a plane may
-          run before a major cycle is triggered. ``cycleniter=-1`` lets the
-          adaptive ``cyclethreshold`` and Högbom stability checks govern the
-          depth instead; otherwise the count is clamped to never exceed the
-          plane's remaining ``niter``.
-        - ``minpsffraction`` : Lower clamp on the PSF fraction used to set the
-          minor-cycle threshold ``cyclethreshold = clamp(max_psf_sidelobe *
-          cyclefactor, minpsffraction, maxpsffraction) * peak_residual`` (then
-          floored at ``threshold``). Raising it limits how deep a single minor
-          cycle cleans.
-        - ``maxpsffraction`` : Upper clamp on that same PSF fraction; it
-          guarantees a minimum amount of cleaning per minor cycle even when the
-          PSF sidelobe level is high.
-    gridder : str, optional
-        Currently ``"prolate_spheroidal"``. MFS and MVC dispatch visibility,
-        PSF, and prediction work to the shared C++ grid/degrid kernels.
-    resolve_deconvolver_params : dict or None, optional
-        Options passed to ``resolve.re.ResolveDeconvolverConfig`` when
-        ``deconvolver="resolve"``. In particular,
-        ``residual_tolerance`` and ``posterior_change_tolerance`` provide
-        Resolve-aware stopping criteria. This initial backend requires
-        ``nterms=1`` and reconstructs the single Stokes-I time plane.
+    ps_store : str
+        Path or URL of the input Processing Set.
+    image_store : str
+        Path/URL of the on-disk Zarr image cube.
+    restore : bool
+        If ``True`` restore every Taylor coefficient after deconvolution and
+        write the products selected by ``restoration_output``. With at least
+        two Taylor terms also write ``ALPHA`` and ``ALPHA_ERROR``; with at least
+        three also write ``BETA``. ``ALPHA_ERROR`` is a pixel-residual diagnostic,
+        not a statistically calibrated one-sigma uncertainty.
+    scan_intents : list of str or str, optional
+        Scan intent or intents passed to
+        :func:`xradio.measurement_set.open_processing_set` when opening the
+        input Processing Set.
+    field_name : str or None, optional
+        Reserved field-selection argument, retained for future support. It does
+        not currently filter fields; prepare a single-field input Processing Set.
+    memory_mode : str, optional
+        General processing-set memory policy. Continuum imaging currently
+        supports only ``"in_memory"``; the weight, visibility-grid, and
+        wideband-primary-beam policies are controlled separately below.
+    cache_directory : str or None, optional
+        Reserved general processing-set cache location. It is currently ignored
+        by continuum imaging.
+    clear_cache : bool, optional
+        Reserved general processing-set cache cleanup switch. It is currently
+        ignored by continuum imaging; private continuum caches are always
+        removed when their lifetime ends.
+    write_visibility_model_to_ps : bool
+        Reserved processing-set model-persistence switch. Continuum imaging does
+        not currently write predicted model visibilities to the input Processing
+        Set.
+    write_imaging_weights_to_ps : bool
+        Copy the completed disk-backed imaging weights into the input Processing
+        Set; requires ``weight_memory_mode="in_place"``. Later runs do not use
+        them: every run calculates its own imaging weights.
+    compute_backend : str, optional
+        Reserved backend selector. The continuum driver currently builds and
+        computes Dask graphs regardless of this value.
+    mpi_cluster_setup : dict or None, optional
+        Reserved MPI cluster configuration. It is currently ignored by the
+        continuum driver.
+    reduce_mode : {"tree", "single_node", "tree_n"}, optional
+        GraphVIPER reduction topology used for continuum and global-weighting
+        graphs.
+    reduce_n_batch : int, optional
+        Number of inputs combined by each ``"tree_n"`` reduction task. Must be
+        at least 2; ignored by the other reduction modes.
+    task_time_kill_switch_seconds : float, optional
+        Abort a continuum map task when its wall-clock runtime exceeds this
+        many seconds. ``None`` disables the limit.
+    monitor_resources_seconds : float, optional
+        Sampling interval in seconds for per-task CPU, memory, and I/O resource
+        monitoring. ``None`` disables sampling.
+    image_params : dict
+        Image geometry and output coordinates: ``image_size``, ``cell_size``,
+        ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
+        ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
+        ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
+        the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
+        correlations (see ``instrument_polarization_basis``). The labels must be a
+        nonempty one-dimensional vector. An xarray DataArray must have exactly
+        the dimension ``polarization``; other dimension names are rejected.
+        ``time_coords`` accepts XRADIO image-factory time formats: numeric MJD
+        (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
+        datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
+        Times must be finite and nonempty; validation preserves the supplied values.
+        Distributed single-field imagers require exactly one image time plane and
+        an explicit ``fft_padding``. Designed kernels, including the default,
+        require padding at least 1.05; CASA's fixed kernel permits 1.0.
+        Continuum imaging also requires ``frequency_coords``,
+        ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
+        ``spectral_reference``
+        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
+        selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
+        ``list_blockage_diameters`` are arrays in metres,
+        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
+        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
+        (default 2, the power beam). A diameter that is left out is that of the
+        antennas of the data
+        (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
+    imaging_weights_params : dict
+        Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
+        ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
+        explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
+        ``weighting_scope`` is ``"local"`` (default) for a density per
+        frequency channel or ``"global"`` for one density across all selected
+        channels in distributed continuum imaging. Natural weighting is
+        independent of this scope.
+    continuum_mode : {"mfs", "mvc"}
+        Top-level workflow selection; do not place it inside ``image_params``.
+        The default is ``"mvc"``.
+        ``"mfs"`` grids Taylor-weighted
+        visibilities directly. Its ``SKY_MODEL`` Taylor coefficients describe
+        the apparent sky, ``A_nu * I_nu``; consequently ``tt1 / tt0`` contains
+        both the intrinsic source spectral index and the primary-beam spectral
+        index. Wideband primary-beam correction fits the beam in the same Taylor
+        basis and divides the apparent-sky polynomial by the beam polynomial
+        before restoration, removing that contribution from corrected spectral
+        products.
+        ``"mvc"`` forms
+        channel images and common-beam Taylor equations, and predicts
+        ``M_nu * A_nu / Abar``. Its ``SKY_MODEL`` coefficients therefore describe
+        the intrinsic spectrum under the common-beam convention, so
+        ``tt1 / tt0`` excludes the primary-beam spectral index. These conventions
+        match CASA's standard-gridder MT-MFS and MVC behavior. MVC images the two
+        parallel hands only; ``["I", "Q", "U", "V"]`` is refused.
+    mvc_model_update_approximation : {"channel_psf", "local_beam_moments"}, optional
+        MVC approximation used to construct the Taylor residuals and PSFs.
+        The default ``"local_beam_moments"`` is the least-squares-consistent
+        operator used by the main MVC path.
+        ``"channel_psf"`` retains the frequency-dependent channel PSFs while
+        approximating the channel-to-common-beam ratio as one and is retained
+        as the CASA-comparison option. On wide bands at low effective primary-
+        beam response it can satisfy the Taylor-zero stopping threshold while
+        silently biasing compact-source flux and spectral index.
+        ``"local_beam_moments"`` retains local frequency-dependent primary-beam
+        moments while approximating the channel PSFs by a common response. The
+        setting is ignored by MFS.
+    deconvolver : str
+        Deconvolution algorithm for the model update. ``"hogbom"`` (C++,
+        threaded across planes) requires one Taylor term. Use ``"mtmfs"``
+        for two to four terms. ``"asp"``
+        (C++, adaptive scale pixel) cleans Taylor term zero only and needs
+        ``image_params["n_taylor_terms"] = 1``. In MVC its significance test
+        (``asp_scale_significance``) needs a ``clean_mask`` or an automatic mask
+        that leaves more pixels of the primary-beam support outside it than the
+        image has outside that support: Asp takes the noise from the median
+        absolute deviation of the pixels outside its mask, and MVC sets the
+        residual to 0 outside the support. Without either that noise is 0, or
+        after the residual-shaped components that of their sidelobes there (a
+        warning is logged). ``"mtmfs"`` (C++, multi-term multi-frequency
+        synthesis) cleans the Taylor terms together and needs
+        ``image_params["n_taylor_terms"]`` from 2 to 4. Other values are
+        refused before anything is written, without substituting another algorithm
+        or Taylor order.
+    resolve_deconvolver_params : dict, optional
+        Fast-resolve posterior and noise-kernel options for the one-term Stokes I model.
+        The fitted covariance normalization and posterior state carry across cycles.
     exact_residual_stopping : bool, default False
-        Apply the absolute threshold only to the exact visibility-domain
-        Taylor-0 Stokes-I residual inside the common PB/clean-mask support.
-        Approximate minor residuals do not terminate the outer loop.
+        Apply the threshold to the refreshed Stokes I residual without a relative
+        tolerance and return the measured peak and mask size for each cycle.
+    primary_beam_limit : float
+        Primary-beam cutoff in ``[0, 1]``. This single setting controls CLEAN
+        support, MVC channel correction and spectral fitting, and final
+        model-first PB-corrected restoration. Pixels below this limit are
+        excluded from cleaning and blanked with NaN in the corrected product.
+        This corresponds to CASA ``pblimit`` / ``pbmask``.
+    instrument_polarization_basis : str
+        Correlation (instrument) polarization basis the gridding is performed in:
+        ``"linear"`` or ``"circular"``. The residual update grids and degrids the
+        correlations of this basis and the model update deconvolves in the
+        Stokes basis, in which the image is written. The Stokes planes requested
+        in ``image_params["polarization_coords"]`` fix the correlations that are
+        loaded and gridded: the two parallel hands give ``I, Q`` (linear) or
+        ``I, V`` (circular), all four correlations give ``I, Q, U, V``. A sample
+        is used only if none of its loaded correlations is flagged.
+    image_data_variables_keep : list of str
+        Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
+        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
+        Restoration automatically retains its selected restored Taylor
+        products, the derived ``"alpha"``, ``"alpha_error"``, and, when
+        available, ``"beta"``, and ``"beam_fit_params_sky_restored"``, the beam
+        the restore applied; with a ``restoring_beam`` also
+        ``"beam_fit_params_point_spread_function"``.
+        Restored and spectral products require ``restore=True``. Alpha products
+        require at least two Taylor terms; beta requires at least three.
+        MFS can retain the Taylor UV grids ``visibility`` and ``uv_sampling``;
+        MVC cannot publish channel UV grids. Kept UV grids and normalizations
+        are written and returned in the Stokes basis of the image. Unavailable
+        products are rejected before input reads or graph construction.
+    compressor : object, optional
+        Output Zarr compressor.
+    processing_set_data_group_name : str
+        Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
+    single_precision_image : bool
+        If ``True`` the image-domain arrays (gridded uv grids and sky/PSF/model
+        images) are single precision (``complex64`` / ``float32``) and the model
+        update runs in single precision; the visibilities always stay double
+        precision. If ``False`` the image-domain arrays are double precision.
+    thread_info : dict, optional
+        Resource description used for partition planning.
+    processing_function_threads : int
+        Number of threads handed to the per-processing-function (C++ / FFT)
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
+    n_mapping_parallelism : dict, optional
+        Mapping parallelism as ``{"frequency": count}``. ``count=None`` or a
+        missing dictionary auto-determines the number of frequency chunks.
+    overwrite : bool
+        Allow replacement of the output image store.
+    vizualize_graph : bool
+        Reserved graph-visualization switch. It is currently ignored.
+    disk_chunk_sizes : dict or str, optional
+        Input chunk sizes; ``"Auto"`` infers native storage chunks.
+    fft_backend : str
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
+    io_engine : {"chunk", "xradio"}
+        I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
+        blobs (and FITS data blocks) directly by byte offset
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
+        loaders and xarray and writes with zarr-python. A Measurement Set v2
+        and CASA or FITS images are read through XRADIO by both. Default
+        ``"chunk"``.
+    output_image_format : {"zarr", "fits"}, optional
+        Format of ``image_store``: a Zarr store, or (``io_engine="chunk"``) a
+        directory with one FITS file per variable and Taylor term
+        (``<VARIABLE>.tt<k>.fits``, ``PRIMARY_BEAM.fits``) with the reference
+        frequency on the spectral axis and the beam fit in the ``BEAMS``
+        tables. Default ``"zarr"``.
+    cycle_control_params : dict
+        CLEAN cycle controls. An **imaging cycle** (below simply a cycle)
+        is one **residual update** (degrid the model, form residual
+        visibilities, grid and inverse FFT them into the residual image)
+        followed by one **model update** (deconvolve the residual image into
+        the sky model). Every limit and threshold is applied independently to
+        each image plane: a plane stops when it meets its own criterion. Cube
+        imaging runs the cycle loop separately for every frequency channel
+        (one channel per node task); continuum imaging has one controller for
+        the Taylor stack after reduction across frequency partitions. **Cycle
+        control** is the stop test between the residual update and the model
+        update, which
+        decides whether a plane gets another cycle and sets the limits of its
+        next model update. It is made after every residual update, the first
+        included, on the residual that update has just made, never on the
+        residual a model update ends with, and the residual and restored
+        images written are those of the last residual update. **Iteration
+        control** is the stop test inside the model update, made by the
+        deconvolver at every iteration against those limits. The CASA
+        ``tclean`` equivalent is given in brackets.
+        Keys:
+
+        - ``max_iter`` [CASA ``niter``] : Maximum number of deconvolution
+          iterations (flux components) per plane, summed over all cycles. A
+          plane stops once it has spent this budget. ``max_iter = 0`` makes
+          only the dirty image (no deconvolution). *Differs from CASA*: CASA's
+          ``niter`` is one budget for the whole image; here every plane gets
+          the full value, and no budget is shared or split between planes.
+        - ``max_cycles`` [CASA ``nmajor``] : Maximum number of cycles.
+          ``max_cycles = N`` performs at most ``N`` model updates and
+          ``N + 1`` residual updates: the first makes the dirty image, and
+          every model update is followed by a residual update, whose residual
+          the stop test checks; the last one's residual is written.
+          ``max_cycles = 0`` makes only the dirty image; ``max_cycles = -1``
+          removes the limit. Cube imaging counts this per frequency channel;
+          continuum imaging counts it once for the reduced Taylor stack.
+          ``max_cycles = "auto"`` predicts the limit of an imaging unit from
+          its dirty image: every plane takes ``P0``, its peak
+          residual at the start of the first cycle (the ``peak_residual``
+          below), ``f``, its PSF fraction (below), and ``L``, its threshold or,
+          when that is 0, its theoretical point source sensitivity, worked out
+          from the imaging weights as the ``SENSITIVITY`` of
+          ``point_spread_function_cube_single_field``;
+          ``n = ceil(ln(P0 / L) / ln(1 / f))`` cycles (at least 1) bring the
+          peak down to ``L``, and the plane's limit is ``n + 3`` against a
+          threshold and ``3 * n`` against the sensitivity (``EXTRA_CYCLES``
+          and ``NOISY_CYCLE_SAFETY`` of
+          :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
+          The sensitivity is the thermal noise of the plane when the weights
+          are absolute (``WEIGHT = 1 / sigma**2``). With unit weights, as a
+          simulation without noise writes them, it is not a noise level but
+          about 1 over the square root of the number of visibilities (natural
+          weighting; 1e-3 for a million) in the units of the data; the limit
+          grows only with ``ln(P0 / L)``, and on the same prediction ``3 * n``
+          cycles bring the peak down to ``P0 * (L / P0)**3``. The imaging unit's
+          ``max_cycles`` is the largest limit of its planes (at least 1; a
+          plane without a pixel in the clean mask, with a peak of 0 or without
+          data is left out) and then counts down like a number. Every plane
+          records its limit as ``max_cycles_auto`` in the returned convergence
+          record. Needs ``max_psf_fraction < 1``.
+        - ``threshold`` [CASA ``threshold``] : Absolute stopping threshold, as a
+          float in Jy, or a list of one float per Stokes plane in the order of
+          ``polarization_coords`` (the floors of the Stokes planes of noise free
+          data scale with their fluxes). The distributed application and the
+          node task also take a nested list of shape (n_frequency,
+          n_polarization), one row per image channel in the order of the image
+          frequency coordinate; each channel gets its row. A plane stops when the
+          peak of its residual inside the clean mask, as the latest residual
+          update made it, falls to or below its threshold times
+          ``1 + threshold_tolerance``; the threshold is
+          also a hard floor on ``threshold_per_cycle``. ``0`` disables the
+          absolute stop. *Differs from CASA*: floats in Jy only, no ``'1mJy'``
+          strings.
+        - ``threshold_tolerance`` : Relative tolerance of the threshold stop,
+          a finite number ``>= 0``: a plane whose threshold is above 0 stops
+          with imaging stop code 2, and gets no iterations while other planes of
+          its channel go on, once the peak of its residual inside the clean mask
+          is at most ``threshold * (1 + threshold_tolerance)``; the model update
+          of a plane that goes on still cleans down to ``threshold_per_cycle``,
+          floored at the threshold itself. Default 0.02 (``THRESHOLD_TOLERANCE`` of
+          :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
+          No CASA equivalent.
+        - ``threshold_sigma`` [CASA ``nsigma``] : Noise based stopping threshold
+          per plane, as a multiple of the plane's robust residual rms
+          (``1.4826 * MAD``). The effective threshold of a plane is
+          ``max(threshold, threshold_sigma * rms)`` and it floors
+          ``threshold_per_cycle`` in the same way. ``0`` disables it. Reserved:
+          accepted but not yet implemented.
+        - ``primary_beam_limit`` [CASA ``pblimit`` / ``pbmask``] : Primary beam
+          mask cutoff as a fraction of the peak primary beam, in ``[0, 1]``.
+          Pixels where the primary beam is below this fraction are excluded
+          from cleaning. A masking cutoff, distinct from ``threshold``. Cube
+          imaging reads this key (default 0). Continuum imaging instead takes
+          the top-level ``primary_beam_limit`` (default 0.2) and injects it into
+          cycle control so cleaning and PB correction use one cutoff.
+        - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the
+          selected peak flux subtracted from the residual image at each
+          deconvolution iteration (``0 < gain <= 1``).
+        - ``psf_sidelobe_factor`` [CASA ``cyclefactor``] : Multiplier applied to
+          the measured peak PSF sidelobe level (``max_psf_sidelobe``) when
+          setting how deep one model update cleans (see
+          ``threshold_per_cycle``). Larger values trigger the next residual
+          update sooner; smaller values clean deeper before each residual
+          update.
+        - ``max_iter_per_cycle`` [CASA ``cycleniter``] : Maximum number of
+          deconvolution iterations a plane may run in one cycle's model update
+          before the next residual update is triggered. ``max_iter_per_cycle =
+          -1`` lets the adaptive ``threshold_per_cycle`` govern the depth
+          instead; otherwise the count is clamped to never exceed the plane's
+          remaining ``max_iter``.
+        - ``min_psf_fraction`` [CASA ``minpsffraction``] : Lower clamp on the PSF
+          fraction defined below. Raising it limits how deep a single model
+          update cleans.
+        - ``max_psf_fraction`` [CASA ``maxpsffraction``] : Upper clamp on the
+          same PSF fraction; it guarantees a minimum amount of cleaning per
+          model update even when the PSF sidelobe level is high.
+        - ``max_iter_divergence`` : Divergence test of the model update.
+          Number of consecutive deconvolution iterations the RMS of
+          a plane's residual, taken over the clean mask, may be above
+          ``(1 + gain / 10)`` times the lowest RMS it has reached in the model
+          update before that model update is stopped as diverged. For Hogbom
+          a peak above ``(1 + gain)`` times the peak at the start of the
+          model update stops it at once. Asp, whose least-squares components
+          can raise the peak of a healthy residual, has no peak limit and
+          allows ``(1 + gain)`` times the lowest RMS instead. An infinite peak
+          always stops the model update. The next residual update then
+          recomputes the true residual, the stop test is made on it, and the
+          cycles go on (see ``max_cycles_divergence``). Default 1, the first
+          such iteration; ``-1`` disables the two limits.
+        - ``max_cycles_divergence`` : Divergence stop of the cycle control. A
+          plane whose last ``max_cycles_divergence`` model updates all ended
+          diverged (see ``max_iter_divergence``) gets no more iterations and
+          is stopped with imaging stop code 5 by the stop test after the next
+          residual update (unless a stop that takes precedence applies there:
+          an empty mask, ``max_iter`` spent, the threshold or the entropy
+          stop, codes 7, 1, 2 and 10), while the other planes of its channel
+          carry on.
+          Default ``-1``, off.
+        - ``entropy_stop`` : If ``True``, a plane stops once the entropy of
+          its residual has passed its maximum. The entropy (Homan, Roth and
+          Pushkarev 2024, AJ 167, 11) measures how much the residual looks
+          like noise everywhere. It rises while the clean removes emission
+          and falls once the clean fits noise. It is worked out after every
+          residual update, and the plane stops when it is lower than in an
+          earlier cycle. The fall is noticed one model update after the
+          maximum and the model of that model update is kept, so a small
+          ``max_iter_per_cycle`` makes the stop sharper. Default ``False``.
+          No CASA equivalent.
+        - ``entropy_max_snr`` : The entropy of a plane is followed once the
+          peak of its residual inside the clean mask is at most this many
+          times the RMS of the residual. Above it the residual is dominated
+          by the pattern of the point spread function. Default 6.
+        - ``entropy_spatial_bins`` : Number of spatial bins along each of the
+          two image axes used for the entropy. Default 7.
+        - ``entropy_flux_bins`` : Number of flux bins per unit of RMS used for
+          the entropy. Default 10.
+        - ``record_iteration_history`` : If ``True``, every model update
+          records, for every plane and every component it subtracts, the
+          signed peak of the residual inside the clean mask before the
+          component (the peak the threshold test sees; for MT-MFS that of
+          Taylor term zero, and for a residual-shaped component of Asp with
+          ``asp_residual_component_positive_only``, the default, the largest
+          positive residual), the RMS of that residual inside the clean mask
+          after it, the model flux after it, and the component: its pixel
+          along ``l`` and ``m``, its scale in pixels (0 for a point, -1 for an
+          Asp residual-shaped component) and its flux, to follow the
+          deconvolution in detail. The returned convergence record holds them
+          as ``iteration_peak_residual``, ``iteration_residual_rms``,
+          ``iteration_model_flux``, ``iteration_component_l``,
+          ``iteration_component_m``, ``iteration_component_scale`` and
+          ``iteration_component_flux``: per plane one array per cycle, with one
+          value per component of that cycle's model update (empty for a cycle
+          without one), so the record grows by seven float64 values per
+          component. Asp counts in ``iter_done`` the iteration that ends a
+          model update on one of its tests, which subtracts nothing. A
+          debugging and tuning tool for every deconvolver: the images are the
+          same to the bit with and without it, and the RMS comes from the sum
+          of squares the peak search makes anyway, so it costs no extra pass
+          over the image per component. Default ``False``. No CASA equivalent.
+        - ``exact_psf_subtraction`` : If ``True``, a Hogbom model update
+          subtracts the PSF of every component it finds from the whole residual
+          image, with a PSF of twice the image size made once per channel from
+          the same imaging weights, cell size and gridding kernel. With
+          ``False`` it subtracts the image-sized PSF, which reaches about
+          ``n/2`` pixels either side of the component along each axis
+          (``n`` the image size in pixels), so farther pixels keep the
+          sidelobes of the flux cleaned until the next residual update. The
+          beam fit, ``max_psf_sidelobe`` and the PSF written use the
+          image-sized PSF either way. Costs a second PSF per channel (four
+          times the pixels, kept through the channel's cycles) and a
+          subtraction over the whole image at every iteration. Hogbom
+          deconvolvers of cube imaging only: ``deconvolver="asp"`` and
+          continuum imaging raise ``ValueError``. Default ``False``. No CASA
+          equivalent.
+        - ``asp_stop_after_hogbom_run`` : If ``True``, an Asp model update ends
+          after each of its Hogbom runs (51 or 510 point components) unless
+          the RMS of the residual has fallen, by less than a factor 1.5, since
+          the model update started, as in CASA and LibRA. Their residual drifts
+          from the true one during a model update; the Asp residual of
+          AstroVIPER is the exact one, so with ``False`` the model update goes
+          on to its ``threshold_per_cycle``, its iteration limit or the
+          divergence test, which takes fewer imaging cycles. Asp only.
+          Default ``False``.
+        - ``asp_residual_components`` : If ``True``, each Asp model update
+          starts with components shaped by the residual (Ma, Zhang & Zhang
+          2026, A&A 713, A164) down to ``threshold_per_cycle``, and the Asp
+          iterations go on from there. They remove the ring residuals Asp
+          leaves on resolved emission in far fewer iterations, and take no
+          residual below ``threshold_per_cycle``. Further keys
+          (``asp_residual_component_*``) are described in
+          :func:`~astroviper.processing_functions.imaging.model_update.deconvolve.asp_clean`.
+          Asp only. Default ``True``. No CASA equivalent.
+        - ``asp_scale_significance`` : If ``True``, Asp measures the noise of
+          the residual smoothed with each of its initial scales and, once the
+          peak is below ``threshold_per_cycle``, goes on cleaning the most
+          significant smoothed residual while it is as significant as the
+          threshold is at the smallest scale. The noise is measured on the
+          pixels outside the clean mask, without the outermost row and column
+          of the image, sampling one in every ``max(1, npix // 400000)`` of
+          the ``npix`` pixels of the image (one in 2 at 1024 x 1024, one in 10
+          at 2048 x 2048). With fewer than 100 sampled pixels (a clean mask
+          that covers the image, for example), or a noise of 0 there (a
+          residual that is mostly 0 outside the mask), nothing is cleaned
+          below ``threshold_per_cycle``. Asp only. Default ``True``. No CASA
+          equivalent.
+
+        A plane whose model updates do no iteration any more (two in a row)
+        is stopped with the no progress stop code at the next stop test, so
+        an all-zero plane cannot keep its channel cycling.
+
+        Derived per plane before each model update (not set by the caller):
+        ``psf_fraction = clamp(max_psf_sidelobe * psf_sidelobe_factor,
+        min_psf_fraction, max_psf_fraction)`` is the fraction of the current
+        peak residual down to which one model update cleans, and
+        ``threshold_per_cycle = max(psf_fraction * peak_residual, threshold)``
+        is the stopping threshold of that model update, where
+        ``peak_residual`` is the plane's peak residual inside the clean mask
+        after the residual update of the same cycle (the peak of the stop
+        test), and
+        ``max_iter_per_cycle_updated = min(max_iter_per_cycle,
+        max_iter_remaining)`` is the iteration limit of that model update (0
+        for a plane the entropy or divergence stop has ended), where
+        ``max_iter_remaining`` is what is left of ``max_iter``.
+    gridder : str, optional
+        Registry name of the gridder (a key of
+        :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
+        ``"anti_alias"`` (the default), convolutional gridding with the
+        anti-aliasing kernel of ``gridding_kernel_params`` (by default the
+        ``least_misfit`` kernel of support 9, oversampling 300 and linear
+        lookup), or ``"direct_fourier_transform"``, which replaces the gridding
+        and the FFTs by the exact direct Fourier transform over the unpadded
+        image, w term included: with the phase
+        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
+        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
+        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
+        so that a source of flux density ``S`` has the value ``n S``. It uses no
+        kernel and no ``fft_padding``. Its cost is proportional to the samples
+        times the image pixels (30 to 40 s per residual update of 451,500
+        samples, four correlations and 160 x 160 pixels on one core), so give
+        it several ``processing_function_threads``; its results do not depend
+        on their number. Its ``VISIBILITY_NORMALIZATION`` and
+        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
+        anti-alias gridder's that sum times the kernel's stencil sums.
+    restoration_output : {"apparent", "primary_beam_corrected", "both"}, default "primary_beam_corrected"
+        Restored products to compute: ``"apparent"``, ``"primary_beam_corrected"``,
+        or ``"both"``. Cube outputs are ``SKY_RESTORED`` and
+        ``SKY_RESTORED_PRIMARY_BEAM_CORRECTED``; continuum outputs are
+        ``SKY_RESTORED_FLAT_NOISE`` and ``SKY_RESTORED_FLAT_SKY``.
+        Cube corrects the model and residual by the channel power primary beam
+        before convolution. MFS divides their Taylor polynomials; MVC divides
+        by its common power primary beam. Corrected pixels below
+        ``primary_beam_limit`` are blanked with NaN. Imaging workflows use this
+        selector only when ``restore=True``.
+    restoring_beam : list of float or None, optional
+        ``None`` restores each plane with its own PSF fit [CASA ``tclean``
+        ``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle
+        in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,
+        ``|pa| <= pi``) restores every plane to that beam as ``tclean`` does
+        since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak
+        target beam, and the residual with the Gaussian that takes the plane's
+        PSF beam to the target, times the ratio of the beam areas, so it is in
+        Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF
+        beam the target does not contain, or that has no PSF fit, keeps its
+        residual unconvolved and unscaled, as ``tclean`` does, and is named in a
+        warning. The continuum imager refuses a target that does not contain its
+        PSF beam, and any target when its PSF fit failed, right after that fit
+        in its first imaging cycle: the residual update has run, but no model
+        update. With primary-beam correction a restore cutoff below 1e-3 is
+        refused (``primary_beam_limit``; in cube imaging that of
+        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
+        the target, the float32 rounding of the residual divided by the primary
+        beam, large near its nulls, would spread over the corrected image. The
+        beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
+        ``tclean``'s ``restoringbeam='common'``, see
+        :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
+
+    gridding_kernel_params : dict, optional
+        The gridding convolution kernel the gridder and degridder use:
+        ``type`` (``"prolate_spheroidal_casa"``, Schwab's rational
+        approximation of the ``m = 6``, ``alpha = 1`` function with its
+        analytic correction, the kernel CASA uses; ``"prolate_spheroidal"``,
+        the generalised prolate spheroidal function of Schwab 1984 with its
+        bandwidth and weight exponent chosen for the image region the
+        ``fft_padding`` keeps; ``"exponential_semicircle"``, the modified
+        exponential of a semicircle of Barnett et al. 2019 and Arras et al.
+        2021 shaped for that region; or
+        ``"least_misfit"``, the table that minimises the map error over that
+        region for the lookup used, after Ye et al. 2020), ``support`` (the
+        odd number of grid points the kernel spans along one axis; 7 for the
+        ``prolate_spheroidal_casa`` kernel, any odd number from 3 for the others),
+        ``oversampling`` (samples of the kernel table per uv cell) and
+        ``interpolation`` (how the gridders read the table at a stencil
+        point: ``"nearest"`` takes the nearest sample, so the lookup error,
+        and with it the floor the imaging cycle converges to, falls as 1 over
+        the oversampling; ``"linear"`` interpolates the two neighbouring
+        samples and the error falls as 1 over its square). Missing keys take
+        the defaults ``{"type": "least_misfit", "support": 9,
+        "oversampling": 300, "interpolation": "linear"}``, the kernel RADPS
+        Memo 13a selects for kernel errors of at most 0.1 sigma at a dynamic
+        range of 1e4 (its table for ``fft_padding`` 1.2 ships with the
+        package, other paddings solve it at run time); ``None`` is all
+        defaults. With the type ``"prolate_spheroidal_casa"`` missing keys
+        take CASA's values instead, so that type alone is CASA's kernel and
+        sampling, ``{"type": "prolate_spheroidal_casa", "support": 7,
+        "oversampling": 100, "interpolation": "nearest"}``, with Schwab's
+        analytic correction. A ``prolate_spheroidal``,
+        ``exponential_semicircle`` or ``least_misfit`` kernel whose image
+        plane correction falls below 1e-6 of its centre value at the edge of
+        the image kept (a support too large for the ``fft_padding``, e.g. 17
+        at 1.05) is refused. The kernel of the
+        former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
+        not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
+        uses no kernel: ``gridding_kernel_params`` must then be ``None``.
     clean_mask : str or None, optional
-        Path to a NumPy ``.npy`` file containing one two-dimensional CLEAN mask.
-        Its shape must equal ``image_params["image_size"]``. Finite values greater
-        than 0.5 select pixels in every continuum residual plane.
+        Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:
+        the path of a NumPy ``.npy`` file for the distributed applications and
+        the bool plane loaded from it
+        (:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values
+        greater than 0.5) for the layers below. It selects the pixels of every
+        residual plane that the model update cleans: in cube imaging in place
+        of the primary-beam mask of ``primary_beam_limit``, in continuum
+        imaging within it. Asp measures the noise of its significance test
+        (``asp_scale_significance``) outside the pixels it cleans. Without
+        ``auto_mask_params``, ``None`` keeps the primary-beam mask.
+    auto_mask_params : dict or None, optional
+        Automatic CLEAN mask (CASA ``usemask='auto-multithresh'``, Kepley et
+        al. 2020, PASP 132, 024505). ``None`` makes no automatic mask; a dict,
+        empty for the defaults, updates the mask of every plane from its
+        residual after every residual update, before the stop test. It is
+        refused together with ``clean_mask``. A mask never loses pixels and
+        holds none outside ``primary_beam_limit``; a plane with an empty mask
+        stops with stop code 7. A plane whose last two model updates did no
+        iteration gets stop code 4 when its mask grows onto pixels above the
+        threshold, and is cleaned again only if another plane keeps the imaging
+        cycles going. Continuum imaging makes the mask from Taylor term zero
+        and applies it to every term. *Differs from CASA*: the clean beam and
+        the largest PSF sidelobe are those of each plane, not of the whole
+        cube; a plane stops updating on its own, from its own
+        ``threshold_per_cycle``, not with its channel or the peak of the cube;
+        ``max_iter = 0`` makes a mask, ``niter=0`` none; and the mask written
+        includes the update after the last model update.
+        Keys, with the default and the CASA name in brackets:
+
+        - ``sidelobe_threshold`` (3.0) [``sidelobethreshold``] : The mask starts
+          from the pixels above this times the largest PSF sidelobe times the
+          peak residual (the sidelobe level) or, when larger,
+          ``noise_threshold`` times the noise.
+        - ``noise_threshold`` (5.0) [``noisethreshold``] : The noise is
+          1.4826 times the median absolute deviation; every threshold is
+          relative to the median of the noise sample.
+        - ``low_noise_threshold`` (1.5) [``lownoisethreshold``] : The mask grows
+          through the pixels above this times the noise or, when larger, the
+          sidelobe level.
+        - ``negative_threshold`` (0.0) [``negativethreshold``] : Above 0, the
+          mask takes the pixels below minus this times the noise or, when
+          lower, minus the sidelobe level.
+        - ``smooth_factor`` (1.0) [``smoothfactor``] : Every part of the mask is
+          smoothed with the clean beam scaled by this.
+        - ``min_beam_fraction`` (0.3) [``minbeamfrac``] : Positive regions
+          smaller than this fraction of the clean beam area are removed before
+          smoothing; 0 keeps them. An unresolved source is removed whatever its
+          signal to noise when ``sidelobe_threshold`` times the largest PSF
+          sidelobe is above exp(-``min_beam_fraction``), and a warning is logged.
+        - ``cut_threshold`` (0.01) [``cutthreshold``] : A smoothed mask is cut
+          at this fraction of its peak, in (0, 1).
+        - ``grow_iterations`` (75) [``growiterations``] : Largest number of
+          binary dilation steps in one update, before smoothing; 0 does not
+          grow it.
+        - ``grow_prune`` (``True``) [``dogrowprune``] : Remove small regions
+          from the grown mask too.
+        - ``min_percent_change`` (-1.0) [``minpercentchange``] : At or above 0,
+          a plane whose threshold is set by the noise stops updating its mask
+          once the ``threshold_per_cycle`` of its model update is the absolute
+          ``threshold`` and the mask then did not change or changed by less
+          than this percentage. Whatever the value, such a plane stops updating
+          when its mask is empty.
+        - ``fast_noise`` (``True``) [``fastnoise``] : Measure the noise on every
+          pixel inside ``primary_beam_limit``. ``False`` measures it outside the
+          mask or, without a mask, on the pixels Chauvenet's criterion leaves.
+    image_sharding : dict, optional
+        Reserved for a future node-task finalization path. Continuum imaging
+        currently raises ``NotImplementedError`` when this is supplied rather
+        than silently discarding the requested layout at finalization.
+    image_chunking : dict, optional
+        Reserved for a future node-task finalization path. Continuum imaging
+        currently raises ``NotImplementedError`` when this is supplied rather
+        than silently discarding the requested layout at finalization.
     weight_memory_mode : {"in_memory", "in_place"}, optional
-        Storage policy for calculated continuum imaging weights. ``"in_memory"``
+        Storage policy for calculated continuum imaging weights.
+        ``"in_memory"``
         returns task-local weights to the driver and embeds them in subsequent
-        graphs. ``"in_place"`` writes each task's weights into the input
-        Processing Set and reloads only the required partition during each major
-        cycle, reducing scheduler and worker memory at the cost of additional
-        disk I/O. This option is intentionally separate from ``memory_mode`` in
-        the initial implementation; the two policies may be unified later.
+        graphs. ``"in_place"`` writes each task's weights into a temporary group
+        in the output image store and reloads only the required partition during
+        each imaging cycle. It is the default because it bounds scheduler and
+        worker memory without modifying the input Processing Set. The temporary
+        group is removed when the run ends, also after an error. A completed cache
+        is copied into the input only when ``write_imaging_weights_to_ps=True``.
+        This option remains separate from ``memory_mode`` for now; the policies
+        may be unified later.
 
-    visibility_memory_mode : {"in_memory", "in_place"}, optional
-        MFS residual-update storage policy for the observed-data visibility grid.
-        ``"in_place"`` reloads the observed visibilities and grids their
-        visibility-domain residual during every residual-update cycle.
-        ``"in_memory"`` retains the globally reduced observed-data Taylor UV
-        grid from the first cycle; later map tasks grid only the predicted-model
-        contribution, and the append node subtracts it from the cached observed
-        grid before the inverse FFT. The setting currently applies only to MFS;
-        MVC requires ``"in_place"``.
+    visibility_memory_mode : {"in_memory", "in_place", "recompute"}, optional
+        Continuum residual-update storage policy for observed visibility grids.
+        ``"in_memory"`` retains the first-cycle grid in driver memory, while
+        ``"in_place"`` stores it temporarily in the image Zarr store. Later
+        cycles grid only the predicted-model contribution and subtract it from
+        the cached observed grid. ``"recompute"`` instead reloads the original
+        observed visibilities and grids their visibility-domain residual every
+        cycle. MFS caches the globally reduced Taylor UV grid; MVC caches each
+        map task's exclusively owned frequency-resolved UV planes.
 
-    widebandpb_memory_mode : {"in_memory", "in_place", "recompute"}, optional
+    wideband_primary_beam_memory_mode : {"in_memory", "in_place", "recompute"}, optional
         MVC-only storage policy for the frequency-dependent primary beam.
         ``"in_place"`` stores it temporarily in the image Zarr store and reads
-        only task-local channels, ``"recompute"`` regenerates the analytic beam
-        inside every later map, and ``"in_memory"`` retains it at the driver but
-        passes each map only its local beam. The setting is ignored for MFS."""
+        only task-local channels. The default ``"recompute"`` regenerates the
+        analytic beam inside every later map, and ``"in_memory"`` retains it at
+        the driver but passes each map only its local beam. The setting is ignored
+        for MFS.
+
+    cycle_acceleration : {"none", "conjugate_gradient", "nesterov_momentum"}, optional
+        How each model update's increment ``z`` enters the model (Müller, Hsieh
+        and Bhatnagar 2026, A&A 706, A77). ``"none"`` adds ``z`` unchanged.
+        ``"conjugate_gradient"`` adds a step along a search direction ``p``
+        that is conjugate to the previous one, with a step length fitted per
+        (time, polarization) plane; ``p`` restarts from ``z`` when the
+        conjugacy coefficient or its denominator is not positive, or when
+        ``<r, p>`` or ``<p, B p>`` is not positive (``r`` the residual, ``B``
+        the deconvolver's PSF model). ``"nesterov_momentum"``
+        adds ``z + mu_j v``, with the momentum ``v = mu_j v_previous + z``, so
+        that the next residual update is made at an extrapolated model. The
+        coefficient ramps up as ``mu_j = min(mu, (j - 1) / (j + 2))``, with
+        ``mu`` the ``momentum_coefficient`` and ``j`` the imaging cycles since
+        the plane's last start or restart, so the first step after a start or
+        restart is the plain ``z``; the paper keeps ``mu`` constant (Alg. 6).
+        ``v`` restarts when ``<r, mu_j v + z>`` is not positive (gradient
+        restart) or when the residual norm has grown after a step with
+        ``mu_j > 0``, and a plane whose residual norm grows a second time after
+        such a step continues with plain increments, with a logged warning.
+        All these sums run over the Taylor terms and pixels of a plane. As
+        ``v`` is updated with the current ``mu_j``, the first increment enters
+        the second step with the weight ``mu_2**2 = 1/16``. With deep MT-MFS
+        model updates on simulated data (``max_iter_per_cycle=-1``,
+        ``psf_sidelobe_factor=0.25``, ``min_psf_fraction=0.01``, ``threshold``
+        1 mJy, ``max_iter`` 100000), momentum reached the ``threshold`` in 5
+        imaging cycles and ``"none"`` in 7, while ``max_iter`` ran out at a
+        residual peak of 0.87 Jy with a constant ``mu = 0.5`` and of 50 mJy
+        with the look-ahead update ``v = mu_(j-1) v_previous + z``. There the
+        second step raised the residual peak from 43 to 44 mJy (``"none"``:
+        16 mJy), the gradient restart fired in the third model update, and the
+        later steps were plain: the ``threshold`` was reached because of that
+        one restart, not because of the ramp itself. In 16 of 19 simulated
+        runs with ``max_iter_per_cycle=-1``, momentum with ``mu_j > 0`` acted
+        in the second model update only. Under both options a plane takes the
+        plain increment when its model update brought its residual below
+        ``threshold`` (within ``threshold_tolerance``), or once
+        ``entropy_stop`` follows the entropy of its residual; with momentum,
+        so does every plane that the stop test of the imaging cycle would stop
+        on that residual, for example one that has used up ``max_iter`` or
+        ``max_cycles``. With ``entropy_stop``, the conjugate
+        gradient can still stop with a higher residual than ``"none"``,
+        because the steps before the entropy is first followed are
+        accelerated (one simulated case: residual peak 2.85 mJy against 2.45
+        mJy; momentum 2.45 mJy). Both
+        options reduce the number of imaging cycles mainly when model updates
+        are shallow (a small ``max_iter_per_cycle``, or a
+        ``threshold_per_cycle`` that stays a large fraction of the peak
+        residual). With the adaptive depth (``max_iter_per_cycle=-1``), with
+        deep model updates, or with a ``threshold`` within the noise, either
+        option can need more imaging cycles or deconvolver iterations than
+        ``"none"``. Measured on simulated data with ``max_iter_per_cycle=-1``,
+        ``psf_sidelobe_factor=1.0``, ``min_psf_fraction=0.05`` and
+        ``max_psf_fraction=0.8``: 11 cases needed 53 imaging cycles in all with
+        ``"none"``, 48 with the conjugate gradient and 55 with momentum. On
+        the data of the component tests with the same settings (``threshold``
+        5 mJy, ``max_iter`` 10000), Högbom needed 6 imaging cycles with
+        ``"none"``, 7 with the conjugate gradient and 5 with momentum, and
+        MT-MFS 4, 8 and 6, with 654, 829 and 488 deconvolver iterations. All
+        these measurements grid with CASA's kernel
+        (``gridding_kernel_params={"type": "prolate_spheroidal_casa"}``).
+        Neither needs an extra residual update; the conjugate gradient keeps
+        three Taylor stacks between cycles and momentum one. Applies to MFS and
+        MVC, Högbom, Asp and MT-MFS. With Asp (one Taylor term), on the data of
+        the component tests with ``max_iter_per_cycle=10`` and CASA's kernel,
+        neither option helped: with ``threshold`` 20 mJy the conjugate
+        gradient took the same 8 imaging cycles as ``"none"`` and momentum left
+        Stokes I at ``max_cycles=12`` (Q reached the threshold), and after 4
+        imaging cycles their residual RMS was 1.81 and 1.70 times that of
+        ``"none"``.
+
+    momentum_coefficient : float, optional
+        Cap ``mu`` of the momentum coefficient
+        ``mu_j = min(mu, (j - 1) / (j + 2))`` in
+        ``cycle_acceleration="nesterov_momentum"``, with ``j`` the imaging
+        cycles since a plane's last start or restart; in ``[0, 1)``. 0 gives
+        the plain imaging cycle. Default 0.5, the constant coefficient of
+        Müller, Hsieh and Bhatnagar (2026), which the ramp reaches at ``j = 4``.
+        A higher cap acts only on planes that run longer without a restart
+        (0.9 at ``j = 28``). On simulated data with shallow MT-MFS model
+        updates, caps of 0.7 and 0.9 needed 18 imaging cycles, 0.5 needed 22
+        and ``"none"`` 33; the paper found models oscillating with constant
+        coefficients of 0.7 to 0.9.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
+
+    input_checked : bool, optional
+        Skip configuration checks already performed by the calling layer.
+        Runtime checks on newly created data always remain active. For graph nodes
+        using an input_params dictionary, its input_checked entry also carries this
+        flag. Set it only for an unchanged configuration in the same imaging mode.
+
+    Notes
+    -----
+    The sky model is a Taylor expansion in frequency with
+    ``image_params["n_taylor_terms"]`` terms (an integer of at least 1) about
+    ``image_params["reference_frequency"]``, one frequency in Hz shared by all
+    frequency chunks. Both are required. ``image_params["frequency_coords"]``
+    defines the image channel centres; selected Processing Set channels are
+    assigned to them by the shared nearest-channel rule. These parameters are
+    checked before anything is written.
+
+    The continuum Högbom adapter uses float32 for its temporary model-update
+    arrays, independently of the gridding/image precision setting.
+
+    XRADIO may normalize the output suffix to ``.img.zarr``. All subsequent
+    allocation, cache access, and output use the path returned by its writer.
+
+    Continuum primary beams are selected once from antenna metadata before
+    frequency partitioning. ``image_params["primary_beam_model"]`` accepts
+    ``"airy"`` (default), the obscured Airy disk that cube imaging uses, or
+    ``"casa_airy"``, the beam of ``tclean``, for comparisons with CASA. The
+    dish and blockage diameters are those of the antennas
+    (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`);
+    explicit dish/blockage lists and ``primary_beam_max_radius_1ghz`` override
+    them. EVLA polynomial beams are not implemented.
+
+    Returns
+    -------
+    dict
+        Final continuum result. Stable entries are:
+
+        ``image``
+            Final in-memory image dataset. Requested products are also written
+            to ``image_store``.
+        ``static_xds``
+            Dataset containing reusable PSF, primary-beam, and beam-fit state.
+        ``model_xds`` and ``model_uv_xds``
+            Accumulated image-domain model and, for MFS, its Fourier-domain
+            prediction state. ``model_uv_xds`` is ``None`` for MVC.
+        ``n_cycles``
+            Number of model-update cycles performed.
+        ``deconvolution`` and ``residual_statistics``
+            Accumulated deconvolution and final residual statistics.
+        ``cycle_control_state``, ``stopcode``, ``stopdesc`` and
+        ``residual_converged``
+            Final cycle control state and convergence result.
+        ``timing_node_tasks``, ``timing_model_update``, ``timing_psf_fit``,
+        ``timing_restore``, ``timing_graphs`` and
+        ``timing_distributed_application``
+            Node, model-update, PSF-fit, restoration, graph, and driver timing
+            records. Optional cache mappings may also be present for the
+            selected memory policies.
+        ``compute_resources``
+            What the graphs ran on, see
+            :func:`astroviper.utils.data_partitioning.get_compute_resources`.
+    """
+    from astroviper.utils.data_partitioning import resolve_processing_function_threads
+
+    processing_function_threads = resolve_processing_function_threads(
+        processing_function_threads, "dask"
+    )
+
+    if resolve_deconvolver_params and deconvolver != "resolve":
+        raise ValueError("resolve_deconvolver_params requires deconvolver=resolve")
+    if deconvolver == "resolve" and cycle_acceleration != "none":
+        raise ValueError("The Resolve posterior requires cycle_acceleration=none")
+    if not input_checked:
+        from astroviper.processing_functions.imaging.config_check import (
+            CONTINUUM_SINGLE_FIELD,
+            check_config,
+        )
+
+        check_config(locals(), mode=CONTINUUM_SINGLE_FIELD, require_complete=True)
+    if exact_residual_stopping:
+        cycle_control_params = {**cycle_control_params, "threshold_tolerance": 0.0}
+
+    from astroviper.utils.io.image_store import check_image_output_destination
+
+    check_image_output_destination(image_store, overwrite=overwrite)
+    # With FITS output the run works in a Zarr store that the FITS files of
+    # the finished image replace, at the path given.
+    fits_store = image_store
+    if output_image_format == "fits":
+        check_image_output_destination(
+            fits_store, overwrite=overwrite, output_image_format="fits"
+        )
+
     import time
 
     import numpy as np
     import toolviper.utils.logger as logger
-    from graphviper.graph_tools.coordinate_utils import (
-        get_disk_chunk_sizes,
-        interpolate_data_coords_onto_parallel_coords,
-        make_parallel_coord,
-    )
-    from xradio.image import make_empty_sky_image, write_image
+    from graphviper.graph_tools.coordinate_utils import get_disk_chunk_sizes
     from xradio.measurement_set import open_processing_set
 
-    from astroviper.processing_functions.imaging.check_imaging_parameters import (
-        check_imaging_weights_params,
+    from astroviper.distributed_applications.imaging.driver_steps import (
+        check_task_inputs,
+        get_data_group_of_tasks,
+        load_clean_mask,
+        log_driver_timing,
+        make_empty_image_xds,
+        make_frequency_parallel_coords,
+        map_tasks_to_input,
+        select_correlations,
+    )
+    from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
+        correlation_variables_to_stokes,
     )
     from astroviper.processing_functions.imaging.utils import (
-        IMAGING_TIMING_PHASES,
-        IMAGING_TIMING_TOTAL_KEY,
-        IterationController,
+        make_cycle_control_state_from_params,
     )
-    from astroviper.utils.data_group_tools import modify_data_groups_xds
-    from astroviper.utils.io import (
-        create_empty_data_variables_on_disk,
-        image_data_groups_for_kept_variables,
+    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
+        correlation_selection,
+        correlations_for_stokes,
     )
-    from astroviper.utils.timing import format_timing_summary
+    from astroviper.utils.data_partitioning import get_compute_resources
+    from astroviper.utils.io.image_store import write_zarr_image_store
+    from astroviper.utils.io.measurement_set_v2 import is_measurement_set_v2
 
     if compressor is None:
-        compressor = Blosc(cname="lz4", clevel=5)
+        compressor = BloscCodec(cname="lz4", clevel=5)
 
-    assert memory_mode == "in_memory", (
-        "Currently only in_memory is supported for memory_mode is implemented."
-    )
-    if weight_memory_mode not in ("in_memory", "in_place"):
-        raise ValueError(
-            "weight_memory_mode must be 'in_memory' or 'in_place'; received "
-            f"{weight_memory_mode!r}."
-        )
-    if visibility_memory_mode not in ("in_memory", "in_place"):
-        raise ValueError(
-            "visibility_memory_mode must be 'in_memory' or 'in_place'; received "
-            f"{visibility_memory_mode!r}."
-        )
-    if widebandpb_memory_mode not in ("in_memory", "in_place", "recompute"):
-        raise ValueError(
-            "widebandpb_memory_mode must be 'in_memory', 'in_place', or "
-            f"'recompute'; received {widebandpb_memory_mode!r}."
-        )
-    if weight_memory_mode == "in_place" and skunk_works:
-        raise NotImplementedError(
-            "weight_memory_mode='in_place' is not yet supported with skunk_works=True."
-        )
-
-    # Sharded output is written by the concurrent direct-blob (skunk_works) writer;
-    # the standard write path cannot safely write partial shards concurrently, so
-    # creating sharded arrays without it would corrupt the output. Fail fast rather
-    # than silently create sharded arrays a non-concurrent writer will clobber.
-    if output_shard_channels is not None and not skunk_works:
-        raise ValueError(
-            "output_shard_channels requires skunk_works=True (sharded output is "
-            "written by the concurrent direct-blob writer)."
-        )
-
-    # Validate specmode
-    specmode = str(specmode).lower()
-    if specmode not in ("mfs", "mvc"):
-        raise ValueError(
-            f"specmode must be either 'mfs' or 'mvc'; received {specmode!r}."
-        )
-    if specmode == "mvc" and visibility_memory_mode != "in_place":
-        raise ValueError(
-            "visibility_memory_mode='in_memory' is currently supported only "
-            "for specmode='mfs'."
-        )
-
-    # Work with an application-local copy: continuum setup may augment the
-    # image parameters with metadata derived from the Processing Set.
+    # Validation ran at the entry boundary. Preserve the supplied configuration
+    # while selecting the execution path and loading the actual CLEAN mask.
     image_params = dict(image_params)
+    clean_mask_array = load_clean_mask(clean_mask, image_params["image_size"])
 
-    clean_mask_array = _load_continuum_clean_mask(
-        clean_mask,
-        image_params["image_size"],
+    from astroviper.processing_functions.imaging.config_check.common import (
+        CONTINUUM_SINGLE_FIELD,
+        imaging_weighting_scope,
     )
 
-    # Validate once at the application boundary so every graph sees the same
-    # normalized scope. The checker defaults the scope to local and maps a
-    # requested global natural-weight calculation to its equivalent local path.
-    imaging_weights_params = dict(imaging_weights_params)
-    if not check_imaging_weights_params(imaging_weights_params):
-        raise ValueError("Invalid imaging_weights_params.")
+    weighting = imaging_weights_params.get("weighting", "natural")
+    # Resolve execution separately from the supplied configuration: natural
+    # weighting always takes the local path and never builds density graphs.
+    weighting_scope = imaging_weighting_scope(imaging_weights_params)
 
-    # not implemented by now
-    # if specmode == "mvc" and deconvolver != "mtmfs":
-    #    raise ValueError(
-    #        "specmode='mvc' requires deconvolver='mtmfs'."
-    #    )
-
-    # When restoring, the restored sky must be created on disk and written, so
-    # ensure it is in the keep list (without mutating the caller's list).
-    if restore and "sky_restored" not in image_data_variables_keep:
-        image_data_variables_keep = list(image_data_variables_keep) + ["sky_restored"]
-    if deconvolver.lower() == "resolve":
-        image_data_variables_keep = list(image_data_variables_keep)
-        for posterior_product in ("sky_posterior_mean", "sky_posterior_std"):
-            if posterior_product not in image_data_variables_keep:
-                image_data_variables_keep.append(posterior_product)
+    if deconvolver == "resolve":
+        image_data_variables_keep = list(
+            dict.fromkeys(
+                [*image_data_variables_keep, "sky_posterior_mean", "sky_posterior_std"]
+            )
+        )
+    image_data_variables_keep = _kept_continuum_image_variables(
+        image_data_variables_keep,
+        image_params,
+        restore,
+        restoration_output,
+        restoring_beam,
+    )
 
     # Every driver step is timed into ``timing_distributed_application``; the
     # individual per-step timing log messages are replaced by the formatted
@@ -2706,129 +3269,20 @@ def image_continuum_single_field(
     timing_distributed_application = {}
     application_start = time.time()
 
-    # Create an empty image on disk with the correct coordinates and dimensions.
-    start = time.time()
-    img_xds = make_empty_sky_image(
-        phase_center=image_params["phase_direction"],
-        image_size=image_params["image_size"],
-        cell_size=image_params["cell_size"],
-        frequency_coords=image_params["frequency_coords"],
-        pol_coords=image_params["polarization_coords"],
-        time_coords=image_params["time_coords"],
-        spectral_reference=image_params.get("spectral_reference", "lsrk"),
-        do_sky_coords=False,
-    )
-    timing_distributed_application["T_make_empty_image_xds"] = time.time() - start
-
-    # Register the image data groups for the kept variables so the on-disk
-    # store carries the same group layout the node tasks build in memory
-    # (make_empty_sky_image only stamps an empty "base" placeholder, which is
-    # dropped here in favor of the real groups).
-    img_xds.attrs.get("data_groups", {}).pop("base", None)
-    for data_group_name, data_group in image_data_groups_for_kept_variables(
-        image_data_variables_keep
-    ).items():
-        modify_data_groups_xds(
-            img_xds,
-            data_group_out_name=data_group_name,
-            data_group_out=data_group,
-            description="Created by the image_cube_single_field driver; "
-            "populated by its node tasks.",
-        )
-
-    start = time.time()
-    write_image(img_xds, imagename=image_store, out_format="zarr", overwrite=overwrite)
-    timing_distributed_application["T_write_empty_image"] = time.time() - start
-
-    # Determine number of chunks
-    start = time.time()
-    n_chunks = int(
-        calculate_number_of_chunks_for_continuum_imaging(
-            img_xds, single_precision_image, n_chunks, thread_info
-        )
+    from astroviper.processing_functions.imaging.config_check.param_check_driver_workflow import (
+        check_input_storage,
     )
 
-    # Make Parallel Coords
-    parallel_coords = {}
-    parallel_coords["frequency"] = make_parallel_coord(
-        coord=img_xds.frequency, n_chunks=n_chunks
-    )
-    logger.info(
-        "Number of frequency chunks ... : "
-        + str(len(parallel_coords["frequency"]["data_chunks"]))
-    )
-    timing_distributed_application["T_determine_chunks_and_parallel_coords"] = (
-        time.time() - start
+    check_input_storage(
+        locals(), input_is_msv2=is_measurement_set_v2(ps_store), allow_msv2=False
     )
 
-    # Add nan images (these will be overwritten with the actual image data but this ensures the coordinates and dtypes are correct and allows for lazy writing of the data)
-    # create_empty_data_varable_on_disk(zarr_store, dv_names, dims, shape, chunk, variable_dtype, compressor)
-    start = time.time()
-    create_empty_data_variables_on_disk(
-        image_store,
-        image_data_variables_keep,
-        shape_dict=img_xds.sizes,
-        parallel_coords=parallel_coords,
-        compressor=compressor,
-        double_precision=not single_precision_image,
-        data_variable_definitions="imaging",
-        shard_channels=output_shard_channels,
+    # The residual update grids in the instrument basis and the model update
+    # deconvolves in Stokes, so the requested Stokes planes fix the correlations
+    # that are loaded and gridded. Checked here, before anything is created.
+    correlation_coords = correlations_for_stokes(
+        image_params["polarization_coords"], instrument_polarization_basis
     )
-    timing_distributed_application["T_create_empty_data_variables"] = (
-        time.time() - start
-    )
-
-    zarr_meta = {}
-
-    input_params = {}
-    input_params["image_params"] = image_params
-    input_params["imaging_weights_params"] = imaging_weights_params
-    input_params["zarr_meta"] = zarr_meta
-    input_params["to_disk"] = True
-    input_params["polarization"] = img_xds.polarization.data
-    input_params["time"] = [0]
-    input_params["compressor"] = compressor
-    input_params["image_store"] = image_store
-    input_params["input_data_store"] = ps_store
-    input_params["processing_set_data_group_name"] = processing_set_data_group_name
-    input_params["image_data_variables_keep"] = image_data_variables_keep
-    input_params["memory_mode"] = memory_mode
-    input_params["weight_memory_mode"] = weight_memory_mode
-    input_params["visibility_memory_mode"] = visibility_memory_mode
-    input_params["widebandpb_memory_mode"] = widebandpb_memory_mode
-    input_params["cache_directory"] = cache_directory
-    input_params["write_visibility_model_to_ps"] = write_visibility_model_to_ps
-    input_params["write_imaging_weights_to_ps"] = write_imaging_weights_to_ps
-    input_params["clear_cache"] = clear_cache
-    input_params["processing_function_threads"] = processing_function_threads
-    input_params["iteration_control_params"] = iteration_control_params
-    input_params["gridder"] = gridder
-    input_params["is_n_iter_0"] = True
-    input_params["deconvolver"] = deconvolver
-    input_params["pbcor"] = bool(pbcor)
-    input_params["pblimit"] = float(pblimit)
-    input_params["exact_residual_stopping"] = bool(exact_residual_stopping)
-    input_params["clean_mask"] = clean_mask_array
-    input_params["specmode"] = specmode
-    input_params["instrument_polarization_basis"] = instrument_polarization_basis
-    input_params["single_precision_image"] = single_precision_image
-    input_params["fft_backend"] = fft_backend
-    input_params["restore"] = restore
-    input_params["skunk_works"] = skunk_works
-    input_params["output_shard_channels"] = output_shard_channels
-    input_params["task_time_kill_switch_seconds"] = task_time_kill_switch_seconds
-
-    controller = IterationController(
-        niter=iteration_control_params["niter"],
-        nmajor=iteration_control_params["nmajor"],
-        threshold=iteration_control_params["threshold"],
-        gain=iteration_control_params["gain"],
-        cyclefactor=iteration_control_params["cyclefactor"],
-        minpsffraction=iteration_control_params["minpsffraction"],
-        maxpsffraction=iteration_control_params["maxpsffraction"],
-        cycleniter=iteration_control_params["cycleniter"],
-    )
-
     start = time.time()
     ps_xdt = open_processing_set(ps_store, scan_intents=scan_intents)
     timing_distributed_application["T_open_processing_set"] = time.time() - start
@@ -2839,56 +3293,199 @@ def image_continuum_single_field(
             f"{scan_intents!r}. Check the available scan intents before imaging."
         )
 
-    if "list_dish_diameters" not in image_params:
-        antenna_xds = ps_xdt.xr_ps.get_combined_antenna_xds()
-        diameter_name = "ANTENNA_DISH_DIAMETER"
-
-        if diameter_name not in antenna_xds:
-            raise KeyError(
-                "Continuum primary-beam construction requires antenna dish "
-                f"diameters, but {diameter_name!r} is absent from antenna metadata."
-            )
-
-        dish_diameters = np.asarray(
-            antenna_xds[diameter_name].values,
-            dtype=np.float64,
+    # Every measurement set must hold the needed correlations; checked here,
+    # before anything is written. The index positions of the needed
+    # correlations are added to the data selection of every task below.
+    correlation_selections = {
+        ms_name: correlation_selection(
+            ms_xdt.polarization.values, correlation_coords, ms_name
         )
-        dish_diameters = np.unique(dish_diameters[np.isfinite(dish_diameters)])
+        for ms_name, ms_xdt in ps_xdt.items()
+    }
 
-        if dish_diameters.size != 1:
-            raise NotImplementedError(
-                "Single-field continuum primary-beam construction currently "
-                "requires one common antenna dish diameter; received "
-                f"{dish_diameters.tolist()}."
+    # Infer and validate the beam once from the full metadata before output
+    # creation. Reuse the resolved copy for every frequency task and cycle.
+    from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
+        resolve_continuum_primary_beam,
+    )
+
+    resolved_image_params = resolve_continuum_primary_beam(
+        image_params,
+        ps_xdt.xr_ps.get_combined_antenna_xds(),
+    )
+
+    # Create an empty image on disk with the correct coordinates and dimensions.
+    img_xds = make_empty_image_xds(
+        image_params,
+        image_data_variables_keep,
+        "image_continuum_single_field",
+        timing_distributed_application,
+        spectral_reference=image_params.get("spectral_reference", "lsrk"),
+    )
+
+    # Determine the mapping parallelism. Continuum imaging maps only over
+    # frequency, matching the cube driver's public dictionary interface.
+    start = time.time()
+    n_frequency_chunks = int(
+        calculate_number_of_chunks_for_continuum_imaging(
+            img_xds,
+            single_precision_image,
+            None
+            if n_mapping_parallelism is None
+            else n_mapping_parallelism["frequency"],
+            thread_info,
+            n_taylor_terms=image_params["n_taylor_terms"],
+            n_correlations=len(correlation_coords),
+            fft_padding=image_params["fft_padding"],
+        )
+    )
+
+    # Make Parallel Coords
+    parallel_coords, frequency_boundaries = make_frequency_parallel_coords(
+        img_xds, n_frequency_chunks
+    )
+    timing_distributed_application["T_determine_chunks_and_parallel_coords"] = (
+        time.time() - start
+    )
+
+    # Build the graph selection with the same nearest-channel coordinate mapping
+    # used by cube imaging, then validate it before writing the image store.
+    node_task_data_mapping = map_tasks_to_input(
+        parallel_coords,
+        ps_xdt,
+        img_xds,
+        frequency_boundaries,
+        timing_distributed_application,
+    )
+
+    spectral_diagnostics = check_task_inputs(
+        node_task_data_mapping,
+        ps_xdt,
+        locals(),
+        image_params=image_params,
+        mode=CONTINUUM_SINGLE_FIELD,
+        timing=timing_distributed_application,
+    )
+    img_xds.attrs["input_validation"] = {"spectral_design": spectral_diagnostics}
+
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
+    )
+
+    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
+    kept = kept_caches(
+        imager.caches,
+        {
+            "visibility_memory_mode": visibility_memory_mode,
+            "wideband_primary_beam_memory_mode": wideband_primary_beam_memory_mode,
+        },
+    )
+
+    start = time.time()
+    image_store = write_zarr_image_store(img_xds, image_store, overwrite=overwrite)
+    timing_distributed_application["T_write_empty_image"] = time.time() - start
+
+    # Every continuum graph is computed with Dask.
+    start = time.time()
+    compute_resources = get_compute_resources("dask", processing_function_threads)
+    timing_distributed_application["T_get_compute_resources"] = time.time() - start
+
+    input_params = {}
+    input_params["image_params"] = image_params
+    input_params["imaging_weights_params"] = imaging_weights_params
+    input_params["image_store"] = image_store
+    input_params["input_data_store"] = ps_store
+    input_params["input_checked"] = True
+    input_params["processing_set_data_group_name"] = processing_set_data_group_name
+    input_params["image_data_variables_keep"] = image_data_variables_keep
+    input_params["memory_mode"] = memory_mode
+    input_params["weight_memory_mode"] = weight_memory_mode
+    input_params["visibility_memory_mode"] = visibility_memory_mode
+    input_params["wideband_primary_beam_memory_mode"] = (
+        wideband_primary_beam_memory_mode
+    )
+    input_params["processing_function_threads"] = processing_function_threads
+    input_params["cycle_control_params"] = cycle_control_params
+    input_params["gridder"] = gridder
+    input_params["gridding_kernel_params"] = gridding_kernel_params
+    input_params["is_first_cycle"] = True
+    input_params["deconvolver"] = deconvolver
+    input_params["restoration_output"] = restoration_output
+    input_params["restoring_beam"] = (
+        None if restoring_beam is None else [float(value) for value in restoring_beam]
+    )
+    input_params["primary_beam_limit"] = float(primary_beam_limit)
+    # The options that only this imager reads.
+    imager_params = {
+        name: value
+        for name, value in (
+            ("mvc_model_update_approximation", mvc_model_update_approximation),
+        )
+        if name in imager.own_params
+    }
+    input_params["imager"] = imager.name
+    input_params["imager_params"] = imager_params
+    input_params["instrument_polarization_basis"] = instrument_polarization_basis
+    input_params["single_precision_image"] = single_precision_image
+    input_params["fft_backend"] = fft_backend
+    input_params["kernels"] = kernels
+    input_params["restore"] = restore
+    input_params["make_primary_beam_taylor"] = bool(restore)
+    input_params["io_engine"] = io_engine
+    input_params["task_time_kill_switch_seconds"] = task_time_kill_switch_seconds
+    input_params["spectral_diagnostics"] = spectral_diagnostics
+
+    input_params["calculate_auto_sensitivity"] = cycle_control_params.get(
+        "max_cycles"
+    ) == "auto" and np.any(np.asarray(cycle_control_params.get("threshold", 0.0)) <= 0)
+
+    cycle_control_state = make_cycle_control_state_from_params(cycle_control_params)
+
+    image_params = resolved_image_params
+    input_params["image_params"] = image_params
+
+    import copy
+
+    from astroviper.processing_functions.imaging.config_check.param_check_driver_workflow import (
+        check_configuration_consistency,
+    )
+
+    validated_stage_config = copy.deepcopy(
+        {
+            name: input_params[name]
+            for name in (
+                "image_params",
+                "imaging_weights_params",
+                "cycle_control_params",
+                "deconvolver",
+                "single_precision_image",
+                "imager",
             )
-
-        image_params["list_dish_diameters"] = dish_diameters.tolist()
+        }
+    )
 
     # Node-task loaders need the resolved role->variable mapping. In addition to
     # supporting the direct-Zarr path, this lets cached-grid MFS cycles omit the
     # observed correlated-data variable from ordinary eager loads.
-    first_ms = next(iter(ps_xdt.values()))
-    input_params["data_group"] = first_ms.ds.attrs["data_groups"][
-        processing_set_data_group_name
-    ]
-
-    start = time.time()
-    node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
-        parallel_coords, ps_xdt
+    input_params["data_group"] = get_data_group_of_tasks(
+        node_task_data_mapping, ps_xdt, processing_set_data_group_name
     )
-    node_task_data_mapping = _apply_exact_frequency_selection_to_continuum_mapping(
-        node_task_data_mapping,
-        ps_xdt,
-    )
-    timing_distributed_application["T_interpolate_data_coords"] = time.time() - start
 
-    if specmode == "mvc" and widebandpb_memory_mode == "in_place":
+    # Load only the correlations that are needed: their index positions are
+    # added to the selection of every measurement set that holds more (or
+    # differently ordered) correlations, for the weight and the imaging
+    # graphs alike. A set that holds exactly the needed ones keeps its
+    # selection unchanged.
+    select_correlations(node_task_data_mapping, correlation_selections)
+
+    if kept.get("wideband_primary_beam") == "in_place":
         start = time.time()
         _create_wideband_primary_beam_cache_store(
             image_store,
             img_xds,
             image_params["frequency_coords"],
-            instrument_polarization_basis,
+            correlation_coords,
             single_precision_image,
             compressor,
         )
@@ -2896,639 +3493,588 @@ def image_continuum_single_field(
             time.time() - start
         )
 
-    original_weight_data_groups = None
+    if kept.get("mfs_visibility_grid") == "in_place":
+        start = time.time()
+        _create_mfs_visibility_grid_cache_store(
+            image_store,
+            img_xds,
+            image_params,
+            correlation_coords,
+            single_precision_image,
+            compressor,
+        )
+        timing_distributed_application["T_create_in_place_visibility_cache"] = (
+            time.time() - start
+        )
+
+    if kept.get("mvc_visibility_grid") == "in_place":
+        start = time.time()
+        _create_mvc_visibility_grid_cache_store(
+            image_store,
+            img_xds,
+            image_params,
+            image_params["frequency_coords"],
+            correlation_coords,
+            single_precision_image,
+            compressor,
+        )
+        timing_distributed_application["T_create_in_place_visibility_cache"] = (
+            time.time() - start
+        )
+
+    _warn_on_registered_imaging_weights(ps_xdt, processing_set_data_group_name)
+
     weight_cache_is_active = False
     if weight_memory_mode == "in_place":
         start = time.time()
-        original_weight_data_groups = _create_continuum_weight_cache_store(
+        _create_continuum_weight_cache_store(
             ps_xdt,
             ps_store,
+            image_store,
             processing_set_data_group_name,
-        )
-        # Cache creation removes any retained/private weight registration from
-        # the live data group. Refresh the loader mapping captured above so the
-        # first local-weighting graph recomputes weights instead of reading the
-        # newly reset NaN cache.
-        input_params["data_group"] = copy.deepcopy(
-            first_ms.ds.attrs["data_groups"][processing_set_data_group_name]
+            compressor,
         )
         timing_distributed_application["T_create_in_place_weight_cache"] = (
             time.time() - start
         )
 
-    # Auto-detect native on-disk chunk sizes if not supplied by the caller.
-    if disk_chunk_sizes == "Auto":
-        disk_chunk_sizes = get_disk_chunk_sizes(ps_xdt, parallel_coords)
-        logger.info("Auto-detected disk chunk sizes: " + str(disk_chunk_sizes))
-    elif isinstance(disk_chunk_sizes, str):
-        # If disk_chunk_sizes is a string but not "Auto", treat as None
-        disk_chunk_sizes = None
+    # The temporary disk-backed weights are removed however the run ends.
+    # The input Processing Set is touched only after a successful run and only
+    # when write_imaging_weights_to_ps=True.
+    try:
+        # Auto-detect native on-disk chunk sizes if not supplied by the caller.
+        if disk_chunk_sizes == "Auto":
+            disk_chunk_sizes = get_disk_chunk_sizes(ps_xdt, parallel_coords)
+            logger.info("Auto-detected disk chunk sizes: " + str(disk_chunk_sizes))
 
-    # frequency_coords is not used by node tasks (they use task_coords["frequency"]["data"])
-    # so remove it to avoid embedding the full frequency axis in every task in the graph.
-    input_params["image_params"] = {
-        k: v for k, v in image_params.items() if k != "frequency_coords"
-    }
+        input_params["image_params"] = image_params
 
-    # Sharded output: dispatch the tasks in shard-interleaved "waves" (each wave
-    # touches every shard file once) so the concurrently running tasks write to
-    # all shard files -- and hence all Lustre OSTs -- instead of piling onto the
-    # few shards that consecutive task_ids share. Derived from the on-disk shard
-    # layout of the first kept variable, for any combination of sharded dims.
-    task_priorities = None
-    if skunk_works and output_shard_channels:
-        from astroviper.node_tasks.imaging.utils import compute_shard_task_priorities
+        task_priorities = None
 
-        task_priorities = compute_shard_task_priorities(
-            image_store, image_data_variables_keep[0], node_task_data_mapping
-        )
+        # =============================================================
+        # Distributed imaging-cycle loop
+        # =============================================================
 
-    # =============================================================
-    # Distributed major/minor-cycle loop
-    # =============================================================
+        # These timing entries accumulate over all imaging cycles
+        timing_distributed_application["T_create_map_reduce_append_graph"] = 0.0
 
-    # These timing entries accumulate over all major cycles
-    timing_distributed_application["T_create_map_reduce_append_graph"] = 0.0
+        timing_distributed_application["T_generate_dask_graph"] = 0.0
 
-    timing_distributed_application["T_generate_dask_graph"] = 0.0
+        timing_distributed_application["T_compute_dask_graph"] = 0.0
 
-    timing_distributed_application["T_compute_dask_graph"] = 0.0
+        # State carried between independently computed distributed graphs.
+        is_first_cycle = True
+        static_xds = None
+        restoration_xds = None
+        model_xds = None
+        model_uv_xds = None
+        cycle_acceleration_state_xds = None
+        observed_visibility_grid_xds = None
+        observed_visibility_grid_mapping = None
+        append_worker = _resolve_append_worker() if deconvolver == "resolve" else None
+        last_cycle_return_dict = None
+        posterior = None
+        exact_history = []
+        n_cycles = 0
+        timing_graphs = []
 
-    # State carried between independently computed distributed graphs.
-    is_n_iter_0 = True
-    static_xds = None
-    model_xds = None
-    model_uv_xds = None
-    observed_visibility_grid_xds = None
-    last_minor_return_dict = None
-    resolve_posterior_xds = None
-    exact_residual_history = []
-    n_major_cycles = 0
-    timing_graphs = []
-    resolve_append_worker = (
-        _select_dask_append_worker()
-        if deconvolver.lower() == "resolve" and compute_backend == "dask"
-        else None
-    )
+        # =============================================================
+        # Prepare imaging weights once before entering the imaging-cycle loop.
+        # =============================================================
 
-    # =============================================================
-    # Prepare imaging weights once before entering the major loop
-    # =============================================================
+        weight_preparation_input_params = {
+            "input_checked": True,
+            "image_params": input_params["image_params"],
+            "imaging_weights_params": imaging_weights_params,
+            "input_data_store": ps_store,
+            "processing_set_data_group_name": (processing_set_data_group_name),
+            "instrument_polarization_basis": (instrument_polarization_basis),
+            "processing_function_threads": (processing_function_threads),
+            "weight_memory_mode": weight_memory_mode,
+            "image_store": image_store,
+            "data_group": input_params["data_group"],
+            "io_engine": io_engine,
+            "kernels": kernels,
+        }
 
-    weight_preparation_input_params = {
-        "image_params": input_params["image_params"],
-        "imaging_weights_params": imaging_weights_params,
-        "input_data_store": ps_store,
-        "processing_set_data_group_name": (processing_set_data_group_name),
-        "instrument_polarization_basis": (instrument_polarization_basis),
-        "processing_function_threads": (processing_function_threads),
-        "weight_memory_mode": weight_memory_mode,
-    }
-
-    if skunk_works:
-        # The preparation node shown above currently uses the standard loader.
-        # Either leave skunk_works unsupported for this stage or extend the node
-        # with the same direct-Zarr loading branch as the residual node.
-        logger.warning(
-            "Imaging-weight preparation currently uses the standard "
-            "processing-set loader even though skunk_works=True."
-        )
-
-    weighting = imaging_weights_params["weighting"].lower()
-    weighting_scope = imaging_weights_params["weighting_scope"].lower()
-
-    if weighting in ("natural", "briggs", "briggs_abs", "uniform"):
-        if weighting_scope == "global":
-            if weighting not in ("briggs", "uniform"):
-                raise ValueError(
-                    "Global weighting scope currently supports only Briggs "
-                    "and uniform weighting; received "
-                    f"{imaging_weights_params['weighting']!r}."
+        if weighting in ("natural", "briggs", "briggs_abs", "uniform"):
+            if weighting_scope == "global":
+                (
+                    weight_return_dict,
+                    weight_graph_timings,
+                ) = prepare_continuum_imaging_weights_global(
+                    ps_xdt=ps_xdt,
+                    node_task_data_mapping=node_task_data_mapping,
+                    input_params=weight_preparation_input_params,
+                    disk_chunk_sizes=disk_chunk_sizes,
+                    processing_set_data_group_name=(processing_set_data_group_name),
+                    monitor_resources_seconds=monitor_resources_seconds,
+                    task_priorities=task_priorities,
+                    reduce_mode=reduce_mode,
+                    reduce_n_batch=reduce_n_batch,
                 )
-            (
-                weight_return_dict,
-                weight_graph_timings,
-            ) = prepare_continuum_imaging_weights_global(
+                if weight_memory_mode == "in_place":
+                    weight_return_dict["weight_cache_mapping"] = None
+                    weight_cache_is_active = True
+            else:
+                # Local weights are calculated inside every first-imaging-cycle map
+                # task, returned as a cache, and reattached in later cycles.
+                weight_return_dict = {"weight_cache_mapping": None}
+                weight_graph_timings = {}
+
+        accumulate_graph_timings(
+            timing_distributed_application,
+            weight_graph_timings,
+        )
+        timing_graphs.extend(weight_return_dict.pop("timing_graphs", []))
+
+        weight_cache_mapping = weight_return_dict["weight_cache_mapping"]
+        pb_cache_mapping = None
+
+        # ---------------------------------------------------------
+        # Main loop
+        # ---------------------------------------------------------
+
+        # Model-update stopping is provisional. The next residual graph verifies
+        # it and its append either continues cleaning or finalizes that residual.
+        while True:
+            n_cycles += 1
+
+            logger.debug(f"Starting continuum imaging cycle {n_cycles}.")
+
+            # ---------------------------------------------------------
+            # Configure the distributed residual/imaging-cycle map tasks.
+            # ---------------------------------------------------------
+            cycle_input_params = dict(input_params)
+
+            cycle_input_params["is_first_cycle"] = is_first_cycle
+
+            # Prepared once before the imaging-cycle loop. In-memory weights
+            # are attached task by task below so GraphViper does not deep-copy
+            # the complete all-task cache into every map-node parameter dict.
+            cycle_input_params["weight_cache_is_active"] = weight_cache_is_active
+
+            if not is_first_cycle:
+                _check_cycle_inputs(
+                    model_xds, model_uv_xds, static_xds, imager, n_cycles
+                )
+
+                # The model the map tasks predict from, as the imager names it.
+                cycle_input_params[imager.map_task_model] = {
+                    "model_xds": model_xds,
+                    "model_uv_xds": model_uv_xds,
+                }[imager.map_task_model]
+
+            # During the first imaging cycle the PSF and residual Taylor products
+            # are reduced. Later cycles only produce new residual products; the
+            # static PSF/PB products are supplied by
+            # continuum_cycle_append_node.
+            reduce_input_params = {
+                "imager": imager.name,
+                "additive_variables": imager.additive_variables(
+                    gridder, is_first_cycle, restore, imager_params
+                ),
+            }
+
+            # ---------------------------------------------------------
+            # Configure the global continuum model-update append node.
+            # ---------------------------------------------------------
+            append_input_params = {
+                "resolve_deconvolver_params": resolve_deconvolver_params or {},
+                "exact_residual_stopping": exact_residual_stopping,
+                "deconvolver_state": (last_cycle_return_dict or {}).get(
+                    "deconvolver_state"
+                ),
+                "input_checked": True,
+                "cycle_control_params": cycle_control_params,
+                "deconvolver": deconvolver,
+                "processing_function_threads": processing_function_threads,
+                "is_first_cycle": is_first_cycle,
+                "cycle_control_state": cycle_control_state,
+                "image_data_group_in_name": "residual",
+                "image_data_group_out_name": "model",
+                "image_params": image_params,
+                "gridding_kernel_params": gridding_kernel_params,
+                "gridder": gridder,
+                "image_data_variables_keep": image_data_variables_keep,
+                "fft_backend": fft_backend,
+                "single_precision_image": single_precision_image,
+                "instrument_polarization_basis": instrument_polarization_basis,
+                "imager": imager.name,
+                "imager_params": imager_params,
+                "visibility_memory_mode": visibility_memory_mode,
+                "image_store": image_store,
+                "primary_beam_limit": primary_beam_limit,
+                "make_primary_beam_taylor": bool(restore),
+                "clean_mask": clean_mask_array,
+                "auto_mask_params": auto_mask_params,
+                "spectral_diagnostics": spectral_diagnostics,
+                "restore": restore,
+                "restoration_output": restoration_output,
+                "restoring_beam": input_params["restoring_beam"],
+                "cycle_acceleration": cycle_acceleration,
+                "momentum_coefficient": momentum_coefficient,
+                "kernels": kernels,
+            }
+
+            check_configuration_consistency(validated_stage_config, cycle_input_params)
+            check_configuration_consistency(
+                validated_stage_config,
+                append_input_params,
+                names=(
+                    "image_params",
+                    "cycle_control_params",
+                    "deconvolver",
+                    "single_precision_image",
+                    "imager",
+                ),
+            )
+
+            # Static products from the first cycle are required in later cycles.
+            # This holds static quantities such as PSF and PB
+            if not is_first_cycle:
+                append_input_params["hessian_cache"] = last_cycle_return_dict.get(
+                    "hessian_cache"
+                )
+                append_input_params["static_xds"] = static_xds
+                append_input_params["model_xds"] = model_xds
+                append_input_params["model_uv_xds"] = model_uv_xds
+                append_input_params["cycle_acceleration_state_xds"] = (
+                    cycle_acceleration_state_xds
+                )
+                append_input_params["deconvolution"] = last_cycle_return_dict[
+                    "deconvolution"
+                ]
+                append_input_params["auto_mask_state"] = last_cycle_return_dict[
+                    "auto_mask_state"
+                ]
+                if kept.get("mfs_visibility_grid") == "in_memory":
+                    if observed_visibility_grid_xds is None:
+                        raise RuntimeError(
+                            "No cached observed-data MFS grid is available for "
+                            f"imaging cycle {n_cycles}."
+                        )
+                    append_input_params["observed_visibility_grid_xds"] = (
+                        observed_visibility_grid_xds
+                    )
+
+            # ---------------------------------------------------------
+            # Execute one imaging cycle followed by one model update.
+            # ---------------------------------------------------------
+
+            # The append node completes this imaging cycle after the reduction.
+            cycle_node_task_data_mapping = node_task_data_mapping
+            if weight_cache_mapping is not None:
+                cycle_node_task_data_mapping = mapping_with_task_caches(
+                    cycle_node_task_data_mapping,
+                    weight_cache_mapping,
+                    "imaging_weights",
+                )
+            if not is_first_cycle and kept.get("wideband_primary_beam") == "in_memory":
+                cycle_node_task_data_mapping = mapping_with_task_caches(
+                    cycle_node_task_data_mapping,
+                    pb_cache_mapping,
+                    "wideband_primary_beam",
+                )
+            if not is_first_cycle and kept.get("mvc_visibility_grid") == "in_memory":
+                cycle_node_task_data_mapping = mapping_with_task_caches(
+                    cycle_node_task_data_mapping,
+                    observed_visibility_grid_mapping,
+                    "mvc_visibility_grid",
+                )
+
+            cycle_return_dict, graph_timings = compute_continuum_graph(
                 ps_xdt=ps_xdt,
-                node_task_data_mapping=node_task_data_mapping,
-                input_params=weight_preparation_input_params,
+                node_task_data_mapping=cycle_node_task_data_mapping,
+                cycle_input_params=cycle_input_params,
+                reduce_input_params=reduce_input_params,
                 disk_chunk_sizes=disk_chunk_sizes,
-                processing_set_data_group_name=(processing_set_data_group_name),
+                processing_set_data_group_name=processing_set_data_group_name,
                 monitor_resources_seconds=monitor_resources_seconds,
                 task_priorities=task_priorities,
                 reduce_mode=reduce_mode,
                 reduce_n_batch=reduce_n_batch,
+                append_node=node_tasks.imaging.continuum_cycle_append_node,
+                append_worker=append_worker,
+                append_input_params=append_input_params,
             )
-            if weight_memory_mode == "in_place":
-                start = time.time()
-                _activate_continuum_weight_cache(
-                    ps_xdt,
-                    ps_store,
-                    processing_set_data_group_name,
+
+            _record_cycle_graph_timing(
+                cycle_return_dict,
+                graph_timings,
+                n_cycles,
+                timing_distributed_application,
+                timing_graphs,
+            )
+
+            # Get current status for bookkeeping
+            last_cycle_return_dict = cycle_return_dict
+            if exact_residual_stopping:
+                from astroviper.processing_functions.imaging.utils.imaging_dict import (
+                    Key,
                 )
-                timing_distributed_application["T_activate_in_place_weight_cache"] = (
-                    time.time() - start
+
+                i_plane = list(image_params["polarization_coords"]).index("I")
+                fields = cycle_return_dict["residual_statistics"][Key(0, i_plane, 0)]
+                exact_history.append(
+                    {
+                        "major_cycle": n_cycles,
+                        "peak_residual": float(fields["peakres"][-1]),
+                        "mask_pixels": int(fields["masksum"][-1]),
+                        "minor_cycle_executed": not cycle_return_dict[
+                            "residual_converged"
+                        ],
+                    }
                 )
-                weight_return_dict["weight_cache_mapping"] = None
+            if (
+                deconvolver == "resolve"
+                and "SKY_POSTERIOR_STD" in cycle_return_dict["image"]
+            ):
+                posterior = cycle_return_dict["image"][
+                    ["SKY_POSTERIOR_MEAN", "SKY_POSTERIOR_STD"]
+                ]
+            cycle_control_state = cycle_return_dict["cycle_control_state"]
+
+            # ---------------------------------------------------------
+            # Capture append-prepared state for the next cycle.
+            # ---------------------------------------------------------
+            if is_first_cycle:
+                if "static_xds" not in cycle_return_dict:
+                    raise KeyError(
+                        "The first continuum append node did not return 'static_xds'."
+                    )
+
+                # PSF, PB and PSF sidelobe level are computed only in cycle one.
+                static_xds = cycle_return_dict.pop("static_xds")
+                restoration_xds = cycle_return_dict.pop("restoration_xds", None)
+
+                if kept.get("mfs_visibility_grid") == "in_memory":
+                    observed_visibility_grid_xds = cycle_return_dict.get(
+                        "observed_visibility_grid_xds"
+                    )
+                    if observed_visibility_grid_xds is None:
+                        raise RuntimeError(
+                            "The first MFS cycle did not return its globally reduced "
+                            "observed-data visibility-grid cache."
+                        )
+
+                if kept.get("mvc_visibility_grid") == "in_memory":
+                    observed_visibility_grid_mapping = cycle_return_dict.get(
+                        "observed_visibility_grid_mapping"
+                    )
+                    if observed_visibility_grid_mapping is None:
+                        raise RuntimeError(
+                            "The first MVC cycle did not return its task-local "
+                            "observed visibility-grid caches."
+                        )
+                    expected_task_ids = {
+                        int(task_id) for task_id in node_task_data_mapping
+                    }
+                    actual_task_ids = {
+                        int(task_id) for task_id in observed_visibility_grid_mapping
+                    }
+                    if actual_task_ids != expected_task_ids:
+                        raise RuntimeError(
+                            "The first MVC cycle returned an incomplete observed "
+                            "visibility-grid cache: "
+                            f"expected={sorted(expected_task_ids)}, "
+                            f"received={sorted(actual_task_ids)}."
+                        )
+
+            model_xds, model_uv_xds, cycle_acceleration_state_xds = (
+                _check_appended_model_state(
+                    cycle_return_dict,
+                    cycle_acceleration,
+                    cycle_acceleration_state_xds,
+                    imager,
+                )
+            )
+
+            # Locally calculated weights either return to the driver or become
+            # visible through the Processing Set after the first graph completes.
+            if (
+                is_first_cycle
+                and weight_memory_mode == "in_memory"
+                and weight_cache_mapping is None
+            ):
+                weight_cache_mapping = cycle_return_dict.get("weight_cache_mapping")
+
+                if weight_cache_mapping is None:
+                    raise RuntimeError(
+                        "The first imaging cycle did not return the locally calculated "
+                        "imaging-weight cache."
+                    )
+
+                expected_task_ids = {int(task_id) for task_id in node_task_data_mapping}
+                actual_task_ids = {int(task_id) for task_id in weight_cache_mapping}
+
+                if actual_task_ids != expected_task_ids:
+                    raise RuntimeError(
+                        "The first imaging cycle returned an incomplete imaging-weight "
+                        "cache: "
+                        f"expected={sorted(expected_task_ids)}, "
+                        f"received={sorted(actual_task_ids)}."
+                    )
+
+            if (
+                is_first_cycle
+                and weight_memory_mode == "in_place"
+                and not weight_cache_is_active
+            ):
                 weight_cache_is_active = True
-        else:
-            # Local weights are calculated inside every first-major-cycle map
-            # task, returned as a cache, and reattached in later cycles.
-            weight_return_dict = {"weight_cache_mapping": None}
-            weight_graph_timings = {}
 
-    else:
-        raise ValueError(
-            "Unsupported imaging weighting scheme "
-            f"{imaging_weights_params['weighting']!r}."
-        )
-
-    _accumulate_graph_timings(
-        timing_distributed_application,
-        weight_graph_timings,
-    )
-    timing_graphs.extend(weight_return_dict.pop("timing_graphs", []))
-
-    weight_cache_mapping = weight_return_dict["weight_cache_mapping"]
-    pb_cache_mapping = None
-
-    # ---------------------------------------------------------
-    # Main loop
-    # ---------------------------------------------------------
-
-    # The IterationController is updated inside the append node. A nonzero
-    # major stop code means that the CLEAN loop has converged or reached one
-    # of its configured limits.
-    while controller.stopcode.major == 0:
-        n_major_cycles += 1
-
-        logger.debug(f"Starting continuum major cycle {n_major_cycles}.")
-
-        # ---------------------------------------------------------
-        # Configure the distributed residual/major-cycle map tasks.
-        # ---------------------------------------------------------
-        cycle_input_params = dict(input_params)
-
-        cycle_input_params["is_n_iter_0"] = is_n_iter_0
-        cycle_input_params["restore"] = False
-
-        # Prepared once before the major-cycle loop.
-        cycle_input_params["weight_cache_mapping"] = weight_cache_mapping
-
-        if not is_n_iter_0:
-            if model_xds is None:
-                raise RuntimeError(
-                    "No accumulated continuum model is available for "
-                    f"major cycle {n_major_cycles}."
-                )
-
-            if specmode == "mfs" and model_uv_xds is None:
-                raise RuntimeError("No Fourier-domain MFS model is available.")
-
-            if static_xds is None:
-                raise RuntimeError(
-                    "No static continuum products are available for "
-                    f"major cycle {n_major_cycles}."
-                )
-
-            cycle_input_params["model_uv_xds"] = model_uv_xds
-            cycle_input_params["static_xds"] = static_xds
-
-            if specmode == "mvc":
-                cycle_input_params["model_xds"] = model_xds
-
-        # During the first major cycle the PSF and residual Taylor products
-        # are reduced. Later cycles only produce new residual products; the
-        # static PSF/PB products are supplied by continuum_append_node.
-        if specmode == "mfs":
-            if is_n_iter_0:
-                reduce_input_params = {"specmode": "mfs"}
-            else:
-                reduce_input_params = {
-                    "specmode": "mfs",
-                    "additive_variables": (
-                        "VISIBILITY",
-                        "VISIBILITY_NORMALIZATION",
-                    ),
-                }
-        else:
-            if is_n_iter_0:
-                reduce_input_params = {
-                    "specmode": "mvc",
-                    "additive_variables": (
-                        "MVC_RESIDUAL_TAYLOR_NUMERATOR",
-                        "MVC_RESIDUAL_WEIGHT_SUM",
-                        "MVC_PSF_TAYLOR_NUMERATOR",
-                        "MVC_PSF_WEIGHT_SUM",
-                        "MVC_PRIMARY_BEAM_WEIGHTED_SUM",
-                    ),
-                }
-            else:
-                reduce_input_params = {
-                    "specmode": "mvc",
-                    "additive_variables": (
-                        "MVC_RESIDUAL_TAYLOR_NUMERATOR",
-                        "MVC_RESIDUAL_WEIGHT_SUM",
-                    ),
-                }
-
-        # ---------------------------------------------------------
-        # Configure the global continuum minor-cycle append node.
-        # ---------------------------------------------------------
-        append_input_params = {
-            "iteration_control_params": iteration_control_params,
-            "deconvolver": deconvolver,
-            "processing_function_threads": processing_function_threads,
-            "is_n_iter_0": is_n_iter_0,
-            "controller": controller,
-            "image_data_group_in_name": "residual",
-            "image_data_group_out_name": "model",
-            "image_params": image_params,
-            "image_data_variables_keep": image_data_variables_keep,
-            "fft_backend": fft_backend,
-            "single_precision_image": single_precision_image,
-            "instrument_polarization_basis": instrument_polarization_basis,
-            "specmode": specmode,
-            "visibility_memory_mode": visibility_memory_mode,
-            "pblimit": pblimit,
-            "exact_residual_stopping": bool(exact_residual_stopping),
-            "clean_mask": clean_mask_array,
-            "resolve_deconvolver_params": resolve_deconvolver_params or {},
-        }
-
-        # In later major loops, a static_xds should be present
-        # This holds static quantities such as PSF and PB
-        if not is_n_iter_0:
-            append_input_params["static_xds"] = static_xds
-            append_input_params["model_xds"] = model_xds
-            append_input_params["deconvolution"] = last_minor_return_dict[
-                "deconvolution"
-            ]
-            append_input_params["deconvolver_state"] = last_minor_return_dict.get(
-                "deconvolver_state"
-            )
-            if visibility_memory_mode == "in_memory":
-                if observed_visibility_grid_xds is None:
+            # Store frequency-dependent primary beam in the cache if running as mvc
+            if is_first_cycle and kept.get("wideband_primary_beam") == "in_memory":
+                pb_cache_mapping = cycle_return_dict.get("pb_cache_mapping")
+                if pb_cache_mapping is None:
                     raise RuntimeError(
-                        "No cached observed-data MFS grid is available for "
-                        f"major cycle {n_major_cycles}."
+                        "The first MVC imaging cycle did not return "
+                        "the frequency-dependent PB cache."
                     )
-                append_input_params["observed_visibility_grid_xds"] = (
-                    observed_visibility_grid_xds
+                expected_task_ids = {int(task_id) for task_id in node_task_data_mapping}
+                actual_task_ids = {int(task_id) for task_id in pb_cache_mapping}
+                if actual_task_ids != expected_task_ids:
+                    raise RuntimeError(
+                        "The first MVC imaging cycle returned an incomplete primary-beam "
+                        "cache: "
+                        f"expected={sorted(expected_task_ids)}, "
+                        f"received={sorted(actual_task_ids)}."
+                    )
+
+            is_first_cycle = False
+            if cycle_return_dict["residual_converged"]:
+                # Verification does not constitute a model update or consume a cycle.
+                n_cycles -= 1
+                final_return_dict = cycle_return_dict
+                logger.debug(
+                    "Continuum stopped after refreshed residual verification: "
+                    f"{cycle_return_dict['stopdesc']}"
                 )
+                break
 
-        # ---------------------------------------------------------
-        # Execute one major cycle followed by one minor cycle.
-        # ---------------------------------------------------------
-
-        # Call the graph with continuum_minor_cycle_node
-        cycle_node_task_data_mapping = node_task_data_mapping
-        if (
-            specmode == "mvc"
-            and not is_n_iter_0
-            and widebandpb_memory_mode == "in_memory"
-        ):
-            cycle_node_task_data_mapping = _mapping_with_task_primary_beams(
-                node_task_data_mapping,
-                pb_cache_mapping,
-            )
-
-        cycle_return_dict, graph_timings = compute_continuum_graph(
-            ps_xdt=ps_xdt,
-            node_task_data_mapping=cycle_node_task_data_mapping,
-            cycle_input_params=cycle_input_params,
-            reduce_input_params=reduce_input_params,
-            disk_chunk_sizes=disk_chunk_sizes,
-            processing_set_data_group_name=processing_set_data_group_name,
-            monitor_resources_seconds=monitor_resources_seconds,
-            task_priorities=task_priorities,
-            reduce_mode=reduce_mode,
-            reduce_n_batch=reduce_n_batch,
-            append_node=node_tasks.imaging.continuum_minor_cycle_node,
-            append_input_params=append_input_params,
-            append_worker=resolve_append_worker,
-        )
-
-        # Gather timing information while retaining this graph's task stream.
-        _accumulate_graph_timings(
+        _finalize_continuum_image(
+            final_return_dict,
+            model_xds,
+            static_xds,
+            restoration_xds,
+            image_params,
+            imager,
+            deconvolver,
+            restore,
+            restoration_output,
+            input_params["restoring_beam"],
+            primary_beam_limit,
+            processing_function_threads,
+            fft_backend,
             timing_distributed_application,
-            graph_timings,
+            timing_graphs,
+            kernels=kernels,
         )
-        record = _graph_timing_record(
-            f"major loop {n_major_cycles} (residual + minor cycle)",
-            cycle_return_dict,
-            graph_timings,
-        )
-        if record is not None:
-            timing_graphs.append(record)
 
-        # Get current status for bookkeeping
-        last_minor_return_dict = cycle_return_dict
-        controller = cycle_return_dict["controller"]
-        if cycle_return_dict.get("exact_residual_peak") is not None:
-            exact_residual_history.append(
-                {
-                    "major_cycle": n_major_cycles,
-                    "peak_residual": float(cycle_return_dict["exact_residual_peak"]),
-                    "mask_pixels": int(cycle_return_dict["exact_residual_mask_sum"]),
-                    "minor_cycle_executed": bool(
-                        cycle_return_dict.get("minor_cycle_executed", True)
-                    ),
-                }
-            )
+        # =============================================================
+        # Assemble the final application result
+        # =============================================================
 
-        # ---------------------------------------------------------
-        # Capture append-prepared state for the next cycle.
-        # ---------------------------------------------------------
-        if is_n_iter_0:
-            if "static_xds" not in cycle_return_dict:
-                raise KeyError(
-                    "The first continuum append node did not return 'static_xds'."
-                )
-
-            # Static holding quantities that are only computed in the first major loop
-            # PSF, PB, PSF sidelobe level ...
-            static_xds = cycle_return_dict["static_xds"]
-
-            if visibility_memory_mode == "in_memory":
-                observed_visibility_grid_xds = cycle_return_dict.get(
-                    "observed_visibility_grid_xds"
-                )
-                if observed_visibility_grid_xds is None:
-                    raise RuntimeError(
-                        "The first MFS cycle did not return its globally reduced "
-                        "observed-data visibility-grid cache."
-                    )
-
-        if "model_xds" not in cycle_return_dict:
-            raise KeyError(
-                "The continuum append node did not return accumulated "
-                "'model_xds' state."
-            )
-        if "model_uv_xds" not in cycle_return_dict:
-            raise KeyError(
-                "The continuum append node did not return 'model_uv_xds' state."
-            )
-
-        model_xds = cycle_return_dict["model_xds"]
-        model_uv_xds = cycle_return_dict["model_uv_xds"]
-
-        if deconvolver.lower() == "resolve" and cycle_return_dict.get(
-            "minor_cycle_executed", True
-        ):
-            posterior_names = [
-                name
-                for name in ("SKY_POSTERIOR_MEAN", "SKY_POSTERIOR_STD")
-                if name in cycle_return_dict["image"]
+        return_dict = final_return_dict
+        if posterior is not None:
+            return_dict["image"].update(posterior)
+            return_dict["image"].attrs["resolve_deconvolution"] = posterior.attrs[
+                "resolve_deconvolution"
             ]
-            if posterior_names:
-                resolve_posterior_xds = cycle_return_dict["image"][
-                    posterior_names
-                ].copy(deep=True)
-                resolve_posterior_xds.attrs = copy.deepcopy(
-                    cycle_return_dict["image"].attrs
-                )
-
-        if specmode == "mfs" and model_uv_xds is None:
-            raise RuntimeError(
-                "The MFS append node did not prepare the Fourier-domain model."
+        if exact_history:
+            peak = exact_history[-1]["peak_residual"]
+            threshold = cycle_control_params.get("threshold", 0.0)
+            return_dict["exact_residual_history"] = exact_history
+            threshold = float(
+                np.broadcast_to(threshold, (len(image_params["polarization_coords"]),))[
+                    i_plane
+                ]
             )
-        if specmode == "mvc" and model_uv_xds is not None:
-            raise RuntimeError("The MVC append node returned unexpected MFS UV state.")
+            metadata = {
+                "enabled": True,
+                "criterion": "absolute peak of the refreshed Taylor-zero Stokes I residual",
+                "threshold": threshold,
+                "peak_residual": peak,
+                "mask_pixels": exact_history[-1]["mask_pixels"],
+                "pblimit": primary_beam_limit,
+                "threshold_reached": threshold > 0 and peak <= threshold,
+            }
+            return_dict["exact_residual_stopping"] = metadata
+            return_dict["image"].attrs["exact_residual_stopping"] = metadata
 
-        # Locally calculated weights either return to the driver or become
-        # visible through the Processing Set after the first graph completes.
-        if (
-            is_n_iter_0
-            and weight_memory_mode == "in_memory"
-            and weight_cache_mapping is None
-        ):
-            weight_cache_mapping = cycle_return_dict.get("weight_cache_mapping")
+        # Finalization has already installed an independent accumulated model
+        # and optional restored products; avoid another full model-sized copy.
 
-            if weight_cache_mapping is None:
-                raise RuntimeError(
-                    "The first major cycle did not return the locally calculated "
-                    "imaging-weight cache."
-                )
+        # Final append retains cumulative deconvolution history and reports the
+        # stop code from the refreshed residual, without a fictitious model update.
 
-            expected_task_ids = {int(task_id) for task_id in node_task_data_mapping}
-            actual_task_ids = {int(task_id) for task_id in weight_cache_mapping}
+        return_dict["static_xds"] = static_xds
+        return_dict["n_cycles"] = n_cycles
+        return_dict["compute_resources"] = compute_resources
 
-            if actual_task_ids != expected_task_ids:
-                raise RuntimeError(
-                    "The first major cycle returned an incomplete imaging-weight "
-                    "cache: "
-                    f"expected={sorted(expected_task_ids)}, "
-                    f"received={sorted(actual_task_ids)}."
-                )
-
-        if (
-            is_n_iter_0
-            and weight_memory_mode == "in_place"
-            and not weight_cache_is_active
-        ):
-            start = time.time()
-            _activate_continuum_weight_cache(
+        # The initial on-disk arrays are cube-shaped NaN placeholders.  Continuum
+        # finalization instead produces Taylor-term products, so replace the store
+        # with the finalized dataset and let its real dimensions define the schema.
+        start = time.time()
+        # The kept uv grids and normalizations, in the correlation basis in
+        # memory, are written in the Stokes basis of the image.
+        output_image = correlation_variables_to_stokes(
+            _continuum_image_for_disk(
+                return_dict["image"],
+                image_data_variables_keep,
+            ),
+            correlation_coords,
+        )
+        output_image.attrs.setdefault("input_validation", {})["spectral_design"] = (
+            spectral_diagnostics
+        )
+        # So are they in the image returned.
+        return_dict["image"] = correlation_variables_to_stokes(
+            return_dict["image"], correlation_coords
+        )
+        return_dict["image"].attrs.setdefault("input_validation", {})[
+            "spectral_design"
+        ] = copy.deepcopy(spectral_diagnostics)
+        return_dict["input_validation"] = copy.deepcopy(
+            output_image.attrs["input_validation"]
+        )
+        if write_imaging_weights_to_ps:
+            persist_start = time.time()
+            _persist_continuum_weight_cache_to_processing_set(
                 ps_xdt,
                 ps_store,
+                image_store,
                 processing_set_data_group_name,
             )
-            timing_distributed_application["T_activate_in_place_weight_cache"] = (
+            timing_distributed_application["T_persist_imaging_weights"] = (
+                time.time() - persist_start
+            )
+        for cache_name, memory_mode in kept.items():
+            if memory_mode == "in_place":
+                remove_cache_group(image_store, cache_name)
+        _write_continuum_image(
+            output_image,
+            image_store,
+            fits_store,
+            output_image_format,
+            image_data_variables_keep,
+            single_precision_image,
+            ps_xdt,
+            img_xds,
+            input_params["restoring_beam"],
+            compressor,
+            start,
+            timing_distributed_application,
+        )
+    finally:
+        if weight_memory_mode == "in_place" and os.path.isdir(
+            os.path.join(image_store, CONTINUUM_WEIGHT_CACHE_GROUP)
+        ):
+            start = time.time()
+            remove_cache_group(image_store, "imaging_weights")
+            timing_distributed_application["T_remove_in_place_weight_cache"] = (
                 time.time() - start
             )
-            weight_cache_is_active = True
-
-        # Store frequency-dependent primary beam in the cache if running as mvc
-        if specmode == "mvc" and is_n_iter_0 and widebandpb_memory_mode == "in_memory":
-            pb_cache_mapping = cycle_return_dict.get("pb_cache_mapping")
-            if pb_cache_mapping is None:
-                raise RuntimeError(
-                    "The first MVC major cycle did not return "
-                    "the frequency-dependent PB cache."
-                )
-            expected_task_ids = {int(task_id) for task_id in node_task_data_mapping}
-            actual_task_ids = {int(task_id) for task_id in pb_cache_mapping}
-            if actual_task_ids != expected_task_ids:
-                raise RuntimeError(
-                    "The first MVC major cycle returned an incomplete primary-beam "
-                    "cache: "
-                    f"expected={sorted(expected_task_ids)}, "
-                    f"received={sorted(actual_task_ids)}."
-                )
-
-        # Update global iteration control information and break loop if converged
-        is_n_iter_0 = False
-
-        stopcode = cycle_return_dict["stopcode"]
-        stopdesc = cycle_return_dict["stopdesc"]
-
-        if stopcode.major != 0:
-            logger.debug(
-                "Continuum major/minor-cycle loop stopped after "
-                f"{n_major_cycles} major cycles: {stopdesc}"
-            )
-            break
-
-    if last_minor_return_dict is None:
-        raise RuntimeError(
-            "The continuum major/minor-cycle loop completed without "
-            "executing a minor cycle."
-        )
-
-    # =============================================================
-    # Final major cycle: recompute residual and restore
-    # =============================================================
-
-    if specmode == "mfs":
-        assert model_uv_xds is not None
-
-    assert model_xds is not None
-
-    final_input_params = dict(input_params)
-
-    final_input_params["is_n_iter_0"] = False
-    final_input_params["restore"] = True
-    final_input_params["model_xds"] = model_xds
-    final_input_params["static_xds"] = static_xds
-    final_input_params["specmode"] = specmode
-    final_input_params["pblimit"] = float(pblimit)
-    if deconvolver.lower() == "resolve" and resolve_posterior_xds is not None:
-        final_input_params["resolve_posterior_xds"] = resolve_posterior_xds
-
-    final_input_params["weight_cache_mapping"] = weight_cache_mapping
-
-    if visibility_memory_mode == "in_memory":
-        if observed_visibility_grid_xds is None:
-            raise RuntimeError(
-                "The final MFS residual update requires the cached observed-data "
-                "visibility grid."
-            )
-        final_input_params["observed_visibility_grid_xds"] = (
-            observed_visibility_grid_xds
-        )
-
-    if specmode == "mfs":
-        final_input_params["model_uv_xds"] = model_uv_xds
-    else:
-        final_input_params["model_uv_xds"] = None
-
-    if specmode == "mfs":
-        final_reduce_input_params = {
-            "specmode": "mfs",
-            "additive_variables": (
-                "VISIBILITY",
-                "VISIBILITY_NORMALIZATION",
-            ),
-        }
-    else:
-        final_reduce_input_params = {
-            "specmode": "mvc",
-            "additive_variables": (
-                "MVC_RESIDUAL_TAYLOR_NUMERATOR",
-                "MVC_RESIDUAL_WEIGHT_SUM",
-            ),
-        }
-
-    # Call the graph with continuum_finalize_node
-    final_node_task_data_mapping = node_task_data_mapping
-    if specmode == "mvc" and widebandpb_memory_mode == "in_memory":
-        final_node_task_data_mapping = _mapping_with_task_primary_beams(
-            node_task_data_mapping,
-            pb_cache_mapping,
-        )
-
-    final_return_dict, graph_timings = compute_continuum_graph(
-        ps_xdt=ps_xdt,
-        node_task_data_mapping=final_node_task_data_mapping,
-        cycle_input_params=final_input_params,
-        reduce_input_params=final_reduce_input_params,
-        disk_chunk_sizes=disk_chunk_sizes,
-        processing_set_data_group_name=processing_set_data_group_name,
-        monitor_resources_seconds=monitor_resources_seconds,
-        task_priorities=task_priorities,
-        reduce_mode=reduce_mode,
-        reduce_n_batch=reduce_n_batch,
-        append_node=node_tasks.imaging.continuum_finalize_node,
-        append_input_params=final_input_params,
-    )
-
-    # Gather timing information while retaining the final graph's task stream.
-    _accumulate_graph_timings(
-        timing_distributed_application,
-        graph_timings,
-    )
-    record = _graph_timing_record(
-        "final residual + restoration",
-        final_return_dict,
-        graph_timings,
-    )
-    if record is not None:
-        timing_graphs.append(record)
-
-    # =============================================================
-    # Assemble the final application result
-    # =============================================================
-
-    return_dict = final_return_dict
-
-    # The final major-cycle graph computes the final residual/restored image,
-    # while the accumulated model comes from all preceding minor cycles.
-    return_dict["image"]["SKY_MODEL"] = model_xds["SKY_MODEL"].copy(deep=True)
-
-    # Convergence and deconvolution state come from the last minor cycle,
-    # because the final graph contains no model-update append node.
-    for key in (
-        "controller",
-        "deconvolution",
-        "stopcode",
-        "stopdesc",
-        "is_n_iter_0",
-        "deconvolver_state",
-        "timing_model_update",
-    ):
-        return_dict[key] = last_minor_return_dict[key]
-
-    return_dict["static_xds"] = static_xds
-    return_dict["n_major_cycles"] = n_major_cycles
-    if exact_residual_stopping:
-        final_exact = return_dict["image"].attrs.get("exact_residual_stopping", {})
-        return_dict["exact_residual_history"] = exact_residual_history
-        return_dict["exact_residual_stopping"] = copy.deepcopy(final_exact)
-
-    # The initial on-disk arrays are cube-shaped NaN placeholders.  Continuum
-    # finalization instead produces Taylor-term products, so replace the store
-    # with the finalized dataset and let its real dimensions define the schema.
-    start = time.time()
-    output_image = _continuum_image_for_disk(
-        return_dict["image"],
-        image_data_variables_keep,
-        pbcor=pbcor,
-    )
-    if specmode == "mvc" and widebandpb_memory_mode == "in_place":
-        _remove_wideband_primary_beam_cache(image_store)
-    write_image(
-        output_image,
-        imagename=image_store,
-        out_format="zarr",
-        overwrite=True,
-    )
-    timing_distributed_application["T_write_final_image"] = time.time() - start
-
-    # Consolidate metadata
-    start = time.time()
-    zarr.consolidate_metadata(image_store)
-    timing_distributed_application["T_consolidate_metadata"] = time.time() - start
-
-    if weight_memory_mode == "in_place" and not write_imaging_weights_to_ps:
-        start = time.time()
-        _remove_continuum_weight_cache(
-            ps_xdt,
-            ps_store,
-            original_weight_data_groups,
-        )
-        timing_distributed_application["T_remove_in_place_weight_cache"] = (
-            time.time() - start
-        )
 
     timing_distributed_application["T_total"] = time.time() - application_start
 
@@ -3539,34 +4085,495 @@ def image_continuum_single_field(
     return_dict["timing_graphs"] = timing_graphs
 
     # Driver-level ("distributed application") timing breakdown.
-    logger.info(
-        format_timing_summary(
-            timing_distributed_application,
-            DISTRIBUTED_APPLICATION_TIMING_PHASES,
-            total_key=DISTRIBUTED_APPLICATION_TIMING_TOTAL_KEY,
-            title="AstroVIPER distributed-application timing (driver, seconds)",
-            total_label="TOTAL (driver wall time)",
-        )
+    log_driver_timing(
+        timing_distributed_application,
+        DISTRIBUTED_APPLICATION_TIMING_PHASES,
+        DISTRIBUTED_APPLICATION_TIMING_TOTAL_KEY,
     )
 
-    # Per-node-task timing summarized across all frequency chunks: the mean of
-    # each timing column over all chunks, then the max (the slowest chunk).
-    timing_node_tasks = return_dict["timing_node_tasks"]
-    logger.info(
-        format_timing_summary(
-            timing_node_tasks.mean(numeric_only=True).to_dict(),
-            IMAGING_TIMING_PHASES,
-            total_key=IMAGING_TIMING_TOTAL_KEY,
-            title="AstroVIPER node-task timing: MEAN over frequency chunks (seconds)",
-        )
-    )
-    logger.info(
-        format_timing_summary(
-            timing_node_tasks.max(numeric_only=True).to_dict(),
-            IMAGING_TIMING_PHASES,
-            total_key=IMAGING_TIMING_TOTAL_KEY,
-            title="AstroVIPER node-task timing: MAX over frequency chunks (seconds)",
-        )
-    )
+    _log_continuum_task_timing(timing_graphs, return_dict)
 
     return return_dict
+
+
+def _kept_continuum_image_variables(
+    image_data_variables_keep, image_params, restore, restoration_output, restoring_beam
+):
+    """The image variables the continuum driver keeps: those asked for, and
+    the spectral and restored products of a restore.
+
+    Parameters
+    ----------
+    image_data_variables_keep : list of str
+        The variables asked for; not modified.
+    image_params : dict
+        The image parameters; ``n_taylor_terms`` is read only with a restore.
+    restore : bool
+        Whether the run restores.
+    restoration_output : {"apparent", "primary_beam_corrected", "both"}
+        The restored images of a restore.
+    restoring_beam : list of float or None
+        The restoring beam of a restore.
+
+    Returns
+    -------
+    list of str
+        ``image_data_variables_keep`` itself without a restore; with a restore,
+        a new list of its variables followed by the added ones.
+    """
+    # When restoring, ensure the derived spectral products are written without
+    # retaining the intermediate apparent restored Taylor image.
+    if restore:
+        n_taylor_terms = image_params["n_taylor_terms"]
+        spectral_products = ("alpha", "alpha_error") if n_taylor_terms >= 2 else ()
+        if n_taylor_terms >= 3:
+            spectral_products += ("beta",)
+        image_data_variables_keep = list(image_data_variables_keep) + [
+            product
+            for product in spectral_products
+            if product not in image_data_variables_keep
+        ]
+    if restore:
+        restored_products = {
+            "apparent": ("sky_restored_flat_noise",),
+            "primary_beam_corrected": ("sky_restored_flat_sky",),
+            "both": ("sky_restored_flat_noise", "sky_restored_flat_sky"),
+        }[restoration_output]
+        # A restore records the beam it applied, a restore to a target beside
+        # the PSF beam.
+        restored_products += ("beam_fit_params_sky_restored",)
+        if restoring_beam is not None:
+            restored_products += ("beam_fit_params_point_spread_function",)
+        image_data_variables_keep = list(image_data_variables_keep) + [
+            key for key in restored_products if key not in image_data_variables_keep
+        ]
+    return image_data_variables_keep
+
+
+def _warn_on_registered_imaging_weights(ps_xdt, processing_set_data_group_name):
+    """Warn when the data group of a measurement set registers imaging
+    weights, which the run does not use.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree
+        The processing set.
+    processing_set_data_group_name : str
+        The data group of the measurement sets that the run images.
+    """
+    import toolviper.utils.logger as logger
+
+    # Imaging weights already registered in the data group (kept or left
+    # behind by an earlier run, or written by another tool) are not used.
+    registered_weight_names = set()
+    for ms_xdt in ps_xdt.values():
+        data_group = ms_xdt.dataset.attrs["data_groups"].get(
+            processing_set_data_group_name, {}
+        )
+        if "weight_imaging" in data_group:
+            registered_weight_names.add(data_group["weight_imaging"])
+    if registered_weight_names:
+        logger.warning(
+            f"Data group {processing_set_data_group_name!r} registers the imaging "
+            f"weights {sorted(registered_weight_names)}. They are not used: this "
+            "run calculates its own imaging weights from imaging_weights_params."
+        )
+
+
+def _check_cycle_inputs(model_xds, model_uv_xds, static_xds, imager, n_cycles):
+    """Refuse an imaging cycle after the first when the state that the earlier
+    cycles returned is missing.
+
+    Parameters
+    ----------
+    model_xds : xarray.Dataset or None
+        The accumulated model.
+    model_uv_xds : xarray.Dataset or None
+        The Fourier-domain model, which MFS needs.
+    static_xds : xarray.Dataset or None
+        The static products of the first imaging cycle.
+    imager : type
+        The continuum imager of the run (a class of
+        :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`).
+    n_cycles : int
+        The number of the imaging cycle.
+
+    Raises
+    ------
+    RuntimeError
+        When the accumulated model, the Fourier-domain model of MFS or the
+        static products are missing.
+    """
+    if model_xds is None:
+        raise RuntimeError(
+            f"No accumulated continuum model is available for imaging cycle {n_cycles}."
+        )
+
+    if imager.map_task_model == "model_uv_xds" and model_uv_xds is None:
+        raise RuntimeError("No Fourier-domain MFS model is available.")
+
+    if static_xds is None:
+        raise RuntimeError(
+            f"No static continuum products are available for imaging cycle {n_cycles}."
+        )
+
+
+def _record_cycle_graph_timing(
+    cycle_return_dict, graph_timings, n_cycles, timing, timing_graphs
+):
+    """Add the timing of an imaging cycle's graph to the driver's timing and
+    append the graph's timing record.
+
+    ``timing`` and ``timing_graphs`` are updated in place.
+
+    Parameters
+    ----------
+    cycle_return_dict : dict
+        The result of the graph; ``residual_converged`` marks the final
+        residual graph.
+    graph_timings : dict
+        The timing of the graph.
+    n_cycles : int
+        The number of the imaging cycle.
+    timing : dict
+        The driver's timing; the graph's timing is added.
+    timing_graphs : list of dict
+        The timing records of the graphs; the graph's record is appended.
+    """
+    # Gather timing information while retaining this graph's task stream.
+    accumulate_graph_timings(
+        timing,
+        graph_timings,
+    )
+    is_final_graph = bool(cycle_return_dict["residual_converged"])
+    if is_final_graph:
+        graph_stage = "final residual"
+    else:
+        graph_stage = f"imaging cycle {n_cycles} (residual + model update)"
+    record = graph_timing_record(
+        graph_stage,
+        cycle_return_dict,
+        graph_timings,
+        stage_kind="final" if is_final_graph else "imaging_cycle",
+        includes_restoration=False,
+    )
+    if record is not None:
+        timing_graphs.append(record)
+
+
+def _check_appended_model_state(
+    cycle_return_dict, cycle_acceleration, cycle_acceleration_state_xds, imager
+):
+    """Check the model state that the append node of an imaging cycle
+    returned; with Nesterov momentum, warn when momentum switched off on
+    further planes.
+
+    Parameters
+    ----------
+    cycle_return_dict : dict
+        The result of the imaging cycle's graph.
+    cycle_acceleration : {"none", "conjugate_gradient", "nesterov_momentum"}
+        The cycle acceleration.
+    cycle_acceleration_state_xds : xarray.Dataset or None
+        The cycle-acceleration state of the previous imaging cycle.
+    imager : type
+        The continuum imager of the run (a class of
+        :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`).
+
+    Returns
+    -------
+    model_xds : xarray.Dataset or None
+        The accumulated model.
+    model_uv_xds : xarray.Dataset or None
+        The Fourier-domain model of MFS.
+    cycle_acceleration_state_xds : xarray.Dataset or None
+        The cycle-acceleration state of this imaging cycle.
+
+    Raises
+    ------
+    KeyError
+        When the result holds no ``model_xds`` or no ``model_uv_xds``.
+    RuntimeError
+        When MFS returns no Fourier-domain model, or MVC returns one.
+    """
+    if "model_xds" not in cycle_return_dict:
+        raise KeyError(
+            "The continuum append node did not return accumulated 'model_xds' state."
+        )
+    if "model_uv_xds" not in cycle_return_dict:
+        raise KeyError("The continuum append node did not return 'model_uv_xds' state.")
+
+    model_xds = cycle_return_dict["model_xds"]
+    model_uv_xds = cycle_return_dict["model_uv_xds"]
+    if cycle_acceleration == "nesterov_momentum":
+        _warn_on_disabled_momentum(
+            cycle_acceleration_state_xds,
+            cycle_return_dict.get("cycle_acceleration_state_xds"),
+        )
+    cycle_acceleration_state_xds = cycle_return_dict.get("cycle_acceleration_state_xds")
+
+    if imager.map_task_model == "model_uv_xds" and model_uv_xds is None:
+        raise RuntimeError(
+            "The MFS append node did not prepare the Fourier-domain model."
+        )
+    if imager.map_task_model != "model_uv_xds" and model_uv_xds is not None:
+        raise RuntimeError("The MVC append node returned unexpected MFS UV state.")
+    return model_xds, model_uv_xds, cycle_acceleration_state_xds
+
+
+def _finalize_continuum_image(
+    final_return_dict,
+    model_xds,
+    static_xds,
+    restoration_xds,
+    image_params,
+    imager,
+    deconvolver,
+    restore,
+    restoration_output,
+    restoring_beam,
+    primary_beam_limit,
+    processing_function_threads,
+    fft_backend,
+    timing,
+    timing_graphs,
+    *,
+    kernels: str | dict | None = None,
+):
+    """Finalize the image of the final residual graph: without a restore and
+    without restoration state, install the accumulated model into it;
+    otherwise run the finalization graph, which also restores it with a
+    restore.
+
+    ``final_return_dict``, ``timing`` and ``timing_graphs`` are updated in
+    place.
+
+    Parameters
+    ----------
+    final_return_dict : dict
+        The result of the final residual graph; its ``image`` is finalized.
+    model_xds : xarray.Dataset
+        The accumulated model.
+    static_xds : xarray.Dataset
+        The static products of the first imaging cycle.
+    restoration_xds : xarray.Dataset or None
+        The restoration state of the first imaging cycle.
+    image_params : dict
+        The resolved image parameters.
+    imager : type
+        The continuum imager of the run (a class of
+        :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`).
+    deconvolver : str
+        The deconvolver.
+    restore : bool
+        Whether the run restores.
+    restoration_output : {"apparent", "primary_beam_corrected", "both"}
+        The restored images of a restore.
+    restoring_beam : list of float or None
+        The restoring beam, as the node tasks take it.
+    primary_beam_limit : float
+        The primary-beam cutoff.
+    processing_function_threads : int
+        The threads of the processing functions.
+    fft_backend : {"numpy", "scipy", "pyfftw"}
+        The FFT library.
+    timing : dict
+        The driver's timing: ``T_install_final_model``, or the finalization
+        graph's timing added.
+    timing_graphs : list of dict
+        The timing records of the graphs; the finalization graph's is appended.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+    """
+    import time
+
+    if not restore and restoration_xds is None:
+        # MFS without restoration has no remaining image-domain science.
+        # Install the accumulated model locally and avoid transferring the
+        # complete image and model through an otherwise one-node graph.
+        start = time.time()
+        imager.install_model(final_return_dict["image"], model_xds)
+        final_return_dict["model_xds"] = model_xds
+        final_return_dict["timing_restore"] = None
+        timing["T_install_final_model"] = time.time() - start
+    else:
+        # Restoration and final-only PB products run in one distributed node.
+        # Send only the image/model/static state this node actually uses.
+        final_payload = {"image": final_return_dict["image"]}
+        final_params = {
+            "prepared_continuum_image": True,
+            # A prepared final image already contains PSF/beam-fit products.
+            # Only the correlation-basis common PB is needed to label the MVC
+            # diagnostic; do not send its large G/C preconditioner cache again.
+            "static_xds": static_xds[["PRIMARY_BEAM"]],
+            "restoration_xds": restoration_xds,
+            "model_xds": model_xds,
+            "image_params": image_params,
+            "imager": imager.name,
+            "deconvolver": deconvolver,
+            "restore": restore,
+            "restoration_output": restoration_output,
+            "restoring_beam": restoring_beam,
+            "primary_beam_limit": primary_beam_limit,
+            "processing_function_threads": processing_function_threads,
+            "fft_backend": fft_backend,
+            "kernels": kernels,
+        }
+        finalized, final_timings = compute_continuum_finalization_graph(
+            final_payload, final_params
+        )
+        final_return_dict.update(finalized)
+        accumulate_graph_timings(timing, final_timings)
+        record = graph_timing_record(
+            "restoration" if restore else "finalization",
+            {"timing_finalization": finalized["timing_finalization"]},
+            final_timings,
+            stage_kind="final",
+            includes_restoration=restore,
+            timing_key="timing_finalization",
+        )
+        if record is not None:
+            timing_graphs.append(record)
+
+
+def _write_continuum_image(
+    output_image,
+    image_store,
+    fits_store,
+    output_image_format,
+    image_data_variables_keep,
+    single_precision_image,
+    ps_xdt,
+    img_xds,
+    restoring_beam,
+    compressor,
+    start,
+    timing,
+):
+    """Write the final continuum image: its FITS files in place of the working
+    Zarr store, or the Zarr store with its metadata consolidated.
+
+    Parameters
+    ----------
+    output_image : xarray.Dataset
+        The image to write.
+    image_store : str
+        The working Zarr store.
+    fits_store : str
+        The directory of the FITS files.
+    output_image_format : {"zarr", "fits"}
+        The format of the output image.
+    image_data_variables_keep : list of str
+        The kept image variables.
+    single_precision_image : bool
+        Whether the image is written in single precision.
+    ps_xdt : xarray.DataTree
+        The processing set; the FITS files name the telescope of its first
+        measurement set.
+    img_xds : xarray.Dataset
+        The empty image dataset; the FITS files take its frequency attributes.
+    restoring_beam : list of float or None
+        The restoring beam, as the node tasks take it.
+    compressor : object
+        The compressor of the Zarr store.
+    start : float
+        The ``time.time()`` at which ``T_write_final_image`` starts.
+    timing : dict
+        The driver's timing: ``T_write_final_image`` set, and for a Zarr store
+        ``T_consolidate_metadata``.
+    """
+    import time
+
+    from xradio.image import write_image
+
+    if output_image_format == "fits":
+        import shutil
+
+        # The working Zarr store (and its caches) is replaced by the FITS
+        # files of the finished image.
+        output_image = output_image.load()
+        shutil.rmtree(image_store)
+        if os.path.lexists(fits_store):
+            shutil.rmtree(fits_store)
+        _write_continuum_fits(
+            fits_store,
+            output_image,
+            image_data_variables_keep,
+            not single_precision_image,
+            next(iter(ps_xdt.values()))
+            .dataset.attrs.get("observation_info", {})
+            .get("telescope_name")
+            or "UNKNOWN",
+            img_xds.frequency.attrs,
+            restoring_beam=restoring_beam,
+        )
+        timing["T_write_final_image"] = time.time() - start
+    else:
+        write_image(
+            output_image,
+            imagename=image_store,
+            out_format="zarr",
+            overwrite=True,
+            compressor=compressor,
+        )
+        timing["T_write_final_image"] = time.time() - start
+
+        # Consolidate metadata
+        start = time.time()
+        zarr.consolidate_metadata(image_store)
+        timing["T_consolidate_metadata"] = time.time() - start
+
+
+def _log_continuum_task_timing(timing_graphs, return_dict):
+    """Log the timing of the node tasks of every graph and the summed timing of
+    the model updates.
+
+    Parameters
+    ----------
+    timing_graphs : list of dict
+        The timing records of the graphs.
+    return_dict : dict
+        The driver's result; its ``timing_node_tasks`` are logged when no
+        record holds node-task timing.
+    """
+    import toolviper.utils.logger as logger
+
+    from astroviper.processing_functions.imaging.utils import (
+        CONTINUUM_IMAGING_TIMING_PHASES,
+        CONTINUUM_MODEL_UPDATE_TIMING_PHASES,
+        IMAGING_TIMING_TOTAL_KEY,
+    )
+    from astroviper.utils.timing import format_timing_summary, node_task_timing_table
+
+    # Summarize every map task of every graph; ``timing_node_tasks`` of the
+    # result holds the last residual-update graph only.
+    timing_node_tasks = combine_graph_timing_frames(
+        timing_graphs,
+        "timing_node_tasks",
+    )
+    if timing_node_tasks is None:
+        timing_node_tasks = return_dict["timing_node_tasks"]
+    logger.info(
+        f"AstroVIPER continuum task timing over all {len(timing_node_tasks)} graph "
+        "tasks (seconds)\n"
+        + node_task_timing_table(
+            timing_node_tasks,
+            CONTINUUM_IMAGING_TIMING_PHASES,
+            total_key=IMAGING_TIMING_TOTAL_KEY,
+        ).to_string(float_format="{:.3f}".format)
+    )
+
+    timing_model_updates = combine_graph_timing_frames(
+        timing_graphs,
+        "timing_model_update",
+    )
+    if timing_model_updates is not None:
+        logger.info(
+            format_timing_summary(
+                timing_model_updates.sum(numeric_only=True).to_dict(),
+                CONTINUUM_MODEL_UPDATE_TIMING_PHASES,
+                total_key="T_model_update_node_task",
+                title="AstroVIPER continuum model-update timing (all cycles, seconds)",
+            )
+        )

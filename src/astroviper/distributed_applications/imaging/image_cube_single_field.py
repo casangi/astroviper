@@ -1,17 +1,24 @@
+import contextlib
+import copy
+import functools
+import inspect
+import json
 import os
+import types
 from typing import Any
 
 import toolviper.utils.parameter
 import zarr
 from numcodecs import Blosc
-from xradio.image import make_empty_sky_image
 
 import astroviper.node_tasks as node_tasks
 from astroviper.utils.param_docs import shares_param_docs
 
-# The toolviper parameter-check schema lives next to this module (rather than in
-# a central config/ directory) so it is easy to find; point the validator at it.
-_PARAM_CONFIG_DIR = os.path.dirname(__file__)
+# toolviper reads the parameter-check schemas of this module's functions from
+# parameter_json/<module name>.param.json beside it.
+_PARAM_CONFIG_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "parameter_json"
+)
 
 
 # Phase layout for the driver-level ("distributed application") timing dict that
@@ -24,17 +31,25 @@ DISTRIBUTED_APPLICATION_TIMING_PHASES = [
         None,
         [
             ("create empty image xds", "T_make_empty_image_xds"),
-            ("write empty image to disk", "T_write_empty_image"),
             (
                 "determine chunks + parallel coords",
                 "T_determine_chunks_and_parallel_coords",
             ),
-            ("create empty data vars on disk", "T_create_empty_data_variables"),
+            # Measurement Set v2 input: opened before the empty image.
             ("open processing set", "T_open_processing_set"),
             ("interpolate data coords", "T_interpolate_data_coords"),
+            # Measurement Set v2 input only (0.0 for a processing set).
+            ("add lazy input data", "T_add_lazy_input_data"),
+            ("input preflight", "T_input_preflight"),
+            ("write empty image to disk", "T_write_empty_image"),
+            ("create empty data vars on disk", "T_create_empty_data_variables"),
             ("create map/reduce graph", "T_create_map_reduce_graph"),
+            ("get compute resources", "T_get_compute_resources"),
             ("generate dask graph", "T_generate_dask_graph"),
             ("compute dask graph", "T_compute_dask_graph"),
+            # With find_continuum_first_round (0.0 without).
+            ("write find_continuum first round", "T_find_continuum_first_round_write"),
+            ("drain find_continuum moments", "T_find_continuum_first_round_drain"),
             ("consolidate metadata", "T_consolidate_metadata"),
         ],
     ),
@@ -42,57 +57,106 @@ DISTRIBUTED_APPLICATION_TIMING_PHASES = [
 
 DISTRIBUTED_APPLICATION_TIMING_TOTAL_KEY = "T_total"
 
+# The image_params entries a parameters file holds as JSON lists and the imager
+# takes as arrays.
+_PARAMETERS_FILE_ARRAY_IMAGE_PARAMS = (
+    "cell_size",
+    "phase_direction",
+    "frequency_coords",
+)
 
-def _load_processing_set_chunk(load_params):
-    """Load a disk-level chunk of the processing set for the data loading layer.
 
-    Used as the ``data_loading_task`` argument of
-    :func:`graphviper.graph_tools.map.map` when ``disk_chunk_sizes`` is provided.
-    Each call reads one contiguous block of frequency channels (the native on-disk
-    chunk) and returns the loaded datasets as a plain dict.  The framework
-    sub-selects each map task's slice before invoking
-    :func:`NT_image_cube_single_field`, which uses the pre-loaded data directly
-    instead of re-reading from disk.
+def read_parameters_file(parameters_file):
+    """The ``image_cube_single_field`` arguments of a parameters file.
 
     Parameters
     ----------
-    load_params : dict
-        Must contain:
-
-        * ``"input_data_store"`` – path to the processing set Zarr store.
-        * ``"data_selection"`` – ``{xds_name: {dim: slice}}`` at disk-chunk
-          granularity as produced by
-          :func:`graphviper.graph_tools.map._build_load_stage`.
-        * ``"processing_set_data_group_name"`` – data group forwarded to
-          :func:`xradio.measurement_set.load_processing_set`.
+    parameters_file : str
+        JSON file whose ``"image_cube_single_field"`` block maps argument
+        names to values, as
+        :func:`~astroviper.distributed_applications.imaging.image_cube_single_field_delphi.image_cube_single_field_delphi`
+        writes it.
 
     Returns
     -------
     dict
-        ``{xds_name: xarray.Dataset}`` with the loaded disk-chunk data.
+        The block, with the ``cell_size``, ``phase_direction`` and
+        ``frequency_coords`` of ``image_params`` as float arrays and without a
+        ``parameters_file`` entry.
     """
-    from xradio.measurement_set.load_processing_set import load_processing_set
+    import numpy as np
 
-    return load_processing_set(
-        load_params["input_data_store"],
-        sel_parms=load_params["data_selection"],
-        data_group_name=load_params.get("processing_set_data_group_name"),
-        load_sub_datasets=False,
-    )
+    with open(parameters_file) as file:
+        arguments = dict(json.load(file)["image_cube_single_field"])
+    arguments.pop("parameters_file", None)
+    if isinstance(arguments.get("image_params"), dict):
+        image_params = dict(arguments["image_params"])
+        for key in _PARAMETERS_FILE_ARRAY_IMAGE_PARAMS:
+            if image_params.get(key) is not None:
+                image_params[key] = np.asarray(image_params[key], dtype=float)
+        arguments["image_params"] = image_params
+    return arguments
+
+
+def _read_only_mappings_as_dicts(value):
+    """``value`` with every ``types.MappingProxyType`` in it, through dicts,
+    lists and tuples, as a dict. A container that holds none is returned itself."""
+    if isinstance(value, (dict, types.MappingProxyType)):
+        converted = {
+            key: _read_only_mappings_as_dicts(item) for key, item in value.items()
+        }
+        unchanged = isinstance(value, dict) and all(
+            converted[key] is item for key, item in value.items()
+        )
+    elif isinstance(value, (list, tuple)):
+        converted = [_read_only_mappings_as_dicts(item) for item in value]
+        unchanged = all(new is item for new, item in zip(converted, value, strict=True))
+        if isinstance(value, tuple):
+            converted = tuple(converted)
+    else:
+        return value
+    return value if unchanged else converted
+
+
+def _apply_parameters_file(function):
+    """Fill the arguments of ``function`` that the caller leaves out from its ``parameters_file``.
+
+    The arguments the caller passes (by position or keyword) are found by
+    binding the call to the signature and win over the file; without a
+    ``parameters_file`` the call is forwarded as it is. Read-only mappings in
+    the caller's arguments become dicts (:func:`_read_only_mappings_as_dicts`).
+    """
+    signature = inspect.signature(function)
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        args = [_read_only_mappings_as_dicts(value) for value in args]
+        kwargs = {
+            name: _read_only_mappings_as_dicts(value) for name, value in kwargs.items()
+        }
+        arguments = signature.bind_partial(*args, **kwargs).arguments
+        if arguments.get("parameters_file") is None:
+            return function(*args, **kwargs)
+        return function(
+            **{**read_parameters_file(arguments["parameters_file"]), **arguments}
+        )
+
+    return wrapper
 
 
 @shares_param_docs
+@_apply_parameters_file
 @toolviper.utils.parameter.validate(config_dir=_PARAM_CONFIG_DIR)
 def image_cube_single_field(
     ps_store: str,
     image_store: str,
     image_params: dict[str, Any],
     imaging_weights_params: dict[str, Any],
-    iteration_control_params: dict[str, Any],
-    gridder="prolate_spheroidal",
+    cycle_control_params: dict[str, Any],
+    gridder="anti_alias",
     deconvolver="hogbom",
     instrument_polarization_basis: str = "linear",
-    scan_intents: list[str] = ["OBSERVE_TARGET#ON_SOURCE"],  # noqa: B006 - param.json schema requires list/str (not nullable); never mutated
+    scan_intents: list[str] | None = ["OBSERVE_TARGET#ON_SOURCE"],  # noqa: B006 - None means every intent, so the default stays a list; never mutated
     field_name: str = None,
     image_data_variables_keep: list[str] = [  # noqa: B006 - param.json schema requires a list (not nullable); never mutated
         "sky_deconvolved",
@@ -106,7 +170,8 @@ def image_cube_single_field(
     single_precision_image: bool = True,
     thread_info: dict = None,
     processing_function_threads: int = 1,
-    n_chunks: int | None = None,
+    n_mapping_parallelism: dict[str, int | None] | None = None,
+    image_chunking: dict[str, int] | None = None,
     overwrite: bool = False,
     memory_mode: str = "in_memory",
     cache_directory: str = None,
@@ -114,121 +179,426 @@ def image_cube_single_field(
     write_imaging_weights_to_ps: bool = False,
     clear_cache: bool = True,
     vizualize_graph: bool = False,
-    disk_chunk_sizes: dict[str, int] | str | None = None,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
     restore: bool = False,
-    skunk_works: bool = False,
+    restoration_output: str = "apparent",
+    restoring_beam: list[float] | None = None,
+    psf_fitting_method: str = "astroviper",
+    gridding_kernel_params: dict[str, Any] | None = None,
+    primary_beam_params: dict[str, Any] | None = None,
+    clean_mask: str | None = None,
+    auto_mask_params: dict[str, Any] | None = None,
+    io_engine: str = "chunk",
     compute_backend: str = "dask",
     mpi_cluster_setup: dict[str, Any] | None = None,
     reduce_mode: str = "tree",
     reduce_n_batch: int = 2,
-    output_shard_channels: int | None = None,
+    image_sharding: dict[str, int] | None = None,
     output_image_format: str = "zarr",
     task_time_kill_switch_seconds: float | None = None,
     monitor_resources_seconds: float | None = None,
-):  # -> Tuple[xr.Dataset, ReturnDict]:
+    msv2_open_options: dict[str, Any] | None = None,
+    report: str | None = None,
+    report_known_sky_image: str | None = None,
+    find_continuum_first_round: bool = False,
+    parameters_file: str | None = None,
+    *,
+    kernels: str | dict | None = None,
+    input_checked: bool = False,
+):  # -> Tuple[xr.Dataset, dict]:
     """
     Create a spectral cube.
 
     Parameters
     ----------
     ps_store : str
-        String of the path and name of the processing set.
+        Path of the input visibilities: a processing set (Zarr store) or a
+        Measurement Set v2 (a casacore table directory, see
+        :func:`~astroviper.utils.io.measurement_set_v2.is_measurement_set_v2`).
+        A Measurement Set v2 is imaged without converting it: the driver opens
+        it with XRADIO's ``xradio_msv2`` engine
+        (:func:`xradio.measurement_set.open_msv2`, in the XRADIO releases that
+        carry it, with its arcae backend) and every node task reads only its own
+        selection through the engine. The images equal those of its
+        conversion (:func:`xradio.measurement_set.convert_msv2_to_processing_set`
+        with the same ``partition_scheme``, see ``msv2_open_options``): the
+        same MSv4s, data groups, frequencies, correlations and visibility
+        values are imaged. ``write_visibility_model_to_ps`` and
+        ``write_imaging_weights_to_ps`` are refused, and with the default open
+        options the run never writes into the Measurement Set (a
+        ``partition_cache`` that stores partitions writes them into it, see
+        ``msv2_open_options``). These errors are raised before anything is
+        written: no engine, a write-back flag, a
+        refused ``msv2_open_options`` key, no MSv4 left after
+        ``scan_intents``, or an MSv4 without the data group
+        ``processing_set_data_group_name`` or without one of the roles the
+        imaging reads (a single-dish MSv4 has no ``uvw``). See the Notes for
+        deployment.
     image_store : str
         Path/URL of the on-disk Zarr image cube.
     image_params : dict
         Image geometry and output coordinates: ``image_size``, ``cell_size``,
         ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
-        ``fft_padding`` gridding/FFT padding factor.
+        ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
+        ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
+        the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
+        correlations (see ``instrument_polarization_basis``). The labels must be a
+        nonempty one-dimensional vector. An xarray DataArray must have exactly
+        the dimension ``polarization``; other dimension names are rejected.
+        ``time_coords`` accepts XRADIO image-factory time formats: numeric MJD
+        (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
+        datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
+        Times must be finite and nonempty; validation preserves the supplied values.
+        Distributed single-field imagers require exactly one image time plane and
+        an explicit ``fft_padding``. Designed kernels, including the default,
+        require padding at least 1.05; CASA's fixed kernel permits 1.0.
     imaging_weights_params : dict
-        Weighting scheme configuration: ``weighting`` (``"natural"`` or
-        ``"briggs"``) and the Briggs ``robust`` parameter.
-    iteration_control_params : dict
-        CLEAN minor/major-cycle iteration controls, matching the meaning of the
-        corresponding CASA ``tclean`` parameters. Iteration control is performed
-        **independently per** ``(time, frequency, polarization)`` **plane**: each
-        plane carries its own iteration budget and stopping thresholds, and the
-        major-cycle loop continues until *every* selected plane has stopped --
-        the one deliberate difference from CASA, whose ``niter`` budget is global
-        across the image. Keys:
+        Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
+        ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
+        explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
+        ``weighting_scope`` is ``"local"`` (default) for a density per
+        frequency channel or ``"global"`` for one density across all selected
+        channels in distributed continuum imaging. Natural weighting is
+        independent of this scope.
+    cycle_control_params : dict
+        CLEAN cycle controls. An **imaging cycle** (below simply a cycle)
+        is one **residual update** (degrid the model, form residual
+        visibilities, grid and inverse FFT them into the residual image)
+        followed by one **model update** (deconvolve the residual image into
+        the sky model). Every limit and threshold is applied independently to
+        each image plane: a plane stops when it meets its own criterion. Cube
+        imaging runs the cycle loop separately for every frequency channel
+        (one channel per node task); continuum imaging has one controller for
+        the Taylor stack after reduction across frequency partitions. **Cycle
+        control** is the stop test between the residual update and the model
+        update, which
+        decides whether a plane gets another cycle and sets the limits of its
+        next model update. It is made after every residual update, the first
+        included, on the residual that update has just made, never on the
+        residual a model update ends with, and the residual and restored
+        images written are those of the last residual update. **Iteration
+        control** is the stop test inside the model update, made by the
+        deconvolver at every iteration against those limits. The CASA
+        ``tclean`` equivalent is given in brackets.
+        Keys:
 
-        - ``niter`` : Maximum number of minor-cycle CLEAN iterations (flux
-          components) per plane, summed over all major cycles. A plane stops once
-          it has spent this budget; ``niter=0`` makes only the dirty image (no
-          deconvolution).
-        - ``nmajor`` : Maximum number of deconvolving major cycles (each a
-          residual update followed by a minor cycle). ``nmajor=N`` performs ``N``
-          deconvolutions -- the dirty image is computed inside the first such
-          cycle, matching CASA's ``nmajor`` -- and ``nmajor=-1`` removes the
-          major-cycle limit. Shared across planes (not tracked per plane).
-        - ``threshold`` : Absolute stopping threshold, given as a float in Jy. A
-          plane stops when its peak residual inside the clean mask falls to or
-          below ``threshold``; the value is also a hard floor on the
-          per-minor-cycle ``cyclethreshold`` (below). ``threshold=0`` disables
-          the absolute stop.
-        - ``primary_beam_limit`` : Primary-beam mask cutoff as a fraction of the
-          peak primary beam, in ``[0, 1]`` (the analogue of CASA's ``pblimit`` /
-          ``pbmask``). Pixels where the primary beam is below this fraction are
-          excluded from cleaning. A masking cutoff, distinct from ``threshold``.
-        - ``gain`` : CLEAN loop gain -- the fraction of the selected peak flux
-          subtracted from the residual image each minor iteration
-          (``0 < gain <= 1``).
-        - ``cyclefactor`` : Scaling applied to the largest-magnitude PSF
-          sidelobe after subtracting the fitted Gaussian main beam. Both
-          positive and negative sidelobes constrain the minor-cycle stopping
-          depth (see ``cyclethreshold`` below). Larger values trigger the next
-          major cycle sooner; smaller values clean deeper before each residual
+        - ``max_iter`` [CASA ``niter``] : Maximum number of deconvolution
+          iterations (flux components) per plane, summed over all cycles. A
+          plane stops once it has spent this budget. ``max_iter = 0`` makes
+          only the dirty image (no deconvolution). *Differs from CASA*: CASA's
+          ``niter`` is one budget for the whole image; here every plane gets
+          the full value, and no budget is shared or split between planes.
+        - ``max_cycles`` [CASA ``nmajor``] : Maximum number of cycles.
+          ``max_cycles = N`` performs at most ``N`` model updates and
+          ``N + 1`` residual updates: the first makes the dirty image, and
+          every model update is followed by a residual update, whose residual
+          the stop test checks; the last one's residual is written.
+          ``max_cycles = 0`` makes only the dirty image; ``max_cycles = -1``
+          removes the limit. Cube imaging counts this per frequency channel;
+          continuum imaging counts it once for the reduced Taylor stack.
+          ``max_cycles = "auto"`` predicts the limit of an imaging unit from
+          its dirty image: every plane takes ``P0``, its peak
+          residual at the start of the first cycle (the ``peak_residual``
+          below), ``f``, its PSF fraction (below), and ``L``, its threshold or,
+          when that is 0, its theoretical point source sensitivity, worked out
+          from the imaging weights as the ``SENSITIVITY`` of
+          ``point_spread_function_cube_single_field``;
+          ``n = ceil(ln(P0 / L) / ln(1 / f))`` cycles (at least 1) bring the
+          peak down to ``L``, and the plane's limit is ``n + 3`` against a
+          threshold and ``3 * n`` against the sensitivity (``EXTRA_CYCLES``
+          and ``NOISY_CYCLE_SAFETY`` of
+          :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
+          The sensitivity is the thermal noise of the plane when the weights
+          are absolute (``WEIGHT = 1 / sigma**2``). With unit weights, as a
+          simulation without noise writes them, it is not a noise level but
+          about 1 over the square root of the number of visibilities (natural
+          weighting; 1e-3 for a million) in the units of the data; the limit
+          grows only with ``ln(P0 / L)``, and on the same prediction ``3 * n``
+          cycles bring the peak down to ``P0 * (L / P0)**3``. The imaging unit's
+          ``max_cycles`` is the largest limit of its planes (at least 1; a
+          plane without a pixel in the clean mask, with a peak of 0 or without
+          data is left out) and then counts down like a number. Every plane
+          records its limit as ``max_cycles_auto`` in the returned convergence
+          record. Needs ``max_psf_fraction < 1``.
+        - ``threshold`` [CASA ``threshold``] : Absolute stopping threshold, as a
+          float in Jy, or a list of one float per Stokes plane in the order of
+          ``polarization_coords`` (the floors of the Stokes planes of noise free
+          data scale with their fluxes). The distributed application and the
+          node task also take a nested list of shape (n_frequency,
+          n_polarization), one row per image channel in the order of the image
+          frequency coordinate; each channel gets its row. A plane stops when the
+          peak of its residual inside the clean mask, as the latest residual
+          update made it, falls to or below its threshold times
+          ``1 + threshold_tolerance``; the threshold is
+          also a hard floor on ``threshold_per_cycle``. ``0`` disables the
+          absolute stop. *Differs from CASA*: floats in Jy only, no ``'1mJy'``
+          strings.
+        - ``threshold_tolerance`` : Relative tolerance of the threshold stop,
+          a finite number ``>= 0``: a plane whose threshold is above 0 stops
+          with imaging stop code 2, and gets no iterations while other planes of
+          its channel go on, once the peak of its residual inside the clean mask
+          is at most ``threshold * (1 + threshold_tolerance)``; the model update
+          of a plane that goes on still cleans down to ``threshold_per_cycle``,
+          floored at the threshold itself. Default 0.02 (``THRESHOLD_TOLERANCE`` of
+          :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
+          No CASA equivalent.
+        - ``threshold_sigma`` [CASA ``nsigma``] : Noise based stopping threshold
+          per plane, as a multiple of the plane's robust residual rms
+          (``1.4826 * MAD``). The effective threshold of a plane is
+          ``max(threshold, threshold_sigma * rms)`` and it floors
+          ``threshold_per_cycle`` in the same way. ``0`` disables it. Reserved:
+          accepted but not yet implemented.
+        - ``primary_beam_limit`` [CASA ``pblimit`` / ``pbmask``] : Primary beam
+          mask cutoff as a fraction of the peak primary beam, in ``[0, 1]``.
+          Pixels where the primary beam is below this fraction are excluded
+          from cleaning. A masking cutoff, distinct from ``threshold``. Cube
+          imaging reads this key (default 0). Continuum imaging instead takes
+          the top-level ``primary_beam_limit`` (default 0.2) and injects it into
+          cycle control so cleaning and PB correction use one cutoff.
+        - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the
+          selected peak flux subtracted from the residual image at each
+          deconvolution iteration (``0 < gain <= 1``).
+        - ``psf_sidelobe_factor`` [CASA ``cyclefactor``] : Multiplier applied to
+          the measured peak PSF sidelobe level (``max_psf_sidelobe``) when
+          setting how deep one model update cleans (see
+          ``threshold_per_cycle``). Larger values trigger the next residual
+          update sooner; smaller values clean deeper before each residual
           update.
-        - ``cycleniter`` : Maximum number of minor-cycle iterations a plane may
-          run before a major cycle is triggered. ``cycleniter=-1`` lets the
-          adaptive ``cyclethreshold`` and Högbom stability checks govern the
-          depth instead; otherwise the count is clamped to never exceed the
-          plane's remaining ``niter``.
-        - ``minpsffraction`` : Lower clamp on the PSF fraction used to set the
-          minor-cycle threshold ``cyclethreshold = clamp(max_psf_sidelobe *
-          cyclefactor, minpsffraction, maxpsffraction) * peak_residual`` (then
-          floored at ``threshold``). Raising it limits how deep a single minor
-          cycle cleans.
-        - ``maxpsffraction`` : Upper clamp on that same PSF fraction; it
-          guarantees a minimum amount of cleaning per minor cycle even when the
-          PSF sidelobe level is high.
+        - ``max_iter_per_cycle`` [CASA ``cycleniter``] : Maximum number of
+          deconvolution iterations a plane may run in one cycle's model update
+          before the next residual update is triggered. ``max_iter_per_cycle =
+          -1`` lets the adaptive ``threshold_per_cycle`` govern the depth
+          instead; otherwise the count is clamped to never exceed the plane's
+          remaining ``max_iter``.
+        - ``min_psf_fraction`` [CASA ``minpsffraction``] : Lower clamp on the PSF
+          fraction defined below. Raising it limits how deep a single model
+          update cleans.
+        - ``max_psf_fraction`` [CASA ``maxpsffraction``] : Upper clamp on the
+          same PSF fraction; it guarantees a minimum amount of cleaning per
+          model update even when the PSF sidelobe level is high.
+        - ``max_iter_divergence`` : Divergence test of the model update.
+          Number of consecutive deconvolution iterations the RMS of
+          a plane's residual, taken over the clean mask, may be above
+          ``(1 + gain / 10)`` times the lowest RMS it has reached in the model
+          update before that model update is stopped as diverged. For Hogbom
+          a peak above ``(1 + gain)`` times the peak at the start of the
+          model update stops it at once. Asp, whose least-squares components
+          can raise the peak of a healthy residual, has no peak limit and
+          allows ``(1 + gain)`` times the lowest RMS instead. An infinite peak
+          always stops the model update. The next residual update then
+          recomputes the true residual, the stop test is made on it, and the
+          cycles go on (see ``max_cycles_divergence``). Default 1, the first
+          such iteration; ``-1`` disables the two limits.
+        - ``max_cycles_divergence`` : Divergence stop of the cycle control. A
+          plane whose last ``max_cycles_divergence`` model updates all ended
+          diverged (see ``max_iter_divergence``) gets no more iterations and
+          is stopped with imaging stop code 5 by the stop test after the next
+          residual update (unless a stop that takes precedence applies there:
+          an empty mask, ``max_iter`` spent, the threshold or the entropy
+          stop, codes 7, 1, 2 and 10), while the other planes of its channel
+          carry on.
+          Default ``-1``, off.
+        - ``entropy_stop`` : If ``True``, a plane stops once the entropy of
+          its residual has passed its maximum. The entropy (Homan, Roth and
+          Pushkarev 2024, AJ 167, 11) measures how much the residual looks
+          like noise everywhere. It rises while the clean removes emission
+          and falls once the clean fits noise. It is worked out after every
+          residual update, and the plane stops when it is lower than in an
+          earlier cycle. The fall is noticed one model update after the
+          maximum and the model of that model update is kept, so a small
+          ``max_iter_per_cycle`` makes the stop sharper. Default ``False``.
+          No CASA equivalent.
+        - ``entropy_max_snr`` : The entropy of a plane is followed once the
+          peak of its residual inside the clean mask is at most this many
+          times the RMS of the residual. Above it the residual is dominated
+          by the pattern of the point spread function. Default 6.
+        - ``entropy_spatial_bins`` : Number of spatial bins along each of the
+          two image axes used for the entropy. Default 7.
+        - ``entropy_flux_bins`` : Number of flux bins per unit of RMS used for
+          the entropy. Default 10.
+        - ``record_iteration_history`` : If ``True``, every model update
+          records, for every plane and every component it subtracts, the
+          signed peak of the residual inside the clean mask before the
+          component (the peak the threshold test sees; for MT-MFS that of
+          Taylor term zero, and for a residual-shaped component of Asp with
+          ``asp_residual_component_positive_only``, the default, the largest
+          positive residual), the RMS of that residual inside the clean mask
+          after it, the model flux after it, and the component: its pixel
+          along ``l`` and ``m``, its scale in pixels (0 for a point, -1 for an
+          Asp residual-shaped component) and its flux, to follow the
+          deconvolution in detail. The returned convergence record holds them
+          as ``iteration_peak_residual``, ``iteration_residual_rms``,
+          ``iteration_model_flux``, ``iteration_component_l``,
+          ``iteration_component_m``, ``iteration_component_scale`` and
+          ``iteration_component_flux``: per plane one array per cycle, with one
+          value per component of that cycle's model update (empty for a cycle
+          without one), so the record grows by seven float64 values per
+          component. Asp counts in ``iter_done`` the iteration that ends a
+          model update on one of its tests, which subtracts nothing. A
+          debugging and tuning tool for every deconvolver: the images are the
+          same to the bit with and without it, and the RMS comes from the sum
+          of squares the peak search makes anyway, so it costs no extra pass
+          over the image per component. Default ``False``. No CASA equivalent.
+        - ``exact_psf_subtraction`` : If ``True``, a Hogbom model update
+          subtracts the PSF of every component it finds from the whole residual
+          image, with a PSF of twice the image size made once per channel from
+          the same imaging weights, cell size and gridding kernel. With
+          ``False`` it subtracts the image-sized PSF, which reaches about
+          ``n/2`` pixels either side of the component along each axis
+          (``n`` the image size in pixels), so farther pixels keep the
+          sidelobes of the flux cleaned until the next residual update. The
+          beam fit, ``max_psf_sidelobe`` and the PSF written use the
+          image-sized PSF either way. Costs a second PSF per channel (four
+          times the pixels, kept through the channel's cycles) and a
+          subtraction over the whole image at every iteration. Hogbom
+          deconvolvers of cube imaging only: ``deconvolver="asp"`` and
+          continuum imaging raise ``ValueError``. Default ``False``. No CASA
+          equivalent.
+        - ``asp_stop_after_hogbom_run`` : If ``True``, an Asp model update ends
+          after each of its Hogbom runs (51 or 510 point components) unless
+          the RMS of the residual has fallen, by less than a factor 1.5, since
+          the model update started, as in CASA and LibRA. Their residual drifts
+          from the true one during a model update; the Asp residual of
+          AstroVIPER is the exact one, so with ``False`` the model update goes
+          on to its ``threshold_per_cycle``, its iteration limit or the
+          divergence test, which takes fewer imaging cycles. Asp only.
+          Default ``False``.
+        - ``asp_residual_components`` : If ``True``, each Asp model update
+          starts with components shaped by the residual (Ma, Zhang & Zhang
+          2026, A&A 713, A164) down to ``threshold_per_cycle``, and the Asp
+          iterations go on from there. They remove the ring residuals Asp
+          leaves on resolved emission in far fewer iterations, and take no
+          residual below ``threshold_per_cycle``. Further keys
+          (``asp_residual_component_*``) are described in
+          :func:`~astroviper.processing_functions.imaging.model_update.deconvolve.asp_clean`.
+          Asp only. Default ``True``. No CASA equivalent.
+        - ``asp_scale_significance`` : If ``True``, Asp measures the noise of
+          the residual smoothed with each of its initial scales and, once the
+          peak is below ``threshold_per_cycle``, goes on cleaning the most
+          significant smoothed residual while it is as significant as the
+          threshold is at the smallest scale. The noise is measured on the
+          pixels outside the clean mask, without the outermost row and column
+          of the image, sampling one in every ``max(1, npix // 400000)`` of
+          the ``npix`` pixels of the image (one in 2 at 1024 x 1024, one in 10
+          at 2048 x 2048). With fewer than 100 sampled pixels (a clean mask
+          that covers the image, for example), or a noise of 0 there (a
+          residual that is mostly 0 outside the mask), nothing is cleaned
+          below ``threshold_per_cycle``. Asp only. Default ``True``. No CASA
+          equivalent.
+
+        A plane whose model updates do no iteration any more (two in a row)
+        is stopped with the no progress stop code at the next stop test, so
+        an all-zero plane cannot keep its channel cycling.
+
+        Derived per plane before each model update (not set by the caller):
+        ``psf_fraction = clamp(max_psf_sidelobe * psf_sidelobe_factor,
+        min_psf_fraction, max_psf_fraction)`` is the fraction of the current
+        peak residual down to which one model update cleans, and
+        ``threshold_per_cycle = max(psf_fraction * peak_residual, threshold)``
+        is the stopping threshold of that model update, where
+        ``peak_residual`` is the plane's peak residual inside the clean mask
+        after the residual update of the same cycle (the peak of the stop
+        test), and
+        ``max_iter_per_cycle_updated = min(max_iter_per_cycle,
+        max_iter_remaining)`` is the iteration limit of that model update (0
+        for a plane the entropy or divergence stop has ended), where
+        ``max_iter_remaining`` is what is left of ``max_iter``.
     gridder : str
-        The gridder to use. Default ``"prolate_spheroidal"`` (a prolate
-        spheroidal gridding convolution kernel with support 7x7 and oversampling
-        of 100).
+        Registry name of the gridder (a key of
+        :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
+        ``"anti_alias"`` (the default), convolutional gridding with the
+        anti-aliasing kernel of ``gridding_kernel_params`` (by default the
+        ``least_misfit`` kernel of support 9, oversampling 300 and linear
+        lookup), or ``"direct_fourier_transform"``, which replaces the gridding
+        and the FFTs by the exact direct Fourier transform over the unpadded
+        image, w term included: with the phase
+        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
+        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
+        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
+        so that a source of flux density ``S`` has the value ``n S``. It uses no
+        kernel and no ``fft_padding``. Its cost is proportional to the samples
+        times the image pixels (30 to 40 s per residual update of 451,500
+        samples, four correlations and 160 x 160 pixels on one core), so give
+        it several ``processing_function_threads``; its results do not depend
+        on their number. Its ``VISIBILITY_NORMALIZATION`` and
+        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
+        anti-alias gridder's that sum times the kernel's stencil sums.
     deconvolver : str
-        Deconvolution algorithm for the minor cycle. One of ``"hogbom"`` (C++, threaded across planes), ``"hogbom_many_threads"``
+        Deconvolution algorithm for the model update. One of ``"hogbom"`` (C++, threaded across planes), ``"hogbom_many_threads"``
         (C++, threaded across *and* within planes -- faster when there are
-        few planes, e.g. single-channel imaging) or ``"asp"``. Long Högbom
-        cycles are checked in CASA-sized batches and stop a plane if its peak
-        becomes non-finite or rises more than 10% above the smallest measured
-        peak.
+        few planes, e.g. single-channel imaging) or ``"asp"``.
     instrument_polarization_basis : str
         Correlation (instrument) polarization basis the gridding is performed in:
-        ``"linear"`` (``XX``/``YY``) or ``"circular"`` (``RR``/``LL``). The
-        output image is always produced in the Stokes basis.
-    scan_intents : list[str]
-        The scan intents to image.
+        ``"linear"`` or ``"circular"``. The residual update grids and degrids the
+        correlations of this basis and the model update deconvolves in the
+        Stokes basis, in which the image is written. The Stokes planes requested
+        in ``image_params["polarization_coords"]`` fix the correlations that are
+        loaded and gridded: the two parallel hands give ``I, Q`` (linear) or
+        ``I, V`` (circular), all four correlations give ``I, Q, U, V``. A sample
+        is used only if none of its loaded correlations is flagged.
+    scan_intents : list[str] or None
+        The scan intents to image. ``None`` images every scan intent (a
+        Measurement Set v2 from CASA often lacks the default
+        ``"OBSERVE_TARGET#ON_SOURCE"``).
     field_name : str
-        The field to image. If None, the first field in the processing set will be used
+        Reserved field-selection argument, retained for future support. It does
+        not currently filter fields; prepare a single-field input Processing Set.
+    image_data_variables_keep : list of str, optional
+        Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
+        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
+        The distributed cube writer does not publish UV grids; standalone
+        processing functions may retain their working grids in memory.
     compressor : numcodecs compressor
         Compressor applied to each chunk of the on-disk image.
     processing_set_data_group_name : str
         Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
     single_precision_image : bool
         If ``True`` the image-domain arrays (gridded uv grids and sky/PSF/model
-        images) are single precision (``complex64`` / ``float32``) and the minor
-        cycle runs in single precision; the visibilities always stay double
+        images) are single precision (``complex64`` / ``float32``) and the model
+        update runs in single precision; the visibilities always stay double
         precision. If ``False`` the image-domain arrays are double precision.
     thread_info : dict, optional
         Thread information as returned by
         :func:`~astroviper.utils.data_partitioning.get_thread_info`. Queried
         automatically when ``None``.
-    n_chunks : int, optional
-            Number of frequency chunks to use for parallel processing. If None (default), the chunk count is auto-determined based on the image size, memory constraints, and available parallelism.
+    n_mapping_parallelism : dict, optional
+        Mapping parallelism of the distributed graph, as ``{parallel_axis:
+        n_chunks}``: the named axis is split into ``n_chunks`` chunks, with one
+        node task mapped over each chunk. Cube imaging always maps over
+        ``frequency``, so the only allowed key is ``"frequency"`` (e.g.
+        ``{"frequency": 500}``). An entry value of ``None``, or omitting the
+        parameter entirely (default), auto-determines the chunk count from the
+        image size, memory constraints, and available parallelism.
+    image_chunking : dict, optional
+        On-disk (Zarr) chunk shape of the written image, as ``{dimension_name:
+        chunk_size}`` with keys that appear in the image coordinates (e.g.
+        ``{"l": 1024, "m": 1024}`` to chunk the sky plane, or ``{"frequency":
+        1}`` to write and free every finished channel of a multi-channel node
+        task as soon as it is imaged). A dimension not listed keeps its
+        default: the node task's chunk on ``frequency`` and the full extent of
+        every other dimension. A chunk size may not exceed the node task's
+        extent on that dimension, and on ``frequency`` must divide the per-task
+        chunk so no on-disk chunk straddles two node tasks. The node task
+        writes each on-disk frequency chunk as soon as its channels are
+        imaged, holding at most one chunk in memory. With ``image_sharding``
+        the values are the *inner* chunk shape of the sharded arrays. Not
+        applicable to ``output_image_format="fits"``. ``None`` (default)
+        writes one chunk per node task and variable.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
     overwrite : bool
         Whether to overwrite existing image. Default is False.
     memory_mode : str
@@ -248,31 +618,192 @@ def image_cube_single_field(
         Whether to clear the cache after imaging. Default is True.
     vizualize_graph : bool
         Whether to vizualize the graph. Default is False.
-    disk_chunk_sizes : Union[Dict[str, int], str], optional
-        Native on-disk chunk sizes for parallel dimensions, e.g.
-        ``{"frequency": 200}``.  The graph gains a data loading layer: one load
-        node is created per unique disk chunk, each reading the full native
-        chunk once.  The mapping nodes then receive their sub-selected slice
-        from the pre-loaded chunk via ``input_params["input_data"]``, avoiding
-        redundant disk reads when many small mapping tasks fall within the same
-        on-disk chunk.  If ``Auto`` (default), the chunk sizes are
-        auto-detected from the processing set using
-        :func:`graphviper.graph_tools.coordinate_utils.get_disk_chunk_sizes`.
     fft_backend : str
-        FFT backend used by the gridder normalization (``"pyfftw"`` or
-        ``"scipy"``).
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
     restore : bool
         If ``True`` produce a restored image after deconvolution: the model
         convolved with the clean beam (the Gaussian fit to the PSF) plus the
         residual, written to the ``sky_restored`` (``SKY_RESTORED``) variable.
-    skunk_works : bool
-        If ``True`` use the experimental performance I/O path in each node task:
-        load only the data group's data variables straight from the Zarr chunk
-        blobs (reconstructing coordinates from the inputs, ignoring all
-        sub-datasets) and write each result chunk's blob directly to the
-        pre-created image store, bypassing the asyncio Zarr dataset API. The
-        processing set and image are assumed to share the same frequency
-        coordinate. Default ``False``.
+    restoration_output : {"apparent", "primary_beam_corrected", "both"}, optional
+        Restored products to compute: ``"apparent"``, ``"primary_beam_corrected"``,
+        or ``"both"``. Cube outputs are ``SKY_RESTORED`` and
+        ``SKY_RESTORED_PRIMARY_BEAM_CORRECTED``; continuum outputs are
+        ``SKY_RESTORED_FLAT_NOISE`` and ``SKY_RESTORED_FLAT_SKY``.
+        Cube corrects the model and residual by the channel power primary beam
+        before convolution. MFS divides their Taylor polynomials; MVC divides
+        by its common power primary beam. Corrected pixels below
+        ``primary_beam_limit`` are blanked with NaN. Imaging workflows use this
+        selector only when ``restore=True``.
+    restoring_beam : list of float or None, optional
+        ``None`` restores each plane with its own PSF fit [CASA ``tclean``
+        ``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle
+        in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,
+        ``|pa| <= pi``) restores every plane to that beam as ``tclean`` does
+        since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak
+        target beam, and the residual with the Gaussian that takes the plane's
+        PSF beam to the target, times the ratio of the beam areas, so it is in
+        Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF
+        beam the target does not contain, or that has no PSF fit, keeps its
+        residual unconvolved and unscaled, as ``tclean`` does, and is named in a
+        warning. The continuum imager refuses a target that does not contain its
+        PSF beam, and any target when its PSF fit failed, right after that fit
+        in its first imaging cycle: the residual update has run, but no model
+        update. With primary-beam correction a restore cutoff below 1e-3 is
+        refused (``primary_beam_limit``; in cube imaging that of
+        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
+        the target, the float32 rounding of the residual divided by the primary
+        beam, large near its nulls, would spread over the corrected image. The
+        beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
+        ``tclean``'s ``restoringbeam='common'``, see
+        :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
+    psf_fitting_method : str, optional
+        Beam-fit algorithm for the PSF: ``"astroviper"`` (default) or
+        ``"casa"``, the C++ port of CASA's ``StokesImageUtil::FitGaussianPSF``
+        (the fit behind ``tclean``'s restoring beam).
+    gridding_kernel_params : dict, optional
+        The gridding convolution kernel the gridder and degridder use:
+        ``type`` (``"prolate_spheroidal_casa"``, Schwab's rational
+        approximation of the ``m = 6``, ``alpha = 1`` function with its
+        analytic correction, the kernel CASA uses; ``"prolate_spheroidal"``,
+        the generalised prolate spheroidal function of Schwab 1984 with its
+        bandwidth and weight exponent chosen for the image region the
+        ``fft_padding`` keeps; ``"exponential_semicircle"``, the modified
+        exponential of a semicircle of Barnett et al. 2019 and Arras et al.
+        2021 shaped for that region; or
+        ``"least_misfit"``, the table that minimises the map error over that
+        region for the lookup used, after Ye et al. 2020), ``support`` (the
+        odd number of grid points the kernel spans along one axis; 7 for the
+        ``prolate_spheroidal_casa`` kernel, any odd number from 3 for the others),
+        ``oversampling`` (samples of the kernel table per uv cell) and
+        ``interpolation`` (how the gridders read the table at a stencil
+        point: ``"nearest"`` takes the nearest sample, so the lookup error,
+        and with it the floor the imaging cycle converges to, falls as 1 over
+        the oversampling; ``"linear"`` interpolates the two neighbouring
+        samples and the error falls as 1 over its square). Missing keys take
+        the defaults ``{"type": "least_misfit", "support": 9,
+        "oversampling": 300, "interpolation": "linear"}``, the kernel RADPS
+        Memo 13a selects for kernel errors of at most 0.1 sigma at a dynamic
+        range of 1e4 (its table for ``fft_padding`` 1.2 ships with the
+        package, other paddings solve it at run time); ``None`` is all
+        defaults. With the type ``"prolate_spheroidal_casa"`` missing keys
+        take CASA's values instead, so that type alone is CASA's kernel and
+        sampling, ``{"type": "prolate_spheroidal_casa", "support": 7,
+        "oversampling": 100, "interpolation": "nearest"}``, with Schwab's
+        analytic correction. A ``prolate_spheroidal``,
+        ``exponential_semicircle`` or ``least_misfit`` kernel whose image
+        plane correction falls below 1e-6 of its centre value at the edge of
+        the image kept (a support too large for the ``fft_padding``, e.g. 17
+        at 1.05) is refused. The kernel of the
+        former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
+        not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
+        uses no kernel: ``gridding_kernel_params`` must then be ``None``.
+    primary_beam_params : dict, optional
+        The primary beam of the imager, the power pattern that gives the clean
+        mask and the primary beam correction. ``None`` is the textbook obscured
+        Airy disk of the antennas of the data, without a cut: their dish and
+        blockage diameters are looked up with
+        :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`.
+        ``effective_dish_diameter`` and ``blockage_diameter`` (metres) replace
+        these diameters, and ``max_rad_1GHz`` (radians at 1 GHz, scaled as
+        1 / frequency) is a cut, beyond which the beam is zero.
+        ``telescope`` selects a beam by name and not from the antennas:
+        ``"alma"``, ``"aca"``, ``"ngvla"`` or ``"vla_nvss"``, the Airy disk of
+        :func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_model`,
+        of which the diameters and the cut can be replaced;
+        or ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
+        with the coefficients CASA picks for each channel (of its two 10052 MHz
+        rows, the first), at the exact radius and zero beyond 58 arcmin at
+        1 GHz, past the 5 percent power level its polynomials were fitted to; it
+        refuses the diameters.
+        ``beam_model``, alone, is an analytic dict
+        or a beam-polynomial dataset as ``simulate_processing_set`` takes it in
+        ``beam_models`` (``"vla"`` is
+        ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
+        of the voltage pattern the simulator applies for the model, computed by
+        the same function
+        (:func:`~astroviper.processing_functions.antenna_beams.symmetric_beams.symmetric_beam_response`);
+        an Airy disk (``func="airy"``) the imager interpolates from a radial
+        table, within 1e-9 of it.
+        The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
+        models: ``airy_disk_model(telescope, func="casa_airy")`` and
+        ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
+        Aperture (Zernike) models are not supported: they are not azimuthally
+        symmetric and turn on the sky with the parallactic angle.
+    clean_mask : str or None, optional
+        Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:
+        the path of a NumPy ``.npy`` file for the distributed applications and
+        the bool plane loaded from it
+        (:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values
+        greater than 0.5) for the layers below. It selects the pixels of every
+        residual plane that the model update cleans: in cube imaging in place
+        of the primary-beam mask of ``primary_beam_limit``, in continuum
+        imaging within it. Asp measures the noise of its significance test
+        (``asp_scale_significance``) outside the pixels it cleans. Without
+        ``auto_mask_params``, ``None`` keeps the primary-beam mask.
+    auto_mask_params : dict or None, optional
+        Automatic CLEAN mask (CASA ``usemask='auto-multithresh'``, Kepley et
+        al. 2020, PASP 132, 024505). ``None`` makes no automatic mask; a dict,
+        empty for the defaults, updates the mask of every plane from its
+        residual after every residual update, before the stop test. It is
+        refused together with ``clean_mask``. A mask never loses pixels and
+        holds none outside ``primary_beam_limit``; a plane with an empty mask
+        stops with stop code 7. A plane whose last two model updates did no
+        iteration gets stop code 4 when its mask grows onto pixels above the
+        threshold, and is cleaned again only if another plane keeps the imaging
+        cycles going. Continuum imaging makes the mask from Taylor term zero
+        and applies it to every term. *Differs from CASA*: the clean beam and
+        the largest PSF sidelobe are those of each plane, not of the whole
+        cube; a plane stops updating on its own, from its own
+        ``threshold_per_cycle``, not with its channel or the peak of the cube;
+        ``max_iter = 0`` makes a mask, ``niter=0`` none; and the mask written
+        includes the update after the last model update.
+        Keys, with the default and the CASA name in brackets:
+
+        - ``sidelobe_threshold`` (3.0) [``sidelobethreshold``] : The mask starts
+          from the pixels above this times the largest PSF sidelobe times the
+          peak residual (the sidelobe level) or, when larger,
+          ``noise_threshold`` times the noise.
+        - ``noise_threshold`` (5.0) [``noisethreshold``] : The noise is
+          1.4826 times the median absolute deviation; every threshold is
+          relative to the median of the noise sample.
+        - ``low_noise_threshold`` (1.5) [``lownoisethreshold``] : The mask grows
+          through the pixels above this times the noise or, when larger, the
+          sidelobe level.
+        - ``negative_threshold`` (0.0) [``negativethreshold``] : Above 0, the
+          mask takes the pixels below minus this times the noise or, when
+          lower, minus the sidelobe level.
+        - ``smooth_factor`` (1.0) [``smoothfactor``] : Every part of the mask is
+          smoothed with the clean beam scaled by this.
+        - ``min_beam_fraction`` (0.3) [``minbeamfrac``] : Positive regions
+          smaller than this fraction of the clean beam area are removed before
+          smoothing; 0 keeps them. An unresolved source is removed whatever its
+          signal to noise when ``sidelobe_threshold`` times the largest PSF
+          sidelobe is above exp(-``min_beam_fraction``), and a warning is logged.
+        - ``cut_threshold`` (0.01) [``cutthreshold``] : A smoothed mask is cut
+          at this fraction of its peak, in (0, 1).
+        - ``grow_iterations`` (75) [``growiterations``] : Largest number of
+          binary dilation steps in one update, before smoothing; 0 does not
+          grow it.
+        - ``grow_prune`` (``True``) [``dogrowprune``] : Remove small regions
+          from the grown mask too.
+        - ``min_percent_change`` (-1.0) [``minpercentchange``] : At or above 0,
+          a plane whose threshold is set by the noise stops updating its mask
+          once the ``threshold_per_cycle`` of its model update is the absolute
+          ``threshold`` and the mask then did not change or changed by less
+          than this percentage. Whatever the value, such a plane stops updating
+          when its mask is empty.
+        - ``fast_noise`` (``True``) [``fastnoise``] : Measure the noise on every
+          pixel inside ``primary_beam_limit``. ``False`` measures it outside the
+          mask or, without a mask, on the pixels Chauvenet's criterion leaves.
+    io_engine : {"chunk", "xradio"}
+        I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
+        blobs (and FITS data blocks) directly by byte offset
+        (:mod:`astroviper.utils.io.chunk_io`); ``"xradio"`` reads with XRADIO's
+        loaders and xarray and writes with zarr-python. A Measurement Set v2
+        and CASA or FITS images are read through XRADIO by both. Default
+        ``"chunk"``.
     compute_backend : str
         Engine used to execute the map/reduce graph. ``"dask"`` (default) builds
         a ``dask.delayed`` graph with
@@ -295,18 +826,23 @@ def image_cube_single_field(
     reduce_n_batch : int
         Fan-in per reduce node when ``reduce_mode="tree_n"`` (must be ``>= 2``).
         Ignored for the other modes.
-    output_shard_channels : int, optional
-        If set (requires ``skunk_works=True``), write the output image as Zarr v3
-        **sharded** arrays with this many frequency channels packed into each shard
-        file, instead of one file per channel. Many single-channel tasks then write
-        into shared, pre-created shard files at disjoint offsets (the TACC "single
-        parallel file" pattern), cutting the output file count by up to
-        ``output_shard_channels``x and greatly relieving the parallel-filesystem
-        metadata server. ``None`` (default) keeps one file per channel.
+    image_sharding : dict, optional
+        If set (requires ``io_engine="chunk"``), write the output image as Zarr v3
+        **sharded** arrays with shard shape ``{dimension_name: shard_size}``,
+        e.g. ``{"frequency": 200}`` packs 200 channels into each shard file and
+        ``{"frequency": 32, "l": 2048, "m": 2048}`` also tiles the sky plane.
+        A shard must be a multiple of the on-disk chunk on its dimension
+        (``image_chunking``); a shard larger than the axis is clipped to it,
+        and a dimension not listed gets one shard per node task chunk on
+        ``frequency`` and the full axis elsewhere. Shards may span several node
+        tasks: they write into shared, pre-created shard files at disjoint
+        offsets (the TACC "single parallel file" pattern), cutting the output
+        file count and greatly relieving the parallel-filesystem metadata
+        server. ``None`` (default) keeps one file per written chunk.
     output_image_format : str
         On-disk format of the output image: ``"zarr"`` (default) or ``"fits"``
-        (requires ``skunk_works=True``; incompatible with
-        ``output_shard_channels``). With ``"fits"`` the driver pre-creates one
+        (requires ``io_engine="chunk"``; incompatible with
+        ``image_sharding``). With ``"fits"`` the driver pre-creates one
         XRADIO-conformant FITS file per kept image variable
         (``<image_store>/<VARIABLE>.fits``, readable with
         :func:`xradio.image.open_image`) with a sparse full-cube data area, and
@@ -314,7 +850,11 @@ def image_cube_single_field(
         range, since frequency is the slowest-varying FITS axis -- directly
         into the shared files (no locking, no file creation). Kept
         beam-fit-params variables become CASA-style multi-beam ``BEAMS`` table
-        extensions. uv-domain / complex variables cannot be written to FITS.
+        extensions, whose rows of planes without a fit hold the beam ``tclean``
+        gives them, except that a ``restoring_beam`` is the header beam
+        (``BMAJ``, ``BMIN``, ``BPA``) of the restored images; without one the
+        primary beam corrected image has no beam.
+        uv-domain / complex variables cannot be written to FITS.
     task_time_kill_switch_seconds : float, optional
         Watchdog: if a node task's total wall time exceeds this many seconds, it
         writes an error log with that task's full timing breakdown and then raises,
@@ -331,79 +871,323 @@ def image_cube_single_field(
         scalar ``sample_interval_seconds``. Per-task attribution is exact only
         with one concurrent task per worker process. Requires ``psutil``.
         ``None`` (default) disables monitoring.
+    msv2_open_options : dict, optional
+        Options of XRADIO's ``xradio_msv2`` engine for a Measurement Set v2
+        ``ps_store`` (ignored for a processing set); they override the
+        driver's defaults: ``with_pointing=False`` (the imaging does not read
+        the pointing) and ``partition_cache="read"`` unless the environment
+        variable ``XRADIO_MSV2_PARTITION_CACHE`` is set (partitions stored in
+        the Measurement Set by an earlier open are used, but none are stored:
+        the run never writes into its input). A ``partition_cache`` mode that
+        stores partitions (``"auto"`` or ``"rebuild"``), given here or in that
+        environment variable, writes them into the Measurement Set (an
+        ``XRADIO_PARTITIONS`` sub-table). Other engine options include
+        ``partition_scheme`` (default ``[]``, as the converter's, so the MSv4s
+        are those of a default conversion) and ``skip_columns``.
+        ``array_backend`` and ``scan_intents`` are set by the driver and
+        refused here (``ValueError``; pass the ``scan_intents`` parameter).
+        ``None`` (default): the defaults.
+    report : str, optional
+        Make a report of the run: ``"html"`` (one self contained file) or
+        ``"pdf"``, written next to the output store as
+        ``<name>_report.html`` or ``<name>_report.pdf`` (``cube.img.zarr``
+        gives ``cube_report.html``), or ``"notebook"``, displayed in the
+        calling Jupyter notebook. The report has a processing section common
+        to all distributed applications (performance measures, timing, task
+        stream, task times and, with ``monitor_resources_seconds``, the CPU,
+        memory and I/O of the cluster, of every worker slot and of the tasks)
+        and a results section of the application's own; the products it
+        makes with other distributed applications are kept in
+        ``<name>_report_files`` next to the output store. It is made after
+        the output is written: a failure while making it is logged and leaves
+        the results intact. The reports of ``image_cube_single_field`` and
+        ``simulate_processing_set`` start with the parameters of the call and
+        the kernels that ran: for them a ``kernels`` selection without a
+        ``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the
+        results do not change).
+        The report of a finished run can also be made later, from the dict
+        it returns, with
+        :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.make_report`
+        (a run without ``report`` records less for it; see its Notes).
+        ``None`` (default): no report.
+    report_known_sky_image : str, optional
+        For the report (made with ``report``, or later by :func:`make_report`,
+        which reads it from ``"report_arguments"``): a Zarr image store whose
+        ``SKY`` variable is the known sky in Jy/pixel on the image grid, such
+        as the sky a simulation predicted the visibilities from. The report's
+        maximum over frequency then also compares the images with it (see the
+        ``known_sky_image`` parameter of
+        :func:`~astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report`).
+        ``None`` (default): no comparison.
+    find_continuum_first_round : bool, optional
+        Also make findContinuum's first round of the Stokes I cube as each
+        chunk is written, into a store next to the image store
+        (``cube.img.zarr`` gives ``cube_find_continuum_first_round.zarr``,
+        store version 3): per channel the primary-beam limit mask at the
+        ``primary_beam_limit`` of ``cycle_control_params`` (0.2,
+        findContinuum's default, when the key is absent, although cube
+        imaging then cleans to a limit of 0) and the spectrum mask above
+        0.21 inside it, their tile occupancy, the count, minimum and maximum
+        of the finite residual and the count and minimum of the finite
+        primary beam inside the limit, and with the Dask backend the
+        integrated and maximum moments of the residual of every spectral
+        window (a linear run of channels), accumulated in the worker
+        processes and merged after the imaging. The store is bound to the
+        cube as written and refused for any other. A part of the first round
+        that cannot be written (after the retries of transient I/O errors)
+        leaves it, or a window's moments, incomplete and is logged; the
+        imaging goes on. If the imaging compute raises, the worker processes
+        drop the moments of the run and their slots are removed. Keeps the
+        variables find_continuum reads (``sky_residual``, ``primary_beam``
+        and ``beam_fit_params_point_spread_function``). Needs Stokes I and
+        ``output_image_format="zarr"``. Default ``False``.
+    parameters_file : str, optional
+        JSON file whose ``"image_cube_single_field"`` block gives the
+        arguments, as
+        :func:`~astroviper.distributed_applications.imaging.image_cube_single_field_delphi.image_cube_single_field_delphi`
+        writes it (every argument but this one, so that
+        ``image_cube_single_field(parameters_file=...)`` reproduces its run).
+        An argument passed in the call replaces the file's value as a whole
+        (an ``image_params`` given replaces the file's ``image_params``).
+        ``None`` (default): every argument comes from the call.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
+
+    input_checked : bool, optional
+        Skip configuration checks already performed by the calling layer.
+        Runtime checks on newly created data always remain active. For graph nodes
+        using an input_params dictionary, its input_checked entry also carries this
+        flag. Set it only for an unchanged configuration in the same imaging mode.
+
     Returns
     -------
     dict
-        ``{"timing_node_tasks", "deconvolution", "timing_distributed_application"}``:
+        ``{"timing_node_tasks", "deconvolution", "image_statistics",
+        "timing_distributed_application", "compute_resources",
+        "report_arguments", "report"}``:
 
         * ``"timing_node_tasks"`` is a :class:`pandas.DataFrame` with one row per
           frequency chunk and a ``T_*`` column per processing function (the
           per-node-task timings concatenated across chunks).
-        * ``"deconvolution"`` is the merged per-plane
-          :class:`~astroviper.processing_functions.imaging.utils.return_dict.ReturnDict`
+        * ``"deconvolution"`` is the merged per-plane ``imaging_dict``
+          (:mod:`~astroviper.processing_functions.imaging.utils.imaging_dict`)
           of convergence statistics (global channel numbering).
+        * ``"image_statistics"`` is ``{image_variable_key: xarray.Dataset}``
+          (``"sky_residual"``, ``"sky_restored"``, ``"sky_model"``, ... --
+          whichever were in memory in the node tasks; not ``"sky_model"``
+          when ``max_iter`` or ``max_cycles`` is 0) of NaN-ignoring
+          per-plane statistics over ``(l, m)``, each dataset with dims
+          ``(time, frequency, polarization)`` covering the whole cube in
+          frequency order and one variable per statistic (``mean``, ``median``,
+          ``max``, ``min``, ``peak``, ``sum``, ``rms``, ``std``, ``mad_sigma``,
+          ``n_pixels`` and their ``_masked`` twins over the valid area --
+          the clean mask, or ``PRIMARY_BEAM > primary_beam_limit`` when no
+          mask exists, e.g. ``max_iter=0``); see
+          :func:`~astroviper.processing_functions.image_analysis.plane_statistics.calculate_plane_statistics`.
+          Computed in every node task right before its chunk is written.
         * ``"timing_distributed_application"`` is a dict of the driver-level
           step timings (``T_*`` seconds: building/writing the empty image,
-          building the graph, computing it, consolidating metadata) plus the
-          grand total ``T_total``.
+          opening the input, building the graph, computing it, writing
+          find_continuum's first round and draining its moments, consolidating
+          metadata; ``T_add_lazy_input_data`` is ``0.0`` for a processing set,
+          the first-round steps without ``find_continuum_first_round``) plus
+          the grand total ``T_total``.
+        * ``"compute_resources"``: what the graphs ran on, see
+          :func:`astroviper.utils.data_partitioning.get_compute_resources`.
+        * ``"report_arguments"``, with or without ``report``: what the report
+          of the run reads besides this dict, the keyword arguments that
+          :func:`make_report` passes to the report function:
+          ``image_store`` (the store written), ``output_image_format``,
+          ``image_data_variables_keep`` (the variables written),
+          ``restoring_beam``, ``planes_without_fit`` (FITS output: which
+          planes ``(frequency, polarization)`` of each image variable had no
+          beam fit before the run filled its ``BEAMS`` rows; ``None`` for
+          Zarr), ``parameters`` (a copy of the call's arguments, those of a
+          ``parameters_file`` included), ``kernels`` (the value the node
+          tasks were given), ``parameter_defaults`` (the defaults of this
+          function's signature), ``kernel_selection`` (``{kernel:
+          implementation}`` of ``kernels``; ``None`` without),
+          ``known_sky_image`` (``report_known_sky_image``), ``fft_backend``
+          and ``processing_function_threads`` (as resolved).
+        * ``"report"`` is the path of the report file written (``None``
+          without one, for ``report="notebook"`` and when the report failed;
+          :func:`make_report` makes it later from this dict). With a report
+          the image statistics of the residual also hold ``entropy``, the
+          entropy of every plane's final residual.
+        * ``"find_continuum_first_round"`` (with
+          ``find_continuum_first_round=True``) is ``{"store",
+          "primary_beam_limit", "complete", "moments_complete"}``: the path of
+          the first-round store, the ``primary_beam_limit`` of
+          ``cycle_control_params`` (0.2 when the key is absent), ``True``, and
+          per spectral window whether its moments are in the store (every
+          channel added exactly once, every slot saved and merged; never with
+          MPI); ``None`` when a chunk or its first round could not be
+          written. The records of the moments' drain (``stage``
+          ``"first_round_pop"`` and ``"first_round_merge"``) are added to
+          ``"timing_reduce_nodes"``.
+
+    Notes
+    -----
+    The report (made by :func:`make_report`, see
+    :func:`~astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report`)
+    starts with the parameters of the call and the kernels that ran; its
+    results section: cross sections of the point spread function (Stokes I,
+    centre channel) with the fitted Gaussian and the pixels across its beam;
+    the samples beyond the uv grid, which the gridders leave out (a run with
+    a report counts them in its node task timing, ``uv_grid_*``; every run
+    logs a warning about them); with a ``restoring_beam``, that beam, the
+    axes of the PSF fit of every channel against it and the channels whose
+    residual was left unconvolved and unscaled; the maximum over frequency
+    (``moments``) of the residual, the model and the primary beam corrected
+    restored image per Stokes plane; the brightest sources with zooms; every
+    per-plane statistic of the residual, the model and the restored images,
+    and per channel the cycle control stop codes, the occurrences of the
+    model update stop codes, the iterations, the imaging cycles, the peak
+    residual at the start of the first model update and at the end, the
+    final residual entropy and the residual RMS; every imaging cycle; and
+    the first residual (the dirty image) against the final one. With a
+    report and a kept
+    ``point_spread_function``, or a report and a ``restoring_beam``,
+    ``beam_fit_params_point_spread_function`` is kept too. With
+    ``restore=True``, ``beam_fit_params_sky_restored`` is kept: the beams the
+    restore applied (the ``restoring_beam``, or without one the PSF beam of
+    the first Stokes plane in every plane of its channel), planes without a
+    fit holding the beam ``tclean`` gives them, the first beam of largest area
+    of the planes with one (a circle of 1e-6 arcsec when no plane has one).
+
+    A :class:`types.MappingProxyType` (a read-only mapping) in the arguments,
+    also inside a dict, list or tuple, is taken as a dict. The arguments are
+    then deep-copied for ``"report_arguments"`` before any work: one that
+    :func:`copy.deepcopy` cannot copy raises ``TypeError``.
+
+    The Zarr image store is created with :func:`xradio.image.write_image`.
+    XRADIO versions that give image Zarr stores the ``.img.zarr`` extension
+    give it to an ``image_store`` without it (``cube.zarr`` gives
+    ``cube.img.zarr``), and the image is written to that store; an
+    ``image_store`` that ends in ``.img.zarr`` is kept by every version.
+
+    Deploying a Measurement Set v2 ``ps_store``: python-casacore holds the
+    GIL, so the Measurement Set reads of one process do not overlap. Run Dask
+    with one thread per worker process (``threads_per_worker=1``) or the MPI
+    backend; ``processing_function_threads`` still threads the C++ kernels
+    and the writes. Every task reads the storage tiles of the Measurement Set
+    that hold its channels, so check the DATA (or CORRECTED_DATA) tile shape
+    before an at-scale run: when a tile spans every channel of a spectral
+    window, every task reads whole rows, and converting the Measurement Set
+    first (:func:`xradio.measurement_set.convert_msv2_to_processing_set`) or
+    using fewer, wider tasks is faster.
     """
+    # The call as made, for the report: a copy, which the caller's later
+    # changes do not reach and which shares no default list of this function.
+    call_parameters = copy.deepcopy(dict(locals()))
+    from astroviper.utils.data_partitioning import resolve_processing_function_threads
+
+    processing_function_threads = resolve_processing_function_threads(
+        processing_function_threads, compute_backend
+    )
+
+    if not input_checked:
+        from astroviper.processing_functions.imaging.config_check import (
+            CUBE_SINGLE_FIELD,
+            check_config,
+        )
+
+        check_config(locals(), mode=CUBE_SINGLE_FIELD, require_complete=True)
+        if find_continuum_first_round:
+            from astroviper.processing_functions.imaging.config_check import (
+                check_find_continuum_first_round,
+            )
+
+            check_find_continuum_first_round(image_params, output_image_format)
+
+    from astroviper.utils.io.image_store import check_image_output_destination
+
+    check_image_output_destination(
+        image_store, overwrite=overwrite, output_image_format=output_image_format
+    )
 
     import time
 
-    import dask
     import toolviper.utils.logger as logger
     from graphviper.graph_tools import (
-        generate_dask_workflow,
         map,
-        processes_with_mpi,
         reduce,
     )
-    from graphviper.graph_tools.coordinate_utils import make_parallel_coord
-    from xradio.image import write_image
     from xradio.measurement_set import open_processing_set
 
-    from astroviper.utils.data_group_tools import modify_data_groups_xds
-    from astroviper.utils.io import (
-        create_empty_data_variables_on_disk,
-        image_data_groups_for_kept_variables,
+    from astroviper.distributed_applications.imaging.driver_steps import (
+        check_task_inputs,
+        get_data_group_of_tasks,
+        load_clean_mask,
+        log_driver_timing,
+        make_empty_image_xds,
+        make_frequency_parallel_coords,
+        map_tasks_to_input,
+        select_correlations,
     )
+    from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
+        complete_primary_beam_params,
+    )
+    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
+        correlation_selection,
+        correlations_for_stokes,
+    )
+    from astroviper.utils.io.image_store import (
+        create_empty_data_variables_on_disk,
+        write_zarr_image_store,
+    )
+    from astroviper.utils.io.measurement_set_v2 import is_measurement_set_v2
+    from astroviper.utils.task_records import with_resource_usage
 
     if compressor is None:
         compressor = Blosc(cname="lz4", clevel=5)
 
-    assert memory_mode == "in_memory", (
-        "Currently only in_memory is supported for memory_mode is implemented."
+    # A Measurement Set v2 is read through XRADIO's xradio_msv2 engine by both
+    # I/O engines. Checked here, before anything is written.
+    input_is_msv2 = is_measurement_set_v2(ps_store)
+    from astroviper.processing_functions.imaging.config_check.param_check_driver_workflow import (
+        check_input_storage,
     )
 
-    # Sharded output is written by the concurrent direct-blob (skunk_works) writer;
-    # the standard write path cannot safely write partial shards concurrently, so
-    # creating sharded arrays without it would corrupt the output. Fail fast rather
-    # than silently create sharded arrays a non-concurrent writer will clobber.
-    if output_shard_channels is not None and not skunk_works:
-        raise ValueError(
-            "output_shard_channels requires skunk_works=True (sharded output is "
-            "written by the concurrent direct-blob writer)."
-        )
+    check_input_storage(locals(), input_is_msv2=input_is_msv2)
+    if input_is_msv2:
+        from astroviper.utils.io.measurement_set_v2_input import require_msv2_engine
 
-    # FITS output is written by the concurrent direct-pwrite (skunk_works) FITS
-    # writer into files pre-created by this driver; the standard write path has
-    # no FITS support, and Zarr sharding does not apply to FITS files.
-    if output_image_format == "fits":
-        if not skunk_works:
-            raise ValueError(
-                "output_image_format='fits' requires skunk_works=True (FITS "
-                "output is written by the concurrent direct-pwrite writer)."
-            )
-        if output_shard_channels is not None:
-            raise ValueError(
-                "output_shard_channels does not apply to FITS output "
-                "(output_image_format='fits')."
-            )
+        require_msv2_engine()
 
-    # When restoring, the restored sky must be created on disk and written, so
-    # ensure it is in the keep list (without mutating the caller's list).
-    if restore and "sky_restored" not in image_data_variables_keep:
-        image_data_variables_keep = list(image_data_variables_keep) + ["sky_restored"]
+    clean_mask_array = load_clean_mask(clean_mask, image_params["image_size"])
+
+    image_data_variables_keep = _kept_image_variables(
+        image_data_variables_keep,
+        restore,
+        restoration_output,
+        restoring_beam,
+        report,
+        find_continuum_first_round,
+    )
 
     # Every driver step is timed into ``timing_distributed_application``; the
     # individual per-step timing log messages are replaced by the formatted
@@ -411,68 +1195,197 @@ def image_cube_single_field(
     timing_distributed_application = {}
     application_start = time.time()
 
-    # Create an empty image on disk with the correct coordinates and dimensions.
-    start = time.time()
-    img_xds = make_empty_sky_image(
-        phase_center=image_params["phase_direction"],
-        image_size=image_params["image_size"],
-        cell_size=image_params["cell_size"],
-        frequency_coords=image_params["frequency_coords"],
-        pol_coords=image_params["polarization_coords"],
-        time_coords=image_params["time_coords"],
-        do_sky_coords=False,
+    # The residual update grids in the instrument basis and the model update
+    # deconvolves in Stokes, so the requested Stokes planes fix the correlations
+    # that are loaded and gridded. Checked here, before anything is created.
+    correlation_coords = correlations_for_stokes(
+        image_params["polarization_coords"], instrument_polarization_basis
     )
-    timing_distributed_application["T_make_empty_image_xds"] = time.time() - start
+    # The input is opened and checked before anything is written, so that an
+    # error (no MSv4 left after scan_intents, antennas without a primary beam, a
+    # Measurement Set v2 that the engine cannot read or without the data group)
+    # leaves no image behind. Lazy: only the metadata is read.
+    start = time.time()
+    if input_is_msv2:
+        from astroviper.utils.io.measurement_set_v2_input import (
+            check_data_group_msv2,
+            open_processing_set_msv2,
+        )
 
-    # Register the image data groups for the kept variables so the on-disk
-    # store carries the same group layout the node tasks build in memory
-    # (make_empty_sky_image only stamps an empty "base" placeholder, which is
-    # dropped here in favor of the real groups).
-    img_xds.attrs.get("data_groups", {}).pop("base", None)
-    for data_group_name, data_group in image_data_groups_for_kept_variables(
-        image_data_variables_keep
-    ).items():
-        modify_data_groups_xds(
+        ps_xdt = open_processing_set_msv2(
+            ps_store, scan_intents=scan_intents, msv2_open_options=msv2_open_options
+        )
+        check_data_group_msv2(ps_xdt, processing_set_data_group_name)
+    else:
+        ps_xdt = open_processing_set(ps_store, scan_intents=scan_intents)
+    timing_distributed_application["T_open_processing_set"] = time.time() - start
+    if len(ps_xdt) == 0:
+        raise ValueError("The Processing Set is empty after the requested selection.")
+    # One beam for all tasks.
+    primary_beam_params = complete_primary_beam_params(primary_beam_params, ps_xdt)
+
+    # Create an empty image on disk with the correct coordinates and dimensions.
+    img_xds = make_empty_image_xds(
+        image_params,
+        image_data_variables_keep,
+        "image_cube_single_field",
+        timing_distributed_application,
+    )
+
+    timing_distributed_application["T_write_empty_image"] = 0.0
+
+    # Determine the mapping parallelism (the number of frequency chunks, one
+    # node task per chunk). Cube imaging always maps over frequency, so the
+    # only consulted entry of n_mapping_parallelism is "frequency" (validated
+    # above); None auto-determines the count.
+    start = time.time()
+    n_frequency_chunks = int(
+        calculate_mapping_parallelism_for_cube_imaging(
             img_xds,
-            data_group_out_name=data_group_name,
-            data_group_out=data_group,
-            description="Created by the image_cube_single_field driver; "
-            "populated by its node tasks.",
-        )
-
-    start = time.time()
-    if output_image_format == "zarr":
-        write_image(
-            img_xds, imagename=image_store, out_format="zarr", overwrite=overwrite
-        )
-    # For FITS output the empty files (headers + sparse data areas) are created
-    # after the processing set is opened, so the TELESCOP keyword can be read
-    # from it.
-    timing_distributed_application["T_write_empty_image"] = time.time() - start
-
-    # Determine number of chunks
-    start = time.time()
-    n_chunks = int(
-        calculate_number_of_chunks_for_cube_imaging(
-            img_xds, single_precision_image, n_chunks, thread_info
+            single_precision_image,
+            None
+            if n_mapping_parallelism is None
+            else n_mapping_parallelism["frequency"],
+            thread_info,
+            exact_psf_subtraction=cycle_control_params.get(
+                "exact_psf_subtraction", False
+            ),
+            fft_padding=image_params.get("fft_padding"),
         )
     )
 
     # Make Parallel Coords
-    parallel_coords = {}
-    parallel_coords["frequency"] = make_parallel_coord(
-        coord=img_xds.frequency, n_chunks=n_chunks
+    parallel_coords, frequency_boundaries = make_frequency_parallel_coords(
+        img_xds, n_frequency_chunks
     )
-    logger.info(
-        "Number of frequency chunks ... : "
-        + str(len(parallel_coords["frequency"]["data_chunks"]))
+
+    # Check write alignment against the constructed image and automatic tasks.
+    from astroviper.processing_functions.imaging.config_check.output import (
+        check_output_layout,
+    )
+
+    check_output_layout(
+        locals(), parallel_coords=parallel_coords, image_shape=dict(img_xds.sizes)
     )
     timing_distributed_application["T_determine_chunks_and_parallel_coords"] = (
         time.time() - start
     )
 
+    timing_distributed_application["T_create_empty_data_variables"] = 0.0
+
+    input_params = {}
+    # Cube nodes obtain their frequency slice and precomputed
+    # channel boundaries in task_coords, not the full axis in each payload.
+    input_params["image_params"] = {
+        name: value
+        for name, value in image_params.items()
+        if name != "frequency_coords"
+    }
+    # Each task's image covers its own channels; the whole image's spectral
+    # reference keeps its velocities equal to the image store's.
+    input_params["image_frequency_attrs"] = dict(img_xds.frequency.attrs)
+    input_params["imaging_weights_params"] = imaging_weights_params
+    input_params["image_store"] = image_store
+    input_params["input_data_store"] = ps_store
+    input_params["input_checked"] = True
+    input_params["processing_set_data_group_name"] = processing_set_data_group_name
+    input_params["image_data_variables_keep"] = image_data_variables_keep
+    input_params["memory_mode"] = memory_mode
+    input_params["processing_function_threads"] = processing_function_threads
+    input_params["cycle_control_params"] = cycle_control_params
+    input_params["gridder"] = gridder
+    input_params["deconvolver"] = deconvolver
+    input_params["instrument_polarization_basis"] = instrument_polarization_basis
+    input_params["single_precision_image"] = single_precision_image
+    input_params["fft_backend"] = fft_backend
+    input_params["kernels"] = kernels
+    input_params["restore"] = restore
+    input_params["restoration_output"] = restoration_output
+    input_params["restoring_beam"] = (
+        None if restoring_beam is None else [float(value) for value in restoring_beam]
+    )
+    input_params["psf_fitting_method"] = psf_fitting_method
+    input_params["gridding_kernel_params"] = gridding_kernel_params
+    input_params["primary_beam_params"] = primary_beam_params
+    input_params["clean_mask"] = clean_mask_array
+    input_params["auto_mask_params"] = auto_mask_params
+    input_params["io_engine"] = io_engine
+    input_params["image_chunking"] = image_chunking
+    input_params["image_sharding"] = image_sharding
+    input_params["output_image_format"] = output_image_format
+    input_params["task_time_kill_switch_seconds"] = task_time_kill_switch_seconds
+    input_params["report_statistics"] = report is not None
+
+    node_task_data_mapping = map_tasks_to_input(
+        parallel_coords,
+        ps_xdt,
+        img_xds,
+        frequency_boundaries,
+        timing_distributed_application,
+    )
+
+    # Load only the correlations that are needed: their index positions are
+    # added to the selection of every measurement set that holds more (or
+    # differently ordered) correlations. A set that holds exactly the needed
+    # ones keeps its selection unchanged.
+    select_correlations(
+        node_task_data_mapping,
+        {
+            ms_name: correlation_selection(
+                ms_xdt.polarization.values, correlation_coords, ms_name
+            )
+            for ms_name, ms_xdt in ps_xdt.items()
+        },
+    )
+
+    # Measurement Set v2: every task gets the lazily indexed data-group
+    # variables of its final data selection (mapping key "lazy_input_data",
+    # forwarded by graphviper's map to the node task), which it reads itself
+    # through XRADIO's engine. Nothing is read here.
+    timing_distributed_application["T_add_lazy_input_data"] = 0.0
+    if input_is_msv2:
+        from astroviper.utils.io.measurement_set_v2_input import add_lazy_input_data
+
+        start = time.time()
+        add_lazy_input_data(
+            ps_xdt, node_task_data_mapping, processing_set_data_group_name
+        )
+        timing_distributed_application["T_add_lazy_input_data"] = time.time() - start
+
+    from astroviper.processing_functions.imaging.config_check import CUBE_SINGLE_FIELD
+
+    spectral_diagnostics = check_task_inputs(
+        node_task_data_mapping,
+        ps_xdt,
+        locals(),
+        image_params=image_params,
+        mode=CUBE_SINGLE_FIELD,
+        timing=timing_distributed_application,
+    )
+    img_xds.attrs["input_validation"] = spectral_diagnostics
+
+    # The chunk engine's node-task loader reconstructs the processing set from the
+    # data group's variables only, so it needs the resolved role->variable
+    # mapping. Read it once here and forward it to every node task rather than
+    # re-reading it per task. (The lazy inputs of a Measurement Set v2 carry
+    # each MSv4's own data group instead.)
+    if io_engine == "chunk" and not input_is_msv2:
+        input_params["data_group"] = get_data_group_of_tasks(
+            node_task_data_mapping, ps_xdt, processing_set_data_group_name
+        )
+
+    start = time.time()
+    if output_image_format == "zarr":
+        # The store written can differ from the image_store given (the
+        # ".img.zarr" extension of newer XRADIO versions); everything below
+        # uses the store written.
+        image_store = write_zarr_image_store(img_xds, image_store, overwrite=overwrite)
+    # For FITS output the empty files (headers + sparse data areas) are created
+    # after the processing set is opened, so the TELESCOP keyword can be read
+    # from it.
+    timing_distributed_application["T_write_empty_image"] = time.time() - start
+
     # Add nan images (these will be overwritten with the actual image data but this ensures the coordinates and dtypes are correct and allows for lazy writing of the data)
-    # create_empty_data_varable_on_disk(zarr_store, dv_names, dims, shape, chunk, variable_dtype, compressor)
     start = time.time()
     if output_image_format == "zarr":
         create_empty_data_variables_on_disk(
@@ -483,62 +1396,24 @@ def image_cube_single_field(
             compressor=compressor,
             double_precision=not single_precision_image,
             data_variable_definitions="imaging",
-            shard_channels=output_shard_channels,
+            image_chunking=image_chunking,
+            image_sharding=image_sharding,
+        )
+    first_round_params = None
+    if find_continuum_first_round:
+        from astroviper.distributed_applications.imaging.find_continuum_first_round import (
+            create_find_continuum_first_round,
+        )
+
+        first_round_params = create_find_continuum_first_round(
+            image_store,
+            img_xds,
+            cycle_control_params.get("primary_beam_limit", 0.2),
+            compute_backend,
         )
     timing_distributed_application["T_create_empty_data_variables"] = (
         time.time() - start
     )
-
-    zarr_meta = {}
-
-    input_params = {}
-    input_params["image_params"] = image_params
-    input_params["imaging_weights_params"] = imaging_weights_params
-    input_params["zarr_meta"] = zarr_meta
-    input_params["to_disk"] = True
-    input_params["polarization"] = img_xds.polarization.data
-    input_params["time"] = [0]
-    input_params["compressor"] = compressor
-    input_params["image_store"] = image_store
-    input_params["input_data_store"] = ps_store
-    input_params["processing_set_data_group_name"] = processing_set_data_group_name
-    input_params["image_data_variables_keep"] = image_data_variables_keep
-    input_params["memory_mode"] = memory_mode
-    input_params["cache_directory"] = cache_directory
-    input_params["write_visibility_model_to_ps"] = write_visibility_model_to_ps
-    input_params["write_imaging_weights_to_ps"] = write_imaging_weights_to_ps
-    input_params["clear_cache"] = clear_cache
-    input_params["processing_function_threads"] = processing_function_threads
-    input_params["iteration_control_params"] = iteration_control_params
-    input_params["gridder"] = gridder
-    input_params["deconvolver"] = deconvolver
-    input_params["instrument_polarization_basis"] = instrument_polarization_basis
-    input_params["single_precision_image"] = single_precision_image
-    input_params["fft_backend"] = fft_backend
-    input_params["restore"] = restore
-    input_params["skunk_works"] = skunk_works
-    input_params["output_shard_channels"] = output_shard_channels
-    input_params["output_image_format"] = output_image_format
-    input_params["task_time_kill_switch_seconds"] = task_time_kill_switch_seconds
-
-    from graphviper.graph_tools.coordinate_utils import (
-        get_disk_chunk_sizes,
-        interpolate_data_coords_onto_parallel_coords,
-    )
-
-    start = time.time()
-    ps_xdt = open_processing_set(ps_store, scan_intents=scan_intents)
-    timing_distributed_application["T_open_processing_set"] = time.time() - start
-
-    # The skunk-works node-task I/O path reconstructs the processing set from the
-    # data group's variables only, so it needs the resolved role->variable
-    # mapping. Read it once here (from the first MS) and forward it to every
-    # node task rather than re-reading it per task.
-    if skunk_works:
-        first_ms = next(iter(ps_xdt.values()))
-        input_params["data_group"] = first_ms.ds.attrs["data_groups"][
-            processing_set_data_group_name
-        ]
 
     # FITS output: pre-create one XRADIO-conformant FITS file per kept image
     # variable (complete header + sparse full-cube data area + zero-filled
@@ -546,63 +1421,50 @@ def image_cube_single_field(
     # here -- after the processing set is open -- so TELESCOP can be read from
     # it; timed into the same slot the Zarr path uses for its empty variables.
     if output_image_format == "fits":
-        from astroviper.node_tasks.imaging.utils import create_empty_fits_images
-
         start = time.time()
-        first_ms = next(iter(ps_xdt.values()))
-        telescope_name = (
-            first_ms.ds.attrs.get("observation_info", {}).get("telescope_name")
-            or "UNKNOWN"
-        )
-        create_empty_fits_images(
+        _create_empty_fits_images(
             image_store,
             img_xds,
             image_data_variables_keep,
-            double_precision=not single_precision_image,
-            telescope_name=telescope_name,
-            overwrite=overwrite,
+            single_precision_image,
+            ps_xdt,
+            overwrite,
+            restoring_beam,
         )
         timing_distributed_application["T_create_empty_data_variables"] += (
             time.time() - start
         )
 
-    start = time.time()
-    node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
-        parallel_coords, ps_xdt
-    )
-    timing_distributed_application["T_interpolate_data_coords"] = time.time() - start
+    input_params["image_store"] = image_store
+    input_params["find_continuum_first_round_params"] = first_round_params
+    # Preflight diagnostics belong to the output metadata and driver result;
+    # cube nodes do not consume them.
+    if report is not None:
+        from astroviper.distributed_applications.reports.report import report_kernels
 
-    # Auto-detect native on-disk chunk sizes if not supplied by the caller.
-    if disk_chunk_sizes == "Auto":
-        disk_chunk_sizes = get_disk_chunk_sizes(ps_xdt, parallel_coords)
-        logger.info("Auto-detected disk chunk sizes: " + str(disk_chunk_sizes))
-    elif isinstance(disk_chunk_sizes, str):
-        # If disk_chunk_sizes is a string but not "Auto", treat as None
-        disk_chunk_sizes = None
-
-    # frequency_coords is not used by node tasks (they use task_coords["frequency"]["data"])
-    # so remove it to avoid embedding the full frequency axis in every task in the graph.
-    input_params["image_params"] = {
-        k: v for k, v in image_params.items() if k != "frequency_coords"
-    }
+        # The report says which implementation ran each kernel call: a
+        # selection is traced (see report_kernels; results unchanged).
+        kernels = report_kernels(kernels, image_store)
+        input_params["kernels"] = kernels
 
     # Sharded output: dispatch the tasks in shard-interleaved "waves" (each wave
     # touches every shard file once) so the concurrently running tasks write to
     # all shard files -- and hence all Lustre OSTs -- instead of piling onto the
     # few shards that consecutive task_ids share. Derived from the on-disk shard
     # layout of the first kept variable, for any combination of sharded dims.
+    # With find_continuum's moments the waves run one spectral window at a
+    # time, so that a worker saves each window's moments about once.
     task_priorities = None
-    if skunk_works and output_shard_channels:
-        from astroviper.node_tasks.imaging.utils import compute_shard_task_priorities
-
-        task_priorities = compute_shard_task_priorities(
-            image_store, image_data_variables_keep[0], node_task_data_mapping
+    if io_engine == "chunk" and image_sharding:
+        task_priorities = _shard_task_priorities(
+            image_store,
+            image_data_variables_keep,
+            node_task_data_mapping,
+            first_round_params,
         )
 
-    # Create Map Graph. The node task has an explicit, NumPy-documented,
-    # standalone signature; graphviper's map() adapts it to the single
-    # ``input_params`` dict calling convention automatically (forwarding only the
-    # keys the node task declares), so it can be passed directly.
+    # The node task has an explicit, NumPy-documented standalone signature;
+    # graphviper adapts the input_params dictionary to its declared arguments.
     start = time.time()
     viper_graph = map(
         input_data=ps_xdt,
@@ -610,12 +1472,6 @@ def image_cube_single_field(
         node_task=node_tasks.imaging.image_cube_single_field,
         input_params=input_params,
         in_memory_compute=False,
-        # data_loading_task=_load_processing_set_chunk,
-        data_loading_task=None,
-        disk_chunk_sizes=disk_chunk_sizes,
-        load_node_input_params={
-            "processing_set_data_group_name": processing_set_data_group_name
-        },
         monitor_resources_seconds=monitor_resources_seconds,
         task_priorities=task_priorities,
     )
@@ -631,215 +1487,801 @@ def image_cube_single_field(
     )
     timing_distributed_application["T_create_map_reduce_graph"] = time.time() - start
 
+    # One consolidated pre-compute summary of how the work is parallelized and
+    # how the output image is laid out on disk (mapping parallelism, sharding,
+    # chunking), so every run's log records the layout it actually used.
+    n_map_tasks = len(parallel_coords["frequency"]["data_chunks"])
+    _log_parallelism_and_layout(
+        parallel_coords, output_image_format, image_sharding, image_chunking
+    )
+
     # Compute cube. Two interchangeable backends execute the same backend-agnostic
     # viper_graph: the default Dask backend (generate_dask_workflow + dask.compute)
     # or the MPI backend (processes_with_mpi on an mpi4py.futures manager-worker
     # pool, selected with compute_backend="mpi" and launched via
     # `python -m mpi4py.futures`). The MPI backend builds no dask.delayed graph, so
     # there is no separate "generate" step (T_generate_dask_graph = 0).
-    if compute_backend == "mpi":
-        if vizualize_graph:
-            logger.warning(
-                "vizualize_graph is ignored for compute_backend='mpi' (no "
-                "dask.delayed graph is built)."
-            )
-        timing_distributed_application["T_generate_dask_graph"] = 0.0
-        start = time.time()
-        return_dict = processes_with_mpi(viper_graph, mpi_cluster_setup)
-        end = time.time()
-        timing_distributed_application["T_compute_dask_graph"] = end - start
-        # ABSOLUTE anchors of the compute call, saved with the overall row so
-        # the task-stream analysis can place the compute window on the same
-        # wall clock as the per-task start_unixtime values (exposing the
-        # pre-first-task cold-start gap directly instead of reconstructing it
-        # from creation_date).
-        timing_distributed_application["compute_start_unixtime"] = start
-        timing_distributed_application["compute_end_unixtime"] = end
-    elif compute_backend == "dask":
-        start = time.time()
-        dask_graph = generate_dask_workflow(viper_graph)
-        timing_distributed_application["T_generate_dask_graph"] = time.time() - start
+    imaging_dict, compute_resources = _compute_cube_graph(
+        viper_graph,
+        compute_backend,
+        mpi_cluster_setup,
+        vizualize_graph,
+        processing_function_threads,
+        first_round_params,
+        timing_distributed_application,
+    )
 
-        if vizualize_graph:
-            dask.visualize(dask_graph, filename="cube_imaging.png")
+    # Planes without a fit (a flagged channel, a failed fit, a skipped task)
+    # take the beam tclean gives them, now that every task has written its
+    # beams, and before the report, during which the teardown watchdog that
+    # processes_with_mpi arms can end the process.
+    planes_without_fit = None
+    if output_image_format == "fits":
+        from astroviper.utils.io.chunk_io import fill_fits_beams_without_fit
 
-        start = time.time()
-        return_dict = dask.compute(dask_graph)[0]
-        end = time.time()
-        timing_distributed_application["T_compute_dask_graph"] = end - start
-        # Same absolute compute-call anchors as the MPI branch (see above).
-        timing_distributed_application["compute_start_unixtime"] = start
-        timing_distributed_application["compute_end_unixtime"] = end
-    else:
-        raise ValueError(
-            f"Unknown compute_backend {compute_backend!r}; expected 'dask' or 'mpi'."
+        planes_without_fit = fill_fits_beams_without_fit(
+            image_store, image_data_variables_keep
         )
+    elif "beam_fit_params_sky_restored" in image_data_variables_keep:
+        from astroviper.utils.io.image_store import fill_zarr_restored_beams_without_fit
+
+        fill_zarr_restored_beams_without_fit(image_store)
+
+    # A graph of one map task has no reduce node: its result is the node
+    # task's own dict, whose monitor series are folded in here as the reduce
+    # folds them in.
+    imaging_dict["input_validation"] = spectral_diagnostics
+    imaging_dict["compute_resources"] = compute_resources
+    imaging_dict["timing_node_tasks"] = with_resource_usage(
+        imaging_dict["timing_node_tasks"], imaging_dict.pop("resource_usage", None)
+    )
+    _log_uv_grid_coverage(imaging_dict["timing_node_tasks"])
+
+    timing_distributed_application["T_find_continuum_first_round_write"] = 0.0
+    timing_distributed_application["T_find_continuum_first_round_drain"] = 0.0
+    # A failure of the first round after the compute leaves it incomplete (or
+    # its moments) and is logged; the imaging results are returned.
+    if first_round_params is not None:
+        from astroviper.distributed_applications.imaging.find_continuum_first_round import (
+            bind_imager_first_round,
+            write_imager_first_round,
+        )
+
+        first_round = write_imager_first_round(
+            imaging_dict, first_round_params, img_xds, timing_distributed_application
+        )
+
+    # The processing set is not needed any more. Severing its parent<->child
+    # links lets it, with the lazy arrays and dask graphs of every node, die by
+    # reference counting when the driver returns, not as cyclic garbage.
+    from astroviper.utils.data_tree import release_data_tree
+
+    release_data_tree(ps_xdt)
+    ps_xdt = None
 
     start = time.time()
     if output_image_format == "zarr":
         zarr.consolidate_metadata(image_store)
     timing_distributed_application["T_consolidate_metadata"] = time.time() - start
 
-    timing_distributed_application["T_total"] = time.time() - application_start
+    if first_round_params is not None:
+        bind_imager_first_round(
+            imaging_dict,
+            first_round_params,
+            first_round,
+            image_store,
+            n_map_tasks,
+            timing_distributed_application,
+        )
+
+    application_end = time.time()
+    timing_distributed_application["T_total"] = application_end - application_start
+    # Absolute anchors of the whole call, which place the driver's own steps on
+    # the wall clock of the task stream.
+    timing_distributed_application["application_start_unixtime"] = application_start
+    timing_distributed_application["application_end_unixtime"] = application_end
 
     # The reduce already produced ``{"timing_node_tasks", "deconvolution"}``; add
     # the driver-level timing so the full return dict carries timing for both the
     # distributed application (this driver) and the per-chunk node tasks.
-    return_dict["timing_distributed_application"] = timing_distributed_application
+    imaging_dict["timing_distributed_application"] = timing_distributed_application
 
     from astroviper.processing_functions.imaging.utils import (
         IMAGING_TIMING_PHASES,
         IMAGING_TIMING_TOTAL_KEY,
     )
-    from astroviper.utils.timing import format_timing_summary
+    from astroviper.utils.timing import node_task_timing_table
 
     # Driver-level ("distributed application") timing breakdown.
-    logger.info(
-        format_timing_summary(
-            timing_distributed_application,
-            DISTRIBUTED_APPLICATION_TIMING_PHASES,
-            total_key=DISTRIBUTED_APPLICATION_TIMING_TOTAL_KEY,
-            title="AstroVIPER distributed-application timing (driver, seconds)",
-            total_label="TOTAL (driver wall time)",
-        )
+    log_driver_timing(
+        timing_distributed_application,
+        DISTRIBUTED_APPLICATION_TIMING_PHASES,
+        DISTRIBUTED_APPLICATION_TIMING_TOTAL_KEY,
     )
 
-    # Per-node-task timing summarized across all frequency chunks: the mean of
-    # each timing column over all chunks, then the max (the slowest chunk).
-    timing_node_tasks = return_dict["timing_node_tasks"]
+    # Node-task timing over all frequency chunks, as in the report.
+    timing_node_tasks = imaging_dict["timing_node_tasks"]
     logger.info(
-        format_timing_summary(
-            timing_node_tasks.mean(numeric_only=True).to_dict(),
-            IMAGING_TIMING_PHASES,
-            total_key=IMAGING_TIMING_TOTAL_KEY,
-            title="AstroVIPER node-task timing: MEAN over frequency chunks (seconds)",
-        )
-    )
-    logger.info(
-        format_timing_summary(
-            timing_node_tasks.max(numeric_only=True).to_dict(),
-            IMAGING_TIMING_PHASES,
-            total_key=IMAGING_TIMING_TOTAL_KEY,
-            title="AstroVIPER node-task timing: MAX over frequency chunks (seconds)",
-        )
+        f"AstroVIPER node-task timing over the {len(timing_node_tasks)} frequency "
+        "chunks (seconds)\n"
+        + node_task_timing_table(
+            timing_node_tasks, IMAGING_TIMING_PHASES, total_key=IMAGING_TIMING_TOTAL_KEY
+        ).to_string(float_format="{:.3f}".format)
     )
 
-    return return_dict
+    # What a report of the run reads besides this dict, with or without
+    # report: the keyword arguments of the report function but return_dict,
+    # report and thread_info. The defaults are read here, as only CHAIN
+    # functions may read this function's signature (test_kernels_threading).
+    kernel_selection = None
+    if kernels is not None:
+        from astroviper._kernels import parse_kernels
+
+        kernel_selection = dict(parse_kernels(kernels).selection)
+    imaging_dict["report_arguments"] = {
+        "image_store": image_store,
+        "output_image_format": output_image_format,
+        "image_data_variables_keep": list(image_data_variables_keep),
+        "restoring_beam": call_parameters["restoring_beam"],
+        "planes_without_fit": planes_without_fit,
+        "parameters": call_parameters,
+        "kernels": copy.deepcopy(kernels),
+        "parameter_defaults": copy.deepcopy(
+            {
+                name: parameter.default
+                for name, parameter in inspect.signature(
+                    image_cube_single_field
+                ).parameters.items()
+                if parameter.default is not inspect.Parameter.empty
+            }
+        ),
+        "kernel_selection": kernel_selection,
+        "known_sky_image": report_known_sky_image,
+        "fft_backend": fft_backend,
+        "processing_function_threads": processing_function_threads,
+    }
+    imaging_dict["report"] = None
+    if report is not None:
+        # The module, not its make_report: that name would be local to this
+        # whole function.
+        import astroviper.distributed_applications.reports.report
+
+        imaging_dict["report"] = (
+            astroviper.distributed_applications.reports.report.make_report(
+                make_report, imaging_dict, report=report, thread_info=thread_info
+            )
+        )
+    return imaging_dict
+
+
+@shares_param_docs
+@toolviper.utils.parameter.validate(config_dir=_PARAM_CONFIG_DIR)
+def make_report(
+    return_dict: dict, report: str = "html", thread_info: dict | None = None
+) -> str | None:
+    """Make the report of an ``image_cube_single_field`` run from its return dict.
+
+    A run given ``report`` makes its report with this function once its
+    output is written, through :func:`astroviper.distributed_applications.reports.report.make_report`,
+    which logs a failure and keeps the results. Called after the run, it
+    makes the report of a run made without ``report``, again in another
+    format, or after a report failed, also in another session from a return
+    dict saved with ``pickle`` (its ``"report_arguments"`` holds the call's
+    arguments, which must then pickle: a ``lambda`` as the
+    ``partition_filter`` of ``msv2_open_options`` does not). It passes
+    ``return_dict`` and its ``"report_arguments"`` to
+    :func:`~astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report`,
+    which reads the files of the run.
+
+    Parameters
+    ----------
+    return_dict : dict
+        The dict the distributed application returned, with or without
+        ``report`` (also a copy saved with ``pickle``, when everything in its
+        ``"report_arguments"`` pickles): its results and ``"report_arguments"``,
+        what the report reads besides them. It is not modified.
+    report : str, optional
+        The report to make: ``"html"`` (default; one self contained file) or
+        ``"pdf"``, written where a run of the application with this
+        ``report`` writes it, or ``"notebook"``, displayed in the calling
+        Jupyter notebook.
+    thread_info : dict, optional
+        Thread information for the maximum over frequency, which the report
+        makes with
+        :func:`~astroviper.distributed_applications.image_analysis.moments.moments`,
+        as :func:`~astroviper.utils.data_partitioning.get_thread_info` returns
+        it. ``None`` (default): ``moments`` queries the cluster. The run
+        passes its own ``thread_info``.
+
+    Returns
+    -------
+    str or None
+        The path of the report written, ``<name>_report.html`` or
+        ``<name>_report.pdf`` next to the image store (``cube.img.zarr``
+        gives ``cube_report.html``), replacing a report there; the maps it
+        makes are kept in ``<name>_report_files``. ``None`` for
+        ``"notebook"``.
+
+    Raises
+    ------
+    toolviper.utils.parameter.ParameterError
+        A ``ValueError``, from the ``"make_report"`` block of the module's
+        schema: ``report`` is not ``"html"``, ``"pdf"`` or ``"notebook"``,
+        ``thread_info`` is not a dict or ``None``, or ``return_dict`` is not
+        a dict holding ``"report_arguments"`` (not a return dict of the
+        application, or one of an AstroVIPER without this function).
+
+    See Also
+    --------
+    image_cube_single_field : The run, which makes this report with ``report``.
+    astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report
+
+    Notes
+    -----
+    A direct call raises what the report raises (an image store that is
+    gone, for example), where the run logs it.
+
+    A run without ``report`` records less, and its report leaves out, each
+    with a note:
+
+    - the counts of the samples beyond the uv grid (the ``uv_grid_*``
+      columns of ``timing_node_tasks`` are counted only for a report);
+    - the entropy of the final residual;
+    - what reads ``beam_fit_params_point_spread_function`` (the cross
+      sections of the point spread function, the clean beams, the PSF beams
+      against the restoring beam and the fluxes of the residual in Jy): a
+      run keeps it for a report with ``point_spread_function`` or a restore
+      to a ``restoring_beam``, otherwise only when
+      ``image_data_variables_keep`` names it or ``find_continuum_first_round``
+      is set;
+    - the kernel trace of a ``kernels`` selection without a ``"trace"``: the
+      kernels section then shows the selection, not what ran.
+
+    Naming that variable and giving a ``"trace"`` records the last two
+    without a report.
+
+    The report reads the files where the run had them: the image store,
+    the input processing set, ``clean_mask``, the known sky and the kernel
+    trace; a relative path is resolved from the current working directory.
+    For an image store that was moved, or a known sky the run was not
+    given, pass a copy of ``return_dict`` whose ``"report_arguments"``
+    holds the new ``"image_store"`` or ``"known_sky_image"``. The dict that
+    :func:`~astroviper.distributed_applications.imaging.image_cube_single_field_delphi.image_cube_single_field_delphi`
+    returns works too.
+
+    Import this function with ``from ... import make_report``, as in the
+    Examples: the package ``astroviper.distributed_applications.imaging``
+    binds the function ``image_cube_single_field`` over the module's name,
+    so ``import astroviper.distributed_applications.imaging.image_cube_single_field as module``
+    gives that function, which has no ``make_report``.
+
+    Examples
+    --------
+    >>> from astroviper.distributed_applications.imaging.image_cube_single_field import (
+    ...     make_report,
+    ... )
+    >>> path = make_report(return_dict, report="pdf")  # doctest: +SKIP
+    """
+    # Imported here: the tests replace it, and only a report needs it.
+    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
+        image_cube_single_field_report,
+    )
+
+    return image_cube_single_field_report(
+        return_dict,
+        report=report,
+        thread_info=thread_info,
+        **return_dict["report_arguments"],
+    )
+
+
+def _kept_image_variables(
+    image_data_variables_keep,
+    restore,
+    restoration_output,
+    restoring_beam,
+    report,
+    find_continuum_first_round,
+):
+    """The image variables the cube driver keeps: those asked for, and those
+    that its restore, its report and find_continuum's first round need.
+
+    Parameters
+    ----------
+    image_data_variables_keep : list of str
+        The variables asked for; not modified.
+    restore : bool
+        Whether the run restores.
+    restoration_output : {"apparent", "primary_beam_corrected", "both"}
+        The restored images of a restore.
+    restoring_beam : list of float or None
+        The restoring beam of a restore.
+    report : str or None
+        The report of the run.
+    find_continuum_first_round : bool
+        Whether the run makes find_continuum's first round.
+
+    Returns
+    -------
+    list of str
+        ``image_data_variables_keep`` itself when no variable is added and
+        ``find_continuum_first_round`` is false; otherwise a new list of its
+        variables followed by the added ones.
+    """
+    # When restoring, the restored sky must be created on disk and written, so
+    # ensure it is in the keep list (without mutating the caller's list).
+    if (
+        restore
+        and restoration_output in ("apparent", "both")
+        and "sky_restored" not in image_data_variables_keep
+    ):
+        image_data_variables_keep = list(image_data_variables_keep) + ["sky_restored"]
+    if restore and restoration_output in ("primary_beam_corrected", "both"):
+        if "sky_restored_primary_beam_corrected" not in image_data_variables_keep:
+            image_data_variables_keep = list(image_data_variables_keep) + [
+                "sky_restored_primary_beam_corrected"
+            ]
+    # A restore records the beams it applied.
+    if restore and "beam_fit_params_sky_restored" not in image_data_variables_keep:
+        image_data_variables_keep = list(image_data_variables_keep) + [
+            "beam_fit_params_sky_restored"
+        ]
+    # The report draws the point spread function with its fitted Gaussian, and
+    # the PSF beam of every channel against a restoring beam. Kept only for it:
+    # the zero beam of a flagged channel stops xradio's export to CASA.
+    if (
+        report is not None
+        and (
+            "point_spread_function" in image_data_variables_keep
+            or (restore and restoring_beam is not None)
+        )
+        and "beam_fit_params_point_spread_function" not in image_data_variables_keep
+    ):
+        image_data_variables_keep = list(image_data_variables_keep) + [
+            "beam_fit_params_point_spread_function"
+        ]
+    # find_continuum reads these variables of the cube (of the point spread
+    # function only its beams).
+    if find_continuum_first_round:
+        image_data_variables_keep = list(image_data_variables_keep) + [
+            variable
+            for variable in (
+                "sky_residual",
+                "primary_beam",
+                "beam_fit_params_point_spread_function",
+            )
+            if variable not in image_data_variables_keep
+        ]
+    return image_data_variables_keep
+
+
+def _create_empty_fits_images(
+    image_store,
+    img_xds,
+    image_data_variables_keep,
+    single_precision_image,
+    ps_xdt,
+    overwrite,
+    restoring_beam,
+):
+    """Create the empty FITS files of the kept image variables, with the
+    telescope of the first measurement set of the processing set.
+
+    Parameters
+    ----------
+    image_store : str
+        The directory of the FITS files.
+    img_xds : xarray.Dataset
+        The empty image dataset of the cube.
+    image_data_variables_keep : list of str
+        The kept image variables.
+    single_precision_image : bool
+        Whether the image is written in single precision.
+    ps_xdt : xarray.DataTree
+        The processing set.
+    overwrite : bool
+        Whether an existing ``image_store`` is replaced.
+    restoring_beam : list of float or None
+        The restoring beam of a restore.
+    """
+    from astroviper.utils.io.chunk_io import create_empty_fits_images
+    from astroviper.utils.io.image_store import (
+        imaging_data_variables_and_dims_double_precision,
+        imaging_data_variables_and_dims_single_precision,
+    )
+
+    first_ms = next(iter(ps_xdt.values()))
+    telescope_name = (
+        first_ms.dataset.attrs.get("observation_info", {}).get("telescope_name")
+        or "UNKNOWN"
+    )
+    create_empty_fits_images(
+        image_store,
+        img_xds,
+        image_data_variables_keep,
+        double_precision=not single_precision_image,
+        telescope_name=telescope_name,
+        overwrite=overwrite,
+        data_variable_definitions=(
+            imaging_data_variables_and_dims_single_precision
+            if single_precision_image
+            else imaging_data_variables_and_dims_double_precision
+        ),
+        restoring_beam=restoring_beam,
+    )
+
+
+def _shard_task_priorities(
+    image_store, image_data_variables_keep, node_task_data_mapping, first_round_params
+):
+    """The priorities that dispatch the node tasks in waves over the shards of
+    the image, one spectral window at a time with find_continuum's moments.
+
+    Parameters
+    ----------
+    image_store : str
+        The image store, its variables created.
+    image_data_variables_keep : list of str
+        The kept image variables; the shards of the first are read.
+    node_task_data_mapping : dict
+        The node tasks by task ID.
+    first_round_params : dict or None
+        The node tasks' ``find_continuum_first_round_params``.
+
+    Returns
+    -------
+    dict or None
+        The priority of each task ID, or ``None`` for unsharded variables.
+    """
+    from astroviper.utils.io.chunk_io import compute_shard_task_priorities
+
+    task_priorities = compute_shard_task_priorities(
+        image_store, image_data_variables_keep[0], node_task_data_mapping
+    )
+    if (
+        task_priorities is not None
+        and first_round_params is not None
+        and first_round_params["run_id"] is not None
+    ):
+        from astroviper.distributed_applications.imaging.find_continuum_first_round import (
+            find_continuum_first_round_task_priorities,
+        )
+
+        task_priorities = find_continuum_first_round_task_priorities(
+            task_priorities, node_task_data_mapping, first_round_params["windows"]
+        )
+    return task_priorities
+
+
+def _log_parallelism_and_layout(
+    parallel_coords, output_image_format, image_sharding, image_chunking
+):
+    """Log the node tasks of the cube and the layout of its output image.
+
+    Parameters
+    ----------
+    parallel_coords : dict
+        The parallel coordinates of the node tasks.
+    output_image_format : str
+        ``"zarr"`` or ``"fits"``.
+    image_sharding : dict or None
+        The shard shape of the Zarr arrays.
+    image_chunking : dict or None
+        The chunk shape of the Zarr arrays.
+    """
+    import toolviper.utils.logger as logger
+
+    n_map_tasks = len(parallel_coords["frequency"]["data_chunks"])
+    channels_per_task = len(parallel_coords["frequency"]["data_chunks"][0])
+    layout_lines = [
+        "Parallelism and output-image layout:",
+        f"  mapping parallelism (n_mapping_parallelism): {n_map_tasks} node "
+        f"tasks, one per frequency chunk of ~{channels_per_task} channel(s). "
+        "For cube imaging the mapping parallelism is always on frequency.",
+    ]
+    if output_image_format == "fits":
+        layout_lines.append(
+            "  output format: FITS (one file per kept image variable); each "
+            "node task pwrites its channel block directly. Zarr sharding and "
+            "chunking parameters (image_sharding, image_chunking) do not apply "
+            "to FITS."
+        )
+    else:
+        if image_sharding:
+            layout_lines.append(
+                f"  sharding (image_sharding): Zarr v3 sharded arrays with shard "
+                f"shape {image_sharding} (unlisted dimensions: one shard per "
+                "node task chunk on frequency, the full axis elsewhere); node "
+                "tasks write their chunk(s) into shared, pre-created shard "
+                "files at disjoint offsets."
+            )
+        else:
+            layout_lines.append(
+                "  sharding (image_sharding): none; one file per written Zarr chunk."
+            )
+        if image_chunking:
+            layout_lines.append(
+                f"  chunking (image_chunking): {image_chunking}; each node task "
+                "writes every finished on-disk frequency chunk as soon as its "
+                "channels are imaged, split along the listed dimensions "
+                "(unlisted dimensions stay unchunked)."
+            )
+        else:
+            layout_lines.append(
+                "  chunking (image_chunking): none; each node task writes its "
+                "whole image chunk as one on-disk chunk per variable (full l/m "
+                "extent)."
+            )
+    logger.info("\n".join(layout_lines))
+
+
+def _compute_cube_graph(
+    viper_graph,
+    compute_backend,
+    mpi_cluster_setup,
+    vizualize_graph,
+    processing_function_threads,
+    first_round_params,
+    timing,
+):
+    """Record what the graph runs on, then compute it with Dask or MPI.
+
+    Parameters
+    ----------
+    viper_graph : dict
+        The map/reduce graph of the cube.
+    compute_backend : {"dask", "mpi"}
+        The engine that computes the graph.
+    mpi_cluster_setup : dict or None
+        The options of the MPI pool.
+    vizualize_graph : bool
+        Whether to draw the Dask graph.
+    processing_function_threads : int
+        The threads of each node task's processing functions.
+    first_round_params : dict or None
+        The node tasks' ``find_continuum_first_round_params``, whose moments
+        a failed compute clears.
+    timing : dict
+        The driver's timing; the compute's entries are added in place.
+
+    Returns
+    -------
+    imaging_dict : dict
+        The result of the graph.
+    compute_resources : dict
+        What the graph runs on, from
+        :func:`~astroviper.utils.data_partitioning.get_compute_resources`.
+    """
+    import time
+
+    import dask
+    import toolviper.utils.logger as logger
+    from graphviper.graph_tools import generate_dask_workflow, processes_with_mpi
+
+    from astroviper.utils.data_partitioning import get_compute_resources
+
+    start = time.time()
+    compute_resources = get_compute_resources(
+        compute_backend, processing_function_threads
+    )
+    timing["T_get_compute_resources"] = time.time() - start
+    if compute_backend == "mpi":
+        if vizualize_graph:
+            logger.warning(
+                "vizualize_graph is ignored for compute_backend='mpi' (no "
+                "dask.delayed graph is built)."
+            )
+        timing["T_generate_dask_graph"] = 0.0
+        start = time.time()
+        with _first_round_cleared_on_failure(first_round_params):
+            imaging_dict = processes_with_mpi(viper_graph, mpi_cluster_setup)
+        end = time.time()
+        timing["T_compute_dask_graph"] = end - start
+        # ABSOLUTE anchors of the compute call, saved with the overall row so
+        # the task-stream analysis can place the compute window on the same
+        # wall clock as the per-task start_unixtime values (exposing the
+        # pre-first-task cold-start gap directly instead of reconstructing it
+        # from creation_date).
+        timing["compute_start_unixtime"] = start
+        timing["compute_end_unixtime"] = end
+    elif compute_backend == "dask":
+        start = time.time()
+        dask_graph = generate_dask_workflow(viper_graph)
+        timing["T_generate_dask_graph"] = time.time() - start
+
+        if vizualize_graph:
+            dask.visualize(dask_graph, filename="cube_imaging.png")
+
+        start = time.time()
+        with _first_round_cleared_on_failure(first_round_params):
+            imaging_dict = dask.compute(dask_graph)[0]
+        end = time.time()
+        timing["T_compute_dask_graph"] = end - start
+        # Same absolute compute-call anchors as the MPI branch (see above).
+        timing["compute_start_unixtime"] = start
+        timing["compute_end_unixtime"] = end
+    return imaging_dict, compute_resources
+
+
+def _log_uv_grid_coverage(timing_node_tasks):
+    """Warn when samples lie beyond the uv grid, from the counts of the node
+    tasks of a run with a report (their ``uv_grid_*`` columns)."""
+    import toolviper.utils.logger as logger
+
+    columns = [
+        "uv_grid_samples",
+        "uv_grid_samples_outside",
+        "uv_grid_weight",
+        "uv_grid_weight_outside",
+    ]
+    if not set(columns) <= set(timing_node_tasks.columns):
+        return
+    samples, outside, weight, weight_outside = (
+        timing_node_tasks[columns].sum().to_numpy(dtype=float)
+    )
+    if outside > 0:
+        logger.warning(
+            f"{int(outside)} of {int(samples)} samples ({outside / samples:.3%}), "
+            f"{weight_outside / weight:.3%} of the imaging weight, lie beyond the "
+            "uv grid and were left out of the image and the point spread "
+            "function: a smaller cell keeps them (see the report)."
+        )
+
+
+@contextlib.contextmanager
+def _first_round_cleared_on_failure(first_round_params):
+    """When the imaging compute raises, no worker keeps the moments of the run
+    and its slots are removed."""
+    try:
+        yield
+    except BaseException:
+        if first_round_params is not None:
+            from astroviper.distributed_applications.imaging.find_continuum_first_round import (
+                clear_first_round_moments,
+            )
+
+            clear_first_round_moments(
+                first_round_params["run_id"], first_round_params["first_round_store"]
+            )
+        raise
 
 
 def combine_return_data_frames(input_data, input_params):
     """Reduce per-chunk ``{"timing_node_tasks", "deconvolution"}`` results into one dict.
 
     Each node task returns a single dict with a ``"timing_node_tasks"`` one-row
-    :class:`pandas.DataFrame` and a ``"deconvolution"``
-    :class:`~astroviper.processing_functions.imaging.utils.return_dict.ReturnDict`
-    (already remapped to global channel numbers) for its channel chunk. This
-    reducer concatenates the timing frames (one row per chunk) and merges the
-    per-chunk deconvolution dicts with :func:`merge_return_dicts`. Because every
-    chunk covers a disjoint global channel range, the merge never collides.
+    :class:`pandas.DataFrame`, a ``"deconvolution"`` ``imaging_dict``
+    (:mod:`~astroviper.processing_functions.imaging.utils.imaging_dict`,
+    already remapped to global channel numbers) and an ``"image_statistics"``
+    ``{image_variable_key: xarray.Dataset}`` of per-plane statistics for its
+    channel chunk. This reducer concatenates the timing frames (one row per
+    chunk), merges the per-chunk deconvolution dicts with
+    :func:`~astroviper.processing_functions.imaging.utils.cycle_control.merge_imaging_dicts`
+    and concatenates the per-chunk statistics along ``frequency``
+    (:func:`~astroviper.processing_functions.image_analysis.plane_statistics.concatenate_plane_statistics`).
+    Because every chunk covers a disjoint global channel range, the merges
+    never collide. The rows of find_continuum's first round are concatenated
+    and their ``write_failed`` or-ed.
 
-    Returns the same ``{"timing_node_tasks", "deconvolution"}`` shape so it
-    composes under tree-mode reduction (its own output becomes an input at the
-    next level).
+    Returns the same ``{"timing_node_tasks", "deconvolution",
+    "image_statistics"}`` shape so it composes under tree-mode reduction (its
+    own output becomes an input at the next level).
 
     Parameters
     ----------
     input_data : list of dict
         Per-chunk (or partially reduced) results, each with
-        ``"timing_node_tasks"`` and ``"deconvolution"`` keys.
+        ``"timing_node_tasks"``, ``"deconvolution"`` and (optionally)
+        ``"image_statistics"`` and ``"find_continuum_first_round"`` keys.
     input_params : dict
         Unused; present for the GraphVIPER reduce signature.
 
     Returns
     -------
     dict
-        ``{"timing_node_tasks": pandas.DataFrame, "deconvolution": ReturnDict}``.
+        ``{"timing_node_tasks": pandas.DataFrame, "deconvolution": dict,
+        "image_statistics": dict, "timing_reduce_nodes": list}``, and
+        ``"find_continuum_first_round"`` when an input has it.
     """
-    import os
-    import socket
-    import threading
     import time
 
-    import pandas as pd
-
-    from astroviper.processing_functions.imaging.utils.iteration_control import (
-        merge_return_dicts,
+    from astroviper.processing_functions.image_analysis.plane_statistics import (
+        concatenate_plane_statistics,
     )
+    from astroviper.processing_functions.imaging.utils.cycle_control import (
+        merge_imaging_dicts,
+    )
+    from astroviper.utils.task_records import gather_timing, reduce_record
 
     t_start = time.time()
-    timing_frames = []
-    deconvolve_dicts = []
-    # Per-reduce-node timing provenance: child reduce calls carry their records
-    # in "timing_reduce_nodes" (leaf node-task results have none); pool them and
-    # append this call's own record, so the final result holds one record per
-    # reduce node of the whole tree -- on any backend (dask workers, the MPI
-    # manager, or the streaming cascade). The task-stream analysis draws these.
-    reduce_records = []
-
-    for result in input_data:
-        timing = result["timing_node_tasks"]
-        # graphviper's optional resource monitor (map(monitor_resources_seconds=...))
-        # attaches a top-level "resource_usage" dict-of-series to each LEAF result;
-        # fold it into that leaf's one-row timing frame as list-valued columns so
-        # it survives tree reduction (partially reduced inputs have no such key --
-        # their series are already columns of a multi-row frame).
-        usage = result.get("resource_usage")
-        if usage is not None:
-            timing = timing.copy()
-            for key, value in usage.items():
-                # a list series becomes ONE cell of the single row; scalars
-                # (sample_interval_seconds) broadcast.
-                timing[key] = [value] if isinstance(value, list) else value
-        timing_frames.append(timing)
-        deconvolve_dicts.append(result["deconvolution"])
-        reduce_records.extend(result.get("timing_reduce_nodes", []))
-
-    # ONE concat per reduce call: concatenating inside the loop re-copied the
-    # accumulated rows for every input (O(k^2) row copies per call -- a real
-    # cost on rank 0, which reduces 15360 one-row frames single-threaded).
-    combined_timing = pd.concat(timing_frames, ignore_index=True)
-    merged_deconvolve = merge_return_dicts(deconvolve_dicts)
-    t_end = time.time()
-    # Identity of the execution slot this reduce ran on, so the task-stream
-    # analysis can place reduce nodes on their TRUE worker lane (matching the
-    # same columns recorded per map task) instead of interval-packing them
-    # into borrowed lanes. worker_name is the Dask worker (None on the MPI
-    # manager, which runs reduces outside any Dask worker).
-    try:
-        from distributed import get_worker
-
-        worker_name = str(get_worker().name)
-    except Exception:
-        worker_name = None
-    reduce_records.append(
-        {
-            "start_unixtime": t_start,
-            "end_unixtime": t_end,
-            "T_reduce_node": t_end - t_start,
-            "hostname": socket.gethostname(),
-            "process_pid": os.getpid(),
-            "thread_native_id": threading.get_native_id(),
-            "worker_name": worker_name,
-            "n_inputs": len(input_data),
-            "n_rows_out": int(len(combined_timing)),
-        }
+    # Each input is one node task's result or an already reduced one; the records
+    # of the reduce nodes travel with them, so the last result holds one record
+    # per reduce node of the tree on any backend.
+    combined_timing, reduce_records = gather_timing(input_data)
+    merged_deconvolve = merge_imaging_dicts(
+        [result["deconvolution"] for result in input_data]
     )
-    return {
+    merged_statistics = concatenate_plane_statistics(
+        [result.get("image_statistics", {}) for result in input_data]
+    )
+    first_rounds = [
+        result["find_continuum_first_round"]
+        for result in input_data
+        if "find_continuum_first_round" in result
+    ]
+    reduce_records.append(reduce_record(t_start, input_data, combined_timing))
+    combined = {
         "timing_node_tasks": combined_timing,
         "deconvolution": merged_deconvolve,
+        "image_statistics": merged_statistics,
         "timing_reduce_nodes": reduce_records,
     }
+    if first_rounds:
+        import numpy as np
+
+        combined["find_continuum_first_round"] = {
+            **{
+                key: np.concatenate([rows[key] for rows in first_rounds])
+                for key in first_rounds[0]
+                if key != "write_failed"
+            },
+            "write_failed": any(rows["write_failed"] for rows in first_rounds),
+        }
+    return combined
 
 
-def calculate_number_of_chunks_for_cube_imaging(
-    img_xds, single_precision_image, n_chunks, thread_info
+def validate_n_mapping_parallelism(n_mapping_parallelism):
+    """Validate the cube-imaging ``n_mapping_parallelism`` dict.
+
+    Cube imaging always maps over ``frequency``, so the dict must have exactly
+    the key ``"frequency"``; its value is the number of frequency chunks (a
+    positive int), or ``None`` to auto-determine the count.
+
+    Parameters
+    ----------
+    n_mapping_parallelism : dict or None
+        Mapping parallelism of a cube-imaging application,
+        ``{"frequency": n_chunks}``; ``None`` passes.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ValueError
+        If ``n_mapping_parallelism`` is not a mapping, its keys are not exactly
+        ``"frequency"``, or its chunk count is neither ``None`` nor an integer
+        (not a bool) of at least 1.
+    """
+    from astroviper.processing_functions.imaging.config_check import (
+        CUBE_SINGLE_FIELD,
+        check_driver_workflow,
+    )
+
+    try:
+        check_driver_workflow(
+            {"n_mapping_parallelism": n_mapping_parallelism}, mode=CUBE_SINGLE_FIELD
+        )
+    except TypeError as error:
+        raise ValueError(str(error)) from error
+
+
+def calculate_mapping_parallelism_for_cube_imaging(
+    img_xds,
+    single_precision_image,
+    n_frequency_chunks,
+    thread_info,
+    exact_psf_subtraction=False,
+    fft_padding=None,
 ):
-    """Determine the number of frequency chunks for cube imaging.
+    """Determine the mapping parallelism (number of frequency chunks) for cube
+    imaging.
 
     Computes the memory required per single-frequency chunk and delegates to
-    :func:`calculate_data_chunking` to find a chunk count that satisfies both
-    memory and parallelism constraints. If ``n_chunks`` is already provided it
-    is returned unchanged.
+    :func:`~astroviper.utils.data_partitioning.calculate_frequency_chunking` to
+    find a chunk count that satisfies both memory and parallelism constraints.
+    If ``n_frequency_chunks`` is already provided it is returned unchanged.
 
     Parameters
     ----------
@@ -849,21 +2291,33 @@ def calculate_number_of_chunks_for_cube_imaging(
         If ``True``, use single-precision (complex64 / float32) memory estimates
         for the image-domain arrays; otherwise double-precision
         (complex128 / float64).
-    n_chunks : int or None
-        If not ``None``, this value is returned directly without any computation.
+    n_frequency_chunks : int or None
+        The requested frequency chunk count (the ``"frequency"`` entry of the
+        driver's ``n_mapping_parallelism`` dict). If not ``None``, this value
+        is returned directly without any computation.
     thread_info : dict or None
-        Thread information as returned by :func:`get_thread_info`.
+        Thread information as returned by
+        :func:`~astroviper.utils.data_partitioning.get_thread_info`.
         If ``None``, thread information is queried automatically.
+    exact_psf_subtraction : bool, optional
+        ``cycle_control_params["exact_psf_subtraction"]``: a channel also
+        holds the PSF of twice the image size and, while it is made, the uv
+        grid of every polarization and four FFT planes on its padded grid.
+        Default ``False``.
+    fft_padding : float, optional
+        The ``fft_padding`` of ``image_params``, which sizes that grid. Needed
+        with ``exact_psf_subtraction``.
 
     Returns
     -------
     int
-        Number of frequency chunks to use for the parallel imaging graph.
+        Number of frequency chunks (node tasks) to use for the parallel
+        imaging graph.
     """
     import toolviper.utils.logger as logger
 
-    if n_chunks is None:
-        # Calculate n_chunks
+    if n_frequency_chunks is None:
+        # Calculate the mapping parallelism from memory + thread constraints.
         from astroviper.utils.data_partitioning import bytes_in_dtype
 
         ## Determine the amount of memory required by the node task if all dimensions that chunking will occur on are singleton.
@@ -886,6 +2340,25 @@ def calculate_number_of_chunks_for_cube_imaging(
                 3 * n_pixels_single_frequency * bytes_in_dtype["complex128"] / (1024**3)
                 + 3 * n_pixels_single_frequency * bytes_in_dtype["float64"] / (1024**3)
             )
+        if exact_psf_subtraction:
+            from astroviper.processing_functions.imaging.utils.fft_sizing import (
+                padded_grid_size,
+            )
+
+            float_bytes, complex_bytes = (
+                (bytes_in_dtype["float32"], bytes_in_dtype["complex64"])
+                if single_precision_image
+                else (bytes_in_dtype["float64"], bytes_in_dtype["complex128"])
+            )
+            n_u, n_v = padded_grid_size(
+                [2 * img_xds.sizes["l"], 2 * img_xds.sizes["m"]], fft_padding
+            )
+            n_grid = int(n_u) * int(n_v) * img_xds.sizes["time"]
+            subtraction_bytes = (
+                4 * n_pixels_single_frequency * float_bytes
+                + n_grid * (img_xds.sizes["polarization"] + 4) * complex_bytes
+            )
+            memory_singleton_chunk += fudge_factor * subtraction_bytes / (1024**3)
 
         logger.info(
             "Memory required for a single frequency channel: "
@@ -896,25 +2369,21 @@ def calculate_number_of_chunks_for_cube_imaging(
         chunking_dims_sizes = {
             "frequency": img_xds.sizes["frequency"]
         }  # Need to know how many frequency channels there are.
-        from astroviper.utils.data_partitioning import (
-            calculate_data_chunking,
-            get_thread_info,
-        )
+        from astroviper.utils.data_partitioning import calculate_frequency_chunking
 
-        if thread_info is None:
-            thread_info = get_thread_info()
-            logger.info("Thread info " + str(thread_info))
-        n_chunks = calculate_data_chunking(
+        n_frequency_chunks = calculate_frequency_chunking(
+            img_xds.sizes["frequency"],
             memory_singleton_chunk,
-            chunking_dims_sizes,
-            thread_info,
             constant_memory=0,
+            n_chunks=None,
+            thread_info=thread_info,
             tasks_per_thread=4,
-        )["frequency"]
+        )
         logger.info(
-            "Number of frequency chunks: "
-            + str(n_chunks)
+            "Auto-determined mapping parallelism (number of frequency "
+            "chunks): "
+            + str(n_frequency_chunks)
             + " frequency channels: "
             + str(chunking_dims_sizes)
         )
-    return n_chunks
+    return n_frequency_chunks

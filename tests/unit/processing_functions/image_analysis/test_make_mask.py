@@ -128,7 +128,7 @@ def test_make_mask_combine_with_existing_mask():
 def test_make_mask_overwrite_false_blocks_existing_mask_var():
     """When the output mask data variable already exists, overwrite=False raises."""
     img_xds = _build_img_xds(mask_var="MASK")
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError):
         make_mask(img_xds, primary_beam_limit=0.1)
 
 
@@ -145,9 +145,9 @@ def test_make_mask_overwrite_true_replaces_existing_mask_var():
 
 
 def test_make_mask_missing_input_data_group_raises():
-    """An unknown input data group name raises an AssertionError."""
+    """An unknown input data group name raises a ValueError."""
     img_xds = _build_img_xds()
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError):
         make_mask(
             img_xds, primary_beam_limit=0.1, image_data_group_in_name="does_not_exist"
         )
