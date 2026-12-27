@@ -198,15 +198,14 @@ def _asp_bytes(shape, itemsize, params, box, threads, planes, kernel, placement)
 
     if not params.get("asp_residual_components", True):
         phase = 0
-    plane = max(phase, iterations) + _FIXED_BYTES_OF_AN_ASP_PLANE
+    plane = max(phase, iterations)
     if on_device:
         plane += _DEVICE_STAGING_BYTES
     longest = np.maximum(padded, box_grid).tolist()
-    # The statistics of the residual at the end are for as many planes at once as threads.
-    return max(
-        planes * plane + _fft_buffers(threads, longest),
-        residual_statistics_bytes(shape, threads),
-    )
+    # malloc keeps the small blocks after the clean. The statistics of the residual, which
+    # follow it, are for as many planes at once as threads.
+    small = planes * _FIXED_BYTES_OF_AN_ASP_PLANE + _fft_buffers(threads, longest)
+    return small + max(planes * plane, residual_statistics_bytes(shape, threads))
 
 
 def _hogbom_bytes(shape, itemsize, params, box, threads, planes, kernel, placement):
