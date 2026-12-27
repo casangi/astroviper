@@ -29,5 +29,7 @@ What to know before using them:
 - All models are normalized at the centre of the beam: they have no leakage there.
 - There is one model for each antenna type: no differences between single antennas, and no
   dependence on elevation.
-- `evla_l_published_table` has no leakage.
+- The ray-traced models of the VLA and `evla_l_published_table` have no leakage: they cannot correct
+  the false linear polarization away from the beam centre. `evla_s_published_table` has leakage terms,
+  but they did not match those measured in VLASS data at 3.06 GHz.
 - The schema is under review in XRADIO. If it changes, these files are made again.
