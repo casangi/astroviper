@@ -1,4 +1,4 @@
-"""XRADIO-owned staged imaging weights (the proposed #661 region-I/O API)."""
+"""XRADIO-owned staged imaging weights (the region-I/O API proposed in casangi/xradio#661)."""
 
 import numpy as np
 import zarr
@@ -35,7 +35,7 @@ def require_staged_weight_io():
     if missing:
         raise NotImplementedError(
             "weight_memory_mode='in_processing_set' requires XRADIO's staged "
-            f"Processing Set weight API (xradio #661). Missing: {', '.join(missing)}. "
+            f"Processing Set weight API (casangi/xradio#661). Missing: {', '.join(missing)}. "
             "Use 'in_memory' or 'in_place' for temporary imaging weights."
         )
     return xradio

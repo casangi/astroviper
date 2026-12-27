@@ -1062,7 +1062,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "targets. Existing persisted weights are protected against replacement.\n"
         "Every run calculates its own weights; retained weights are not reused\n"
         "automatically. No completed full-array cache is copied. If XRADIO lacks\n"
-        "the staged Processing Set weight API (#661), the run raises\n"
+        "the staged Processing Set weight API (casangi/xradio#661), the run raises\n"
         "``NotImplementedError`` before it opens input or creates output."
     ),
     "visibility_memory_mode": (

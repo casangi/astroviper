@@ -596,7 +596,7 @@ residual diagnostic, not a calibrated uncertainty.
 - `in_place` (default): write a disposable cache in the image store and remove
   it when the run ends.
 - `in_processing_set`: the only continuum mode that retains `WEIGHT_IMAGING`
-  after a run. It requires the XRADIO #661 staged region-I/O API to write and
+  after a run. It requires the staged region-I/O API from casangi/xradio#661 to write and
   read task-local regions, register completed weights with provenance, and
   remove unpublished arrays on failure. If the installed XRADIO lacks any
   required operation, imaging raises `NotImplementedError` before opening the

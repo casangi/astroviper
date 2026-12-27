@@ -2904,7 +2904,7 @@ def image_continuum_single_field(
         targets. Existing persisted weights are protected against replacement.
         Every run calculates its own weights; retained weights are not reused
         automatically. No completed full-array cache is copied. If XRADIO lacks
-        the staged Processing Set weight API (#661), the run raises
+        the staged Processing Set weight API (casangi/xradio#661), the run raises
         ``NotImplementedError`` before it opens input or creates output.
 
     visibility_memory_mode : {"in_memory", "in_place", "recompute"}, optional

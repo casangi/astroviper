@@ -466,7 +466,7 @@ def test_unavailable_weight_persistence_fails_before_input_or_output_io(
     )
     with pytest.raises(
         NotImplementedError,
-        match=r"in_processing_set.*xradio #661.*create_data_variable",
+        match=r"in_processing_set.*casangi/xradio#661.*create_data_variable",
     ):
         applications.imaging.image_continuum_single_field(
             deconvolver="mtmfs",
