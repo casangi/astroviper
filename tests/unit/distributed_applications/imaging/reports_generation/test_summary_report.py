@@ -222,7 +222,7 @@ def test_times_in_words(first, length, expected):
     "used, expected",
     [
         (6_988_800, "all 6,988,800 visibilities"),
-        (5_517_989, "79 % of the 6,988,800 visibilities; the others are flagged"),
+        (5_517_989, "79.0 % of the 6,988,800 visibilities; the others are flagged"),
         (6_988_799, "99.9 % of the 6,988,800 visibilities; the others are flagged"),
         (None, None),  # not counted
     ],

@@ -407,6 +407,30 @@ def test_an_image_with_much_noise_at_its_edge():
     # Only pixels with much noise have a value: the scale is theirs.
     rim = np.where(relative_noise > 2, plane, np.nan)
     assert end_of_scale(rim, relative_noise) == np.nanmax(np.abs(rim)) > 2e-3
+    # In rows with several noises and regions the line is explained once.
+    rows = [
+        {
+            "l": l[pixels],
+            "m": m[pixels],
+            "panels": [
+                {
+                    "plane": plane[pixels, pixels],
+                    "title": name,
+                    "relative_noise": relative_noise[pixels, pixels],
+                    "noise": 1e-3,
+                    "noise_name": name,
+                }
+            ],
+        }
+        for pixels, name in (
+            (slice(None), "the noise"),
+            (slice(40, 80), "the noise of the residual"),
+        )
+    ]
+    for shown, name in ((rows, "the noise"), (rows[1:], "the noise of the residual")):
+        text = " ".join(figure_texts(plot_image_rows(shown, "Rows")))
+        assert text.count("Dotted line:") == 1
+        assert f"{name} is more than 2 times the smallest one" in text
     # No line in an image without such pixels, and none for the beam of a model alone.
     middle = slice(30, 51)
     part = {
@@ -628,6 +652,47 @@ def test_words_beside_rows_of_low_and_of_narrow_images(n_l, n_m, n_rows):
     _check(figure, 4 * n_rows)
 
 
+@pytest.mark.parametrize("much_noise", [False, True], ids=["same_noise", "edge"])
+@pytest.mark.parametrize("peak, starts_at_noise", [(10.0, True), (30.0, False)])
+def test_colors_of_a_length_that_is_mostly_noise(peak, starts_at_noise, much_noise):
+    """The colors start at the usual noise of the dots if the source is not much above it:
+    then hardly any dot looks like the source. Where the noise is large does not matter."""
+    rng = np.random.default_rng(6)
+    l, m = _axis(1500, -ARCSEC), _axis(1500, ARCSEC)
+    noise, relative_noise = 1e-4, np.ones((1500, 1500))
+    relative_noise[:, :500] = 10.0 if much_noise else 1.0
+    plane = noise * relative_noise * np.hypot(*rng.normal(size=(2, 1500, 1500)))
+    plane[1000, 1100] = peak * noise
+    panel = {
+        "plane": plane,
+        "title": "Linear polarization",
+        "length_name": "the linear polarization",
+        "stretch": "asinh",
+        "noise": noise,
+        "relative_noise": relative_noise,
+    }
+    rows = [{"l": l, "m": m, "panels": [panel, {**panel, "length_name": None}]}]
+    figure = plot_image_rows(rows, "A source in noise")
+    _check(figure, 4)
+    images = [ax.images[0] for ax in figure.axes if ax.images]
+    dots = images[0].get_array().compressed().reshape(images[0].get_array().shape)
+    dots = dots[len(dots) * 2 // 5 :]  # without those with the large noise
+    start = images[0].norm.vmin
+    assert images[1].norm.vmin == 0.0
+    (note,) = figure_texts(figure)[-1:]
+    assert ("start at the median of the dots" in note) == starts_at_noise
+    if not starts_at_noise:
+        assert start == 0.0
+        return
+    assert start == pytest.approx(np.median(dots), rel=0.02)
+    assert f"dots, {start:.3g} mJy per beam: what is black" in note
+    is_bright = [np.mean(image.norm(dots) > 0.35) for image in images]
+    assert is_bright[0] < 0.01 < 0.2 < is_bright[1], is_bright
+    bar, _ = (ax for ax in figure.axes if not ax.images)
+    labels = [label.get_text() for label in bar.get_yticklabels()]
+    assert labels == ["0.4", "0.6", "0.8", "1"]
+
+
 @pytest.mark.parametrize("n_columns", [2, 3])
 def test_rows_of_images_with_one_color_bar(n_columns):
     """The images of a row, which were made small before, have one scale with one color bar,
@@ -700,7 +765,7 @@ def test_errors_of_runs(n_runs):
     known = np.concatenate([largest, rms, noise])
     np.testing.assert_allclose(values, np.sort(100.0 * known[known > 0]))
     texts = [text.get_text() for text in ax.texts]
-    assert len(texts) == 3 * n_runs - 1 and texts[0] == "0.3\N{NO-BREAK SPACE}%"
+    assert len(texts) == 3 * n_runs - 1 and texts[0] == "0.30\N{NO-BREAK SPACE}%"
     # From top to bottom, the planes of each run in their order.
     places = [points[0, 1] for points in drawn[2::3]]
     assert places == sorted(places)
@@ -780,7 +845,7 @@ def test_residual_histograms(n_planes):
     (gaussian, *_) = (line for line in ax.lines if len(line.get_ydata()) > 100)
     assert gaussian.get_ydata().max() == pytest.approx(expected)
     # Above the plot, where it hides no bar.
-    beyond = "Stokes I\n0.2 % beyond, up to 50 × the noise"
+    beyond = "Stokes I\n0.20 % beyond, up to 50 × the noise"
     assert ax.get_title().replace("\N{NO-BREAK SPACE}", " ") == beyond
     assert not ax.texts
     legend = figure_texts(figure)[3:]
@@ -1769,7 +1834,7 @@ def test_image_statistics_grid(n_window):
     title, explanation, *legend = figure_texts(figure)
     assert title == "Statistics of each channel of the residual image"
     assert explanation == "Each panel has its own scale."
-    assert legend == ["all pixels of the plane", "pixels inside of the mask"]
+    assert legend == ["all pixels", "pixels inside of the mask"]
 
 
 def test_image_statistics_grid_options():
@@ -1786,7 +1851,7 @@ def test_image_statistics_grid_options():
     for ax in figure.axes:
         assert len(ax.lines) == 1 and not np.isnan(ax.lines[0].get_xdata()).any()
     assert figure.get_suptitle() == "t"
-    assert "Over all pixels of a plane." in figure_texts(figure)[1]
+    assert "Over all pixels." in figure_texts(figure)[1]
     assert plot_image_statistics(return_dict, "sky_restored") is None
     assert plot_image_statistics(return_dict, "sky_residual", ("sum",)) is None
     with pytest.raises(ValueError, match="layout"):
@@ -2294,11 +2359,57 @@ def test_uv_coverage():
 
     figure = plot_uv_coverage(np.append(u, np.nan), np.append(v, 1.0))
     _check(figure, 3)  # with the color bar of the counts
-    counts = np.nan_to_num(np.ma.filled(figure.axes[0].images[0].get_array(), 0.0))
+    everything = figure.axes[0]
+    (image,) = everything.images
+    # The lines of the grid are not seen as a cross through the samples.
+    assert image.get_zorder() > max(
+        axis.get_zorder() for axis in everything._axis_map.values()
+    )
+    counts = np.nan_to_num(np.ma.filled(image.get_array(), 0.0))
     assert counts.sum() == 12000
     np.testing.assert_array_equal(counts, counts[::-1, ::-1])
     assert len(figure.axes[1].lines) == 2  # few samples lie in the centre
     _check(plot_uv_coverage([3.0], [4.0]), 1)
+
+
+def _corner_of_the_text(plane, places=(), beam=None, l_step=-ARCSEC):
+    """The corner of an image where its text stands, as ``(right, top)``."""
+    l, m = _axis(plane.shape[0], l_step), _axis(plane.shape[1], ARCSEC)
+    places = np.reshape(places, (-1, 2)) * [-ARCSEC, ARCSEC]  # to the west and north
+    panel = {
+        "plane": plane,
+        "title": "Error",
+        "signed": True,
+        "note": "largest error 1 %",
+        "free_places": places,
+    }
+    figure = plot_sky_images([panel], l, m, "An error", beam=beam)
+    _check(figure, 2)
+    (text,) = figure.axes[0].texts
+    return text.get_ha() == "right", text.get_va() == "top"
+
+
+def test_the_text_over_an_image_hides_what_is_least():
+    """It stands in the corner with the fewest places, and of these where the image has the
+    smallest values; the upper left one of nearly equal ones."""
+    n, noise = 100, 0.02 * np.random.default_rng(4).normal(size=(100, 100))
+    west, north = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
+    falling = noise + (np.abs(west + north - n) < 15)
+    rising = noise + (np.abs(west - north) < 15)
+    source = np.hypot(west - 50, north - 50) < 5
+    left, right = (False, True), (True, True)
+    assert _corner_of_the_text(1.0 * source) == left
+    assert _corner_of_the_text(np.full((n, n), 1.0)) == left
+    assert _corner_of_the_text(falling) in (right, (False, False))
+    assert _corner_of_the_text(rising) in (left, (True, False))
+    # With l to the other side in memory the picture is the same.
+    assert _corner_of_the_text(falling[::-1], l_step=ARCSEC) in (right, (False, False))
+    # Places count more than the image, and the beam has the lower left corner.
+    places = [(47, 47), (47, -47)]
+    beam = [5 * ARCSEC, 5 * ARCSEC, 0.0]
+    assert _corner_of_the_text(falling, places) == (False, False)
+    assert _corner_of_the_text(falling, places, beam) == left
+    assert _corner_of_the_text(falling, beam=beam) == right
 
 
 def _record(n, closing, asp, history):

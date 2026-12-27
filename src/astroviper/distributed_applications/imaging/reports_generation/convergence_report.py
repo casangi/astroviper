@@ -105,7 +105,6 @@ def _name_of_the_area(parameters):
 def _threshold_text(parameters, threshold):
     """What a reader must know of the threshold in the table of the planes: a plane may end
     a little above it."""
-    from astroviper.distributed_applications.reports.figure_style import part_text
     from astroviper.processing_functions.imaging.utils.cycle_control_heuristics import (
         THRESHOLD_TOLERANCE,
     )
@@ -116,7 +115,7 @@ def _threshold_text(parameters, threshold):
         return " The run had no threshold (0)."
     controls = parameters["cycle_control_params"]
     tolerance = controls.get("threshold_tolerance", THRESHOLD_TOLERANCE)
-    above = f" or at most {part_text(tolerance)} above it" if tolerance else ""
+    above = f" or at most {100 * tolerance:g} % above it" if tolerance else ""
     return (
         " The threshold is that of the run; a plane has reached it when its largest "
         f"residual in the {_name_of_the_area(parameters)} is below it{above}."

@@ -223,7 +223,7 @@ def stokes_style(stokes, index=0):
     return dict(STOKES_STYLES.get(str(stokes), line_style(index)))
 
 
-def number_text(value, digits=4):
+def number_text(value, digits=4, all_digits=False):
     """A number with ``digits`` digits and a minus sign, from 10,000 on with commas; one
     below 0.0001 or from a million on as ``2.5e-12``.
 
@@ -231,8 +231,13 @@ def number_text(value, digits=4):
     ----------
     value : float
     digits : int, optional
+    all_digits : bool, optional
+        Keep the zeros at the end, as in ``"1.0"`` beside ``"1.5"``: by default a reader does
+        not see how exact a number is.
     """
-    text = f"{float(value):.{digits}g}"
+    value = float(value)
+    form = f"#.{digits}g" if all_digits and value else f".{digits}g"
+    text = f"{value:{form}}".removesuffix(".")
     if 1e4 <= abs(float(text)) < 1e6:
         text = f"{float(text):,.0f}"
     elif "e+0" in text and abs(float(text)) < 1e4:
@@ -877,8 +882,8 @@ def part_unit(largest):
 
 
 def part_text(part, digits=2):
-    """A part of a whole in words, as ``"0.54 %"`` or ``"3.1 × 10⁻⁶"``. Its spaces keep it
-    on one line.
+    """A part of a whole in words, as ``"0.54 %"``, ``"1.0 %"`` or ``"3.1 × 10⁻⁶"``. Its
+    spaces keep it on one line.
 
     Parameters
     ----------
@@ -886,7 +891,7 @@ def part_text(part, digits=2):
     digits : int, optional
     """
     factor, name = part_unit(abs(part))
-    words = [number_text(part * factor, digits), name]
+    words = [number_text(part * factor, digits, all_digits=True), name]
     if name != "%":
         words.insert(1, "\N{MULTIPLICATION SIGN}")
     return "\N{NO-BREAK SPACE}".join(words)
@@ -1435,7 +1440,13 @@ def reduce_plane(plane, width, height, dots=FIGURE_DPI):
 
 
 def color_scale(
-    values, signed=False, stretch="linear", limit=None, noise=None, from_smallest=False
+    values,
+    signed=False,
+    stretch="linear",
+    limit=None,
+    noise=None,
+    from_smallest=False,
+    start=None,
 ):
     """The color map and the scale of an image.
 
@@ -1444,8 +1455,8 @@ def color_scale(
     values : array_like
         The values the image has, in the unit of the color bar.
     signed : bool, optional
-        A scale that is symmetric about 0. Otherwise it starts at 0, unless all values
-        are far above it.
+        A scale that is symmetric about 0. Otherwise it starts at 0, or, if all values
+        are far above 0, at the smallest one, at most a hundredth below the end.
     stretch : {"linear", "asinh"}, optional
         ``"asinh"`` is linear up to three times the noise and logarithmic above, so that
         an image shows its faint sources beside the brightest one. Without a noise it is
@@ -1457,6 +1468,8 @@ def color_scale(
     from_smallest : bool, optional
         A linear scale from the smallest to the largest value, for values whose 0 has no
         meaning (differences from the reference of :func:`value_unit`).
+    start : float, optional
+        Where a scale that is not signed starts, for values whose noise is above 0.
 
     Returns
     -------
@@ -1478,8 +1491,10 @@ def color_scale(
     lowest = -limit if signed else 0.0
     if not signed and stretch == "linear" and finite.size:
         smallest = float(finite.min())
-        if smallest > 0.5 * limit:
-            lowest = smallest if smallest < limit else 0.0
+        if 0.5 * limit < smallest < limit:
+            lowest = min(smallest, 0.99 * limit)
+    if start is not None:
+        lowest = start
     if stretch == "asinh":
         width = 0.01 * limit
         if noise is not None and np.isfinite(noise) and noise > 0:
@@ -1794,7 +1809,7 @@ def draw_electric_field(ax, stokes_q, stokes_u, where, frame, size):
 def add_color_bar(figure, image, axes, label, height, width=None, row_height=None):
     """A color bar with round numbers beside one image or a row of images, or below images
     that are too low for its numbers. It has an arrow at an end that some values lie
-    beyond.
+    beyond, by more than half a step of the colors.
 
     Parameters
     ----------
@@ -1820,10 +1835,11 @@ def add_color_bar(figure, image, axes, label, height, width=None, row_height=Non
 
     norm = image.norm
     values = image.get_array()
-    margin = 1e-6 * (norm.vmax - norm.vmin)
-    has_values = np.ma.count(values) > 0
-    below = has_values and np.ma.min(values) < norm.vmin - margin
-    above = has_values and np.ma.max(values) > norm.vmax + margin
+    below = above = False
+    if np.ma.count(values):
+        smallest, largest = norm([np.ma.min(values), np.ma.max(values)])
+        half_step = 0.5 / image.cmap.N
+        below, above = smallest < -half_step, largest > 1.0 + half_step
     ends = ("neither", "min", "max", "both")[below + 2 * above]
     is_flat = width is not None and has_bar_below(width, height)
     length = width if is_flat else height
@@ -1842,7 +1858,7 @@ def add_color_bar(figure, image, axes, label, height, width=None, row_height=Non
     bar.set_label(wrap_text(label, max(1.05 * length, 0.8)), size=TEXT_SIZE, color=INK)
     bar.outline.set_linewidth(0.6)
     style_axes(bar.ax)
-    if isinstance(norm, AsinhNorm):
+    if isinstance(norm, AsinhNorm) and norm.vmin <= 0:
         ticks = _asinh_ticks(norm, (0.4 if is_flat else 0.2) / length)
     else:
         from matplotlib.ticker import MaxNLocator

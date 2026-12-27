@@ -340,6 +340,7 @@ def _field_panels(images, channel):
         {
             "plane": np.hypot(stokes_q, stokes_u),
             "title": "Linear polarization",
+            "length_name": "the linear polarization",
             **images.noise_of_colors(channel, ["Q", "U"]),
             **of_both,
         },

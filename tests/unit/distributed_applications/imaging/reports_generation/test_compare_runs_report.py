@@ -254,7 +254,7 @@ def test_errors_of_runs_against_the_true_sky(tmp_path, report_figures, drawn):
     plates = [text.get_text() for ax in first.axes for text in ax.texts]
     assert "no error above\n5.4 × the noise" in plates
     assert any(
-        re.fullmatch(r"largest error 3 %\n= 3\d0 × the noise", s) for s in plates
+        re.fullmatch(r"largest error 3\.0 %\n= 3\d0 × the noise", s) for s in plates
     )
     scales = _scales(first, 4)
     np.testing.assert_array_equal(scales, _scales(second, 4))

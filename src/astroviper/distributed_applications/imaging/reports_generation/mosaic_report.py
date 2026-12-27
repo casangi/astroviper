@@ -280,7 +280,8 @@ def _area_of_levels(images, channel):
     area, edges = np.histogram(
         primary_beam,
         _AREA_STEPS,
-        (low, max(high, low + 1e-6)),
+        # Narrower steps than the precision of the primary beam have no meaning.
+        (min(low, 0.999 * high), high),
         weights=images.cell_size * abs(float(images.m[1] - images.m[0])) / n,
     )
     return edges[::-1], np.concatenate([[0.0], np.cumsum(area[::-1])])
@@ -658,6 +659,7 @@ def add_noise_map(document, images, channel, statistics):
                 "plane": np.float32(noise[first]) / primary_beam,
                 "title": f"Noise of {label}",
                 "quantity": "Noise",
+                "limit": noise[first] / level[-1],
                 "contours": contours,
             },
             images.l,

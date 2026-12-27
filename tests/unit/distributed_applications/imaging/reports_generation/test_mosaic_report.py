@@ -344,6 +344,25 @@ def test_noise_and_area_of_the_mosaic():
     assert float(text.split()[0]) == pytest.approx(half, rel=0.01)
 
 
+@pytest.mark.parametrize("change", [0.0, 1e-5])
+def test_a_piece_of_a_mosaic_with_the_same_noise_everywhere(change):
+    """The summary has the area of the whole image, and the images do not show the last
+    digits of the primary beam."""
+    xds = _images("I")
+    level = np.ones(xds["PRIMARY_BEAM"].shape, np.float32)
+    level[..., : SIZE[0] // 2, :] -= np.float32(change)
+    run = _run(_phase_centers(_two_epochs()), xds.assign(PRIMARY_BEAM=(DIMS, level)))
+    area = SIZE[0] * SIZE[1] * (CELL / ARCMIN) ** 2
+    assert dict(mosaic_report.area_rows(run.images, 0))["Area"] == (
+        f"{area:.0f} square arcmin of the image have at most twice the smallest noise"
+    )
+    figures, _, _ = _sections(run)
+    for name, i, value in (("phase_centres", 1, 1.0), ("noise_map", 0, NOISE * 1e6)):
+        (image,) = [ax for ax in figures[name].axes if ax.get_title()][i].images
+        np.testing.assert_allclose(image.get_array().compressed(), value, rtol=2e-5)
+        assert image.norm.vmin <= 0.991 * image.norm.vmax, name
+
+
 @pytest.mark.parametrize("is_kept", [True, False])
 def test_noise_map_of_a_run_with_a_restoring_beam(is_kept):
     """The change to the restoring beam multiplies the noise of Stokes I by 1.5 and that
@@ -447,7 +466,7 @@ def test_gridder_with_the_beams_of_the_antennas():
         )
         ((text,),) = document.arguments("note")
         text = text.replace("\N{NO-BREAK SPACE}", " ")
-        assert "10 of 1,000 samples (1 %), 0.2 % of the imaging weight" in text
+        assert "10 of 1,000 samples (1.0 %), 0.20 % of the imaging weight" in text
         assert left_out in text
 
 

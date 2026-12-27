@@ -271,7 +271,7 @@ def test_the_first_sentences_on_the_true_sky(tmp_path):
 
     comparison = _comparison(xds, path, NOISE)
     assert words(known_sky_sentence(comparison)) == (
-        "Against the true sky: largest error of Stokes I 1 % of the peak = 120 × the "
+        "Against the true sky: largest error of Stokes I 1.0 % of the peak = 120 × the "
         "noise; Stokes Q 0.25 % of the peak = 30 × the noise; Stokes U 0.33 % of the peak "
         "= 40 × the noise; no error above 5.3 × the noise in Stokes V."
     )
@@ -281,7 +281,7 @@ def test_the_first_sentences_on_the_true_sky(tmp_path):
     xds["SKY_RESTORED"][0, 0, 0] += 0.0114 * _gaussian(SIZE, (-east, -north), 3.0)
     assert words(known_sky_sentence(_comparison(xds, path, NOISE))).startswith(
         "Against the true sky: largest error of Stokes I 1.1 % of the peak = 110 × the "
-        "noise (channel 0), clearest 1 % of the peak = 120 × the noise (channel 1); "
+        "noise (channel 0), clearest 1.0 % of the peak = 120 × the noise (channel 1); "
         "Stokes Q 0.25 % of the peak = 30 × the noise; "
     )
     xds["SKY_MODEL"][0, 1, 1, SIZE // 2 - east, SIZE // 2 + north] = -0.03
@@ -475,7 +475,7 @@ def test_place_and_flux_of_the_brightest_source(tmp_path):
     reach = 1e3 * width / np.sqrt(8.0 * np.log(2.0)) * noise
     assert (
         "Its maximum in the restored image is 0.3 arcsec west and 0.2 arcsec north of the "
-        "true one, 9 % of the beam. The noise moves it by about "
+        "true one, 9.0 % of the beam. The noise moves it by about "
         f"{reach:.2g} milliarcsec along each axis."
     ) in caption.replace("\N{NO-BREAK SPACE}", " ")
     figure = _figures(document)["true_sky_comparison_brightest_source"]
@@ -689,7 +689,7 @@ def test_data_without_noise(tmp_path):
     comparison = _comparison(xds, path, NOISE, noise_of_weights=of_weights)
     assert comparison.is_without_noise
     assert known_sky_sentence(comparison).replace("\N{NO-BREAK SPACE}", " ") == (
-        "Against the true sky: largest error of Stokes I 1 % of the peak; Stokes Q 0.25 % "
+        "Against the true sky: largest error of Stokes I 1.0 % of the peak; Stokes Q 0.25 % "
         "of the peak; Stokes U 0.33 % of the peak; Stokes V has no error."
     )
     # A false source of 30 mJy is far more than what the residual holds.
@@ -783,7 +783,7 @@ def test_missing_and_false_flux(tmp_path):
     )
     assert words.endswith(
         "the whole image misses 10 % of its flux in I and 100 % in Q; it has a flux of 10 "
-        "mJy in V (1 % of the true one in I), where the true sky has none."
+        "mJy in V (1.0 % of the true one in I), where the true sky has none."
     )
     document = RecordedReport()
     add_known_sky_comparison(document, comparison)
@@ -847,7 +847,7 @@ def test_channels_of_a_line(tmp_path):
     assert comparison.statistics["channel"].values.tolist() == [2, 3, 4, 5, 6, 7, 8]
     # The faint channel does not count for the largest error.
     assert known_sky_rows(comparison)[0][1].replace("\N{NO-BREAK SPACE}", " ") == (
-        "Stokes I 2 % of the peak = 25 × the noise, 22 arcsec east and 22 arcsec south of "
+        "Stokes I 2.0 % of the peak = 25 × the noise, 22 arcsec east and 22 arcsec south of "
         "the centre in channel 8 (of 0 to 11), 230.008 GHz (of the 6 of 12 channels whose "
         "true sky is brighter than 10 × the noise)"
     )
@@ -1107,7 +1107,7 @@ def test_a_cube_with_many_channels(tmp_path):
     assert name == f"Rms of F, channel {line}"
     rms = 100 * error / flux / 64  # of 64 x 64 pixels
     assert text.replace("\N{NO-BREAK SPACE}", " ") == (
-        f"I {rms[line]:.2g} % (noise 0.05 %) of the peak; median of the "
+        f"I {rms[line]:.2g} % (noise 0.050 %) of the peak; median of the "
         f"{np.count_nonzero(~faint)} compared channels, each of its own peak: "
         f"I {np.median(rms[channels[~faint]]):.2g} %"
     )

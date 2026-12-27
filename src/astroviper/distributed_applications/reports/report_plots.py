@@ -145,8 +145,10 @@ _MUCH_NOISE = 2.0
 _BLANK = "Grey: pixels without a value."
 # The largest error at an angular scale that is drawn, a part of the true sky.
 _LARGEST_PART = 10.0
-# The end of the sentence on a beam that is too small to be drawn.
+# The end of the sentence on a beam that is too small to be drawn, and the beginning of that
+# on the line where the noise is large.
 _SMALL_BEAM = "too small to be drawn."
+_DOTTED_LINE = "Dotted line:"
 # Two groups of errors that are so many times as large as each other have two scales.
 _VERY_DIFFERENT = 5.0
 # An image where less than this part of the dots is not 0 has only single points. Each is
@@ -155,6 +157,11 @@ _SINGLE_POINTS = 0.02
 _WIDTH_OF_A_POINT = 1.0 / 60.0
 # A value looks like 0 up to this part of the way from 0 to the end of the scale of colors.
 _LOOKS_LIKE_ZERO = 0.1
+# The colors of an image of lengths start at the median of its dots if this is above such a
+# part of the end of the scale.
+_MOSTLY_NOISE = 0.2
+# A text covers at most so many times as much of an image as in the best corner.
+_NEARLY_AS_FREE = 1.1
 # Of circles with names that are closer than this, in inches, only the first one is drawn.
 _CIRCLES_TOUCH = 0.14
 # The scale of an image with both signs ends at least at so many times what noise alone
@@ -305,6 +312,10 @@ def plot_sky_images(
           value;
         - ``"has_noise"``, false for an image without noise, such as the true sky, whose
           ``"noise"`` is that of the image beside it;
+        - ``"length_name"``, such as ``"the linear polarization"``, for an image of the
+          lengths of vectors, which noise makes larger than 0 at all places. If the median
+          of its dots is above a fifth of the end of the scale, the colors start at the
+          median, so that a source is seen beside the noise, and a sentence says so;
         - ``"noise_name"``, what the noise is for the sentences (default ``"the noise"``),
           ``"the rms of the residual"`` for data without noise;
         - ``"circles"``, places ``[n, 2]`` (l and m in radians) with a small circle, for
@@ -431,6 +442,7 @@ def plot_image_rows(
     )
     _make_room_for_words(figure, min(size[0] for size in sizes))
     drawn, notes = [], []
+    noise_name = _name_of_noise([panel for row in rows for panel in row["panels"]])
     for row_axes, row, frame, size in zip(axes, rows, frames, sizes, strict=True):
         for ax in row_axes[len(row["panels"]) :]:
             ax.set_visible(False)
@@ -449,12 +461,24 @@ def plot_image_rows(
             _name_row(row_axes[0], row["name"], size[1])
         # The sentences that are the same for all rows are written once, and those on
         # blocks of pixels for all rows together.
-        of_blocks = _block_notes(of_row)
+        of_dots = _notes_on_dots(of_row)
         for note in _notes_on_images(
-            of_row, frame, row["panels"], beam, beam_name, blank, whole_frame
+            of_row,
+            frame,
+            row["panels"],
+            beam,
+            beam_name,
+            blank,
+            whole_frame,
+            noise_name,
         ):
-            if note not in notes and note not in of_blocks:
-                notes.append(note)
+            if note in notes or note in of_dots:
+                continue
+            if note.startswith(_DOTTED_LINE) and any(
+                other.startswith(_DOTTED_LINE) for other in notes
+            ):
+                continue  # That of the whole image is written.
+            notes.append(note)
         drawn += of_row
     if any(panel.has_beam for panel in drawn):
         notes = [note for note in notes if not note.endswith(_SMALL_BEAM)]
@@ -464,7 +488,7 @@ def plot_image_rows(
         beside = 0.0 if one_bar else 0.6
         image_titles(axes[0], columns, sizes[0][0], beside, weight="bold")
     explanation = " ".join(
-        [*([explanation] if explanation else []), *notes, *_block_notes(drawn)]
+        [*([explanation] if explanation else []), *notes, *_notes_on_dots(drawn)]
     )
     finish_figure(figure, title, _with_stretch(subtitle, *frames), explanation or None)
     return figure
@@ -605,8 +629,10 @@ class _Drawn(NamedTuple):
     """What :func:`_draw_panel` drew: an image in blocks of so many pixels, which can be
     those of single points; pixels without a value, lines along the electric field, the
     beam, and the line where the noise is :data:`_MUCH_NOISE` times the smallest one; the
-    names of circles that would touch, the first of which is drawn; and the multiple of the
-    noise that noise alone gives in most dots with this noise in words, or ``None``."""
+    names of circles that would touch, the first of which is drawn; the multiple of the
+    noise that noise alone gives in most dots with this noise, or ``None``; and the name of
+    an image of lengths whose colors do not start at 0, with the start and the end of its
+    scale, or ``None``."""
 
     block: int
     has_points: bool
@@ -616,6 +642,7 @@ class _Drawn(NamedTuple):
     has_much_noise: bool
     groups: tuple
     noise_of_a_dot: tuple | None
+    start_of_colors: tuple | None
 
 
 def _notes_on_images(
@@ -626,16 +653,16 @@ def _notes_on_images(
     beam_name="restoring beam",
     blank=_BLANK,
     whole_frame=None,
+    noise_name=None,
 ):
     """The sentences that explain what is drawn over the images of a figure.
 
     ``drawn`` is the list of :class:`_Drawn` of the ``panels``, ``blank`` the sentence on
-    pixels without a value, and ``whole_frame`` the :class:`SkyFrame` whose unit the place of
-    the middle gets.
+    pixels without a value, ``whole_frame`` the :class:`SkyFrame` whose unit the place of the
+    middle gets, and ``noise_name`` what the noise is, by default in these ``panels``.
     """
     notes = []
-    named = (panel["noise_name"] for panel in panels if "noise_name" in panel)
-    noise_name = next(named, "the noise")
+    noise_name = noise_name or _name_of_noise(panels)
     if any(panel.n_lines for panel in drawn):
         noises = [
             panel["electric_field"][2]
@@ -666,7 +693,7 @@ def _notes_on_images(
         if frame.origin != (0.0, 0.0):
             side = "beyond it, away from the centre of the image,"
         notes.append(
-            f"Dotted line: {side} {noise_name} is more than {_MUCH_NOISE:g} times the "
+            f"{_DOTTED_LINE} {side} {noise_name} is more than {_MUCH_NOISE:g} times the "
             "smallest one, and the values can lie beyond the scale of colors."
         )
     if frame.origin != (0.0, 0.0):
@@ -685,12 +712,25 @@ def _notes_on_images(
         notes.insert(
             0, f"Of circles that would touch, only the first one is drawn: {named}."
         )
-    notes += _block_notes(drawn)
+    notes += _notes_on_dots(drawn)
     return notes
 
 
-def _block_notes(drawn):
-    """The sentences on images that are drawn in blocks of pixels, if there are any."""
+def _name_of_noise(panels):
+    """What the noise is in the sentences on some images: ``"the noise"`` if it is not the
+    same for all of them."""
+    names = {
+        panel.get("noise_name", "the noise")
+        for panel in panels
+        if "noise_name" in panel
+        or (panel.get("noise") is not None and panel.get("has_noise", True))
+    }
+    return names.pop() if len(names) == 1 else "the noise"
+
+
+def _notes_on_dots(drawn):
+    """The sentences on images that are drawn in blocks of pixels, and on those whose colors
+    do not start at 0, if there are any."""
     notes = []
     blocks = {panel.block for panel in drawn if not panel.has_points}
     block = max(blocks, default=1)
@@ -710,6 +750,18 @@ def _block_notes(drawn):
             f"Noise alone gives about \N{PLUS-MINUS SIGN}{times_noise.max():.1f} "
             f"\N{MULTIPLICATION SIGN} the noise in {'such a dot' if block > 1 else 'a dot'}; "
             f"the noise is {' to '.join(dict.fromkeys(ends))} {unit}."
+        )
+    starts = [panel.start_of_colors for panel in drawn if panel.start_of_colors]
+    if starts:
+        names, values, ends = zip(*starts, strict=True)
+        factor, unit = brightness_unit(max(ends))
+        values = (number_text(factor * value, 3) for value in values)
+        names, values = (
+            " and ".join(dict.fromkeys(words)) for words in (names, values)
+        )
+        notes.append(
+            f"The colors of {names} start at the median of the dots, {values} {unit}: what "
+            "is black is not more than the usual noise."
         )
     points = max((panel.block for panel in drawn if panel.has_points), default=1)
     if points > 1:
@@ -769,6 +821,11 @@ def _draw_panel(
         reference = 0.0
         factor, name = brightness_unit(limit or largest, unit)
         label = f" ({name})" if name else ""
+    start = None
+    if panel.get("length_name") and value_range.has_value:
+        start = _median_of_noise(drawn, panel, (width, height), beam, frame)
+        if not start > _MOSTLY_NOISE * (limit or largest):
+            start = None
     drawn = (drawn - reference) * factor
     scale = color_scale(
         drawn,
@@ -777,6 +834,7 @@ def _draw_panel(
         None if limit is None else limit * factor,
         None if noise is None else noise * factor,
         from_smallest=reference != 0.0,
+        start=None if start is None else (start - reference) * factor,
     )
     image = draw_image(ax, drawn, frame, scale, (width, height), aspect)
     has_beam = beam is not None and draw_beam(ax, beam, frame, width)
@@ -851,7 +909,20 @@ def _draw_panel(
         value_range.has_much_noise,
         groups,
         (times_noise, float(noise)) if is_known else None,
+        None if start is None else (panel["length_name"], start, limit or largest),
     )
+
+
+def _median_of_noise(drawn, panel, size, beam, frame):
+    """The median of the dots ``drawn`` of a panel whose noise is at most
+    :data:`_MUCH_NOISE` times the smallest one; NaN without any."""
+    chosen = np.isfinite(drawn)
+    if panel.get("relative_noise") is not None:
+        dots = dots_per_inch(beam, frame, size[0])
+        relative_noise, _ = reduce_plane(panel["relative_noise"], *size, dots)
+        with np.errstate(invalid="ignore"):
+            chosen &= relative_noise <= _MUCH_NOISE
+    return float(np.median(drawn[chosen])) if chosen.any() else np.nan
 
 
 def _has_only_points(drawn, signed, panel):
@@ -1008,29 +1079,61 @@ def _is_polarized(stokes_q, stokes_u, noise):
 
 def _free_corner(ax, places, has_beam, text, size):
     """The corner of an image of ``size`` inches in which a plate with ``text`` covers the
-    fewest of the ``places`` ``[n, 2]`` in the units of the axes: ``x``, ``y``, ``ha`` and
-    ``va`` of :func:`plate`. The beam is in the lower left one."""
+    fewest of the ``places`` ``[n, 2]`` in the units of the axes, and of these corners the
+    one where it covers the least of the image: the sum of what is not 0, as a part of the
+    scale of colors. Of nearly equal ones the first is taken, from the upper left one on.
+
+    Returns ``x``, ``y``, ``ha`` and ``va`` of :func:`plate`. The beam, if it is drawn, has
+    the lower left corner."""
     low = np.array([ax.get_xlim()[0], ax.get_ylim()[0]])
     high = np.array([ax.get_xlim()[1], ax.get_ylim()[1]])
     parts = (np.reshape(places, (-1, 2)) - low) / (high - low)
     if has_beam:
         parts = np.concatenate([parts, [[0.05, 0.05]]])
     lines = text.split("\n")
-    width = (max(map(text_width, lines)) + 0.15) / size[0]
-    height = (0.14 * len(lines) + 0.12) / size[1]
+    inches = np.array([max(map(text_width, lines)), 0.14 * len(lines)])
+    # A circle about a place needs room, too.
+    size_for_places = (inches + [0.15, 0.12]) / size
+    size_of_plate = 0.03 + (inches + 0.02) / size
+    (image,) = ax.images
+    colors = np.ma.filled(np.abs(image.norm(image.get_array()) - image.norm(0.0)), 0.0)
+    colors = np.nan_to_num(np.minimum(colors, 1.0))
+    # The middles of its dots as parts of the axes.
+    left, right, bottom, top = image.get_extent()
+    n_rows, n_columns = colors.shape
+    across = left + (right - left) * (np.arange(n_columns) + 0.5) / n_columns
+    along = bottom + (top - bottom) * (np.arange(n_rows) + 0.5) / n_rows
+    across, along = (
+        (middle - first) / (last - first)
+        for middle, first, last in zip((across, along), low, high, strict=True)
+    )
 
-    def n_covered(corner):
-        x, y, _, _ = corner
-        across = parts[:, 0] < width if x < 0.5 else parts[:, 0] > 1.0 - width
-        along = parts[:, 1] < height if y < 0.5 else parts[:, 1] > 1.0 - height
-        return np.count_nonzero(across & along)
+    def covered(corner):
+        def is_inside(middles, plate):
+            """Along each axis: whether the middles lie in the part of a plate."""
+            return [
+                middle < part if side < 0.5 else middle > 1.0 - part
+                for middle, part, side in zip(middles, plate, corner, strict=False)
+            ]
 
-    corners = (
+        n_places = np.count_nonzero(np.all(is_inside(parts.T, size_for_places), axis=0))
+        columns, rows = is_inside((across, along), size_of_plate)
+        return n_places, float(colors[rows][:, columns].sum())
+
+    corners = [
         (0.03, 0.97, "left", "top"),
         (0.97, 0.97, "right", "top"),
         (0.97, 0.03, "right", "bottom"),
+    ]
+    if not has_beam:
+        corners.append((0.03, 0.03, "left", "bottom"))
+    of_corners = [covered(corner) for corner in corners]
+    n_places, least = min(of_corners)
+    return next(
+        corner
+        for corner, (n, of_image) in zip(corners, of_corners, strict=True)
+        if n == n_places and of_image <= _NEARLY_AS_FREE * least
     )
-    return min(corners, key=n_covered)
 
 
 def _in_image(ax, places):
@@ -1962,7 +2065,8 @@ def plot_errors_of_runs(
             ax.plot(shown[1], y, marker=marker, color=color, mfc="white", **open_)
             ax.plot(shown[0], y, marker=marker, color=color, **filled)
             at = shown[0] if values[0] > 0 else low * factor
-            text = f"{number_text(values[0], 2)}\N{NO-BREAK SPACE}{unit}"
+            text = number_text(values[0], 2, all_digits=True)
+            text = f"{text}\N{NO-BREAK SPACE}{unit}"
             # As parts of the axis, which is about 5 inches wide.
             length = (0.1 + 0.07 * len(text)) / 5.0
             if at < values[2] < at * (high / low) ** length:
@@ -2492,7 +2596,7 @@ def plot_point_spread_function(
             f"({beam_text(given_beam)})."
         ),
         "The widths are full widths at half maximum.",
-        *_block_notes(drawn),
+        *_notes_on_dots(drawn),
     ]
     handles = [
         Line2D([], [], color=COLORS[0], label="point spread function"),
@@ -4688,6 +4792,7 @@ def plot_uv_coverage(u, v, title="Coverage of the uv plane", subtitle=None):
                 interpolation="nearest",
                 cmap=SEQUENTIAL_MAP,
                 norm=LogNorm(0.5, max(float(count.max()), 1.0)),
+                zorder=1,  # above the grid
             )
             bar = figure.colorbar(image, ax=ax, pad=0.02, aspect=22, shrink=0.8)
             numbers = [n for n in round_numbers(0.5, count.max(), 5) if n >= 1]

@@ -254,8 +254,10 @@ def test_color_scales():
     brightness = style.color_scale(values)
     assert brightness["cmap"] == style.SEQUENTIAL_MAP
     assert (brightness["norm"].vmin, brightness["norm"].vmax) == (0.0, 5.0)
-    # The primary beam: all values far above 0 use the whole scale.
-    assert style.color_scale([0.8, 1.0])["norm"].vmin == 0.8
+    # The primary beam: all values far above 0 use the whole scale, but not if they differ
+    # by less than a hundredth.
+    for smallest, start in ((0.8, 0.8), (0.99999, 0.99), (1.0, 0.0)):
+        assert style.color_scale([smallest, 1.0])["norm"].vmin == start
     # Extended emission of a hundredth of the peak is still told from 0.
     stretched = style.color_scale([0.0, 1.0], stretch="asinh")["norm"]
     assert stretched(0.01) > 0.1 and stretched(1.0) == pytest.approx(1.0)
@@ -331,6 +333,15 @@ def test_the_color_bar_of_a_low_image(height, stretch):
     assert len(ticks) >= 3 and 0.0 in ticks
     style.finish_figure(figure, "A low image")
     assert text_problems(figure) == []
+
+
+@pytest.mark.parametrize("beyond, end", [(3e-5, "neither"), (0.01, "max")])
+def test_no_arrow_for_a_difference_that_no_color_shows(beyond, end):
+    figure, axes = style.page_figure(1.6)
+    plane = np.linspace(0.0, 1.0 + beyond, 200).reshape(20, 10)
+    image = axes[0, 0].imshow(plane, **style.color_scale(plane, limit=1.0))
+    bar = style.add_color_bar(figure, image, axes[0, 0], "Primary beam", 1.6)
+    assert bar.extend == end
 
 
 def _image(n_l=40, n_m=30, cell=ARCSEC):
@@ -505,10 +516,14 @@ def test_numbers_of_an_axis_that_touch_are_a_problem():
         (0.0, "%", "0 %"),
         (np.nan, "%", "nan %"),
         (3.1e-6, "10⁻⁶", "3.1 × 10⁻⁶"),
-        (9e-5, "%", "0.009 %"),
-        (9e-6, "10⁻⁶", "9 × 10⁻⁶"),
+        # Two digits, also if the second one is 0.
+        (0.01047, "%", "1.0 %"),
+        (0.0996, "%", "10 %"),
+        (1.0, "%", "100 %"),
+        (9e-5, "%", "0.0090 %"),
+        (9e-6, "10⁻⁶", "9.0 × 10⁻⁶"),
         (2.8e-7, "10⁻⁶", "0.28 × 10⁻⁶"),
-        (5e-9, "10⁻⁹", "5 × 10⁻⁹"),
+        (5e-9, "10⁻⁹", "5.0 × 10⁻⁹"),
     ],
 )
 def test_a_part_of_a_whole_in_words(part, unit, text):
