@@ -2,10 +2,13 @@
 
 import os
 import socket
+import subprocess
+import sys
 import threading
 
 import pandas as pd
 
+from astroviper.utils import task_records
 from astroviper.utils.task_records import (
     execution_identity,
     gather_timing,
@@ -92,5 +95,15 @@ def test_reduce_record():
 
 
 def test_peak_resident_bytes():
-    """More than this interpreter with pandas needs at least, less than 1 TB."""
-    assert 10e6 < peak_resident_bytes() < 1e12
+    """More than this interpreter with pandas needs at least, less than 1 TB. A process that
+    this one starts has a peak of its own: that of an interpreter without a library."""
+    peak = peak_resident_bytes()
+    assert 10e6 < peak < 1e12
+    code = "import runpy, sys; print(runpy.run_path(sys.argv[1])[sys.argv[2]]())"
+    found = subprocess.run(
+        [sys.executable, "-c", code, task_records.__file__, "peak_resident_bytes"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert int(found.stdout) < 0.5 * peak

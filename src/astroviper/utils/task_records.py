@@ -121,6 +121,13 @@ def peak_resident_bytes():
     import resource
     import sys
 
+    if sys.platform.startswith("linux"):
+        # getrusage begins with the peak of the process that has started this one, which for a
+        # worker of a Dask cluster is the whole application.
+        with open("/proc/self/status") as status:
+            for line in status:
+                if line.startswith("VmHWM:"):
+                    return 1024 * int(line.split()[1])
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     # kB on Linux, bytes on macOS
     return int(peak if sys.platform == "darwin" else peak * 1024)
