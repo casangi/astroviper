@@ -214,52 +214,72 @@ def _hogbom_bytes(shape, itemsize, params, box, threads, planes, kernel, placeme
     return residual_statistics_bytes(shape, threads)
 
 
+class _MtmfsArrays:
+    """The bytes of the arrays of ``mtmfs_clean.cpp`` and ``mt_psf_responses.cpp``."""
+
+    def __init__(self, terms, image, itemsize, params, box):
+        scales = [s for s in params.get("scales", ()) if s <= min(image) // 2]
+        scales = sorted({0.0, *scales})
+        self.n_scales, self.largest_scale = len(scales), scales[-1]
+        # A half spectrum has its columns in vectors of 16 bytes.
+        n_groups = image[1] // 2 // (16 // itemsize) + 1
+        self.spectrum = 32 * image[0] * n_groups
+
+        # The pixels that are searched for each scale: the box of the mask grows by the
+        # scale, and a border of the image is left out. They have weights if the mask has no
+        # threshold, the right-hand side of each Taylor term, and in the iterations the
+        # scores.
+        is_binary = params.get("mask_threshold", 0.9) > 0
+        boxes = [
+            [
+                max(
+                    0,
+                    min(n - 2 * int(1.5 * s), b + 2 * math.ceil(s) if is_binary else n),
+                )
+                for n, b in zip(image, box, strict=True)
+            ]
+            for s in scales
+        ]
+        searched = [math.prod(b) for b in boxes]
+        self.weights = 0 if is_binary else itemsize * sum(searched)
+        self.convolved_mask = (1 if is_binary else itemsize) * max(searched)
+        self.right_hand_sides = [terms * itemsize * n for n in searched]
+        self.searches = (terms + 1) * itemsize * sum(searched)
+
+        # The PSF convolved with two scales around its peak, only as far as two searched pixels
+        # are from each other. A row that is not much shorter than a half spectrum takes its
+        # place, else the half spectra of two of them are made at a time.
+        kept = [min(n, int(20 * math.hypot(4, scales[-1]))) for n in image]
+        reach = [max(1, 2 * max(sides) - 1) for sides in zip(*boxes, strict=True)]
+        kept = [min(sides) for sides in zip(kept, reach, strict=True)]
+        row, half_row = kept[1] * itemsize, 64 * math.ceil(n_groups / 2)
+        is_in_place = 10 * half_row <= 11 * row
+        self.of_two = 0 if is_in_place else 2 * kept[0] * half_row
+        self.responses = (2 * terms - 1) * math.comb(len(scales) + 1, 2) * kept[0]
+        self.responses *= half_row if is_in_place else row
+
+
 def _mtmfs_bytes(shape, itemsize, params, box, threads, planes, kernel, placement):
     """The planes are cleaned one after the other, after a check of the Taylor Hessian in
-    the Fourier plane. The parts are those of ``mtmfs_clean.cpp``."""
+    the Fourier plane."""
     terms, image, pixels = shape[1], shape[-2:], math.prod(shape[-2:])
-    scales = [s for s in params.get("scales", ()) if s <= min(image) // 2]
-    scales = sorted({0.0, *scales})
-    spectrum = _half_spectrum(image, itemsize)
-    is_binary = params.get("mask_threshold", 0.9) > 0
-    weight = 1 if is_binary else itemsize
-
-    # The pixels that are searched for each scale: the box of the mask grows by the
-    # scale, and a border of the image is left out.
-    boxes = [
-        [
-            max(0, min(n - 2 * int(1.5 * s), b + 2 * math.ceil(s) if is_binary else n))
-            for n, b in zip(image, box, strict=True)
-        ]
-        for s in scales
-    ]
-    searched = [math.prod(b) for b in boxes]
-    # The scales around their centre, and the PSF and its convolutions with two scales
-    # around its peak, these only as far as two searched pixels are from each other.
-    support = [min(n, int(20 * math.hypot(4, scales[-1]))) for n in image]
-    reach = [max(1, 2 * max(sides) - 1) for sides in zip(*boxes, strict=True)]
-    scale_patches = len(scales) * math.prod(support) * itemsize
-    psf_patches = (2 * terms - 1) * math.comb(len(scales) + 1, 2) * itemsize
-    psf_patches *= math.prod(min(n, r) for n, r in zip(support, reach, strict=True))
-
-    set_up = (len(scales) + 2) * spectrum + weight * sum(searched)
-    masks = set_up + weight * pixels
-    right_hand_sides = max(
-        (terms + 1 + len(scales) - s) * spectrum
-        + terms * itemsize * sum(searched[: s + 1])
-        + weight * sum(searched)
-        for s in range(len(scales))
+    arrays = _MtmfsArrays(terms, image, itemsize, params, box)
+    n_scales, spectrum = arrays.n_scales, arrays.spectrum
+    searches = (n_scales + 2) * spectrum + arrays.convolved_mask
+    convolved_psf = (n_scales + 1) * spectrum + arrays.of_two + arrays.responses
+    right_hand_sides = arrays.responses + max(
+        (terms + 1 + n_scales - s) * spectrum + sum(arrays.right_hand_sides[: s + 1])
+        for s in range(n_scales)
     )
-    iterations = (terms + 1) * itemsize * sum(searched) + terms * itemsize * pixels
-    iterations += weight * sum(searched)
+    iterations = arrays.responses + arrays.searches + terms * itemsize * pixels
     # The residual after the components: the spectra of the rows with a component, of each
     # Taylor term, and those of all rows of two images. A row has room for half of an image
     # more.
-    rows = terms * min(image[0], box[0] + 4 * math.ceil(scales[-1])) + 2 * image[0]
+    of_components = box[0] + 4 * math.ceil(arrays.largest_scale)
+    rows = terms * min(image[0], of_components) + 2 * image[0]
     residual_after_them = _half_spectrum((rows, 3 * image[1] // 2 + 1), itemsize)
-    clean = scale_patches + max(
-        masks,
-        psf_patches + max(set_up, right_hand_sides, iterations),
+    clean = max(
+        arrays.weights + max(searches, convolved_psf, right_hand_sides, iterations),
         residual_after_them,
     )
 
