@@ -46,6 +46,9 @@ def add_output_image(document, image_store, output_image_format, available):
     import pandas as pd
     import xradio.image
 
+    from astroviper.distributed_applications.imaging.reports_generation.run_images import (
+        and_text,
+    )
     from astroviper.distributed_applications.reports.report import (
         add_dataset_tables,
         add_schema_check,
@@ -89,12 +92,36 @@ def add_output_image(document, image_store, output_image_format, available):
     meaning = "The images are complete, and XRADIO can read them."
     if "taylor_term" in img_xds.dims:
         meaning = "The images are complete; XRADIO has no schema for Taylor terms yet."
-    add_schema_check(
-        document, xradio.image.check_image(img_xds), "The image dataset", meaning
-    )
+    issues = xradio.image.check_image(img_xds)
+    names = _names_without_a_schema(issues)
+    if names:
+        meaning += (
+            " The schema does not have these names yet, which AstroVIPER gives to parts of "
+            f"an image: {and_text(names)}."
+        )
+    add_schema_check(document, issues, "The image dataset", meaning)
     add_dataset_tables(document, img_xds, "the image dataset")
     with document.fold("The data groups and the attributes of the image dataset"):
         _add_attributes(document, img_xds)
+
+
+def _names_without_a_schema(issues):
+    """The roles of a data group and the dimensions that AstroVIPER writes and the schema of
+    XRADIO does not have, in the order of the definitions of the images."""
+    from astroviper.utils.io.image_store import (
+        imaging_data_variable_data_group_roles,
+        imaging_data_variables_and_dims_double_precision,
+    )
+
+    names = [role for _, role in imaging_data_variable_data_group_roles.values()]
+    for definition in imaging_data_variables_and_dims_double_precision.values():
+        names += definition["dims"]
+    messages = [issue.message for issue in issues]
+    return [
+        name
+        for name in dict.fromkeys(names)
+        if any(f"'{name}'" in message for message in messages)
+    ]
 
 
 def _add_attributes(document, img_xds):
