@@ -145,7 +145,7 @@ TOOL = REPO / "src/astroviper/_kernels/fast/aspclean/tools/check_device_blocks.p
 #: The base of T1: the last revision that changed the fast Asp sources (it
 #: moves with each change of them). Its device-only files (the tool's
 #: DEVICE_ONLY) are listed, not compared.
-BASE = "92b3903c6"
+BASE = "bdc7b075c"
 ENTRIES = fast_suite.ENTRIES
 DEV = {entry: getattr(dev, entry) for entry in ENTRIES}
 
