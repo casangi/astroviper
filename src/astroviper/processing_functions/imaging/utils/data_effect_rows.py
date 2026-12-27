@@ -210,7 +210,7 @@ def _sizes_of_effects(
             "The width of the channels is not known."
             if in_channel is None
             else f"The mean over {_with_unit(channel_width, 'Hz')} takes "
-            f"{_part(1.0 - np.sinc(min(in_channel, 1.0)))} of {place} on the longest baseline "
+            f"{_taken(1.0 - np.sinc(min(in_channel, 1.0)))} of {place} on the longest baseline "
             f"({_with_unit(longest_baseline, 'm')}).",
             _loss(in_channel),
         ),
@@ -219,7 +219,7 @@ def _sizes_of_effects(
             if in_channel is None
             else f"A visibility has a quarter of that of each neighbouring channel, "
             f"{_with_unit(channel_width, 'Hz')} away. This takes "
-            f"{'all' if in_channel >= 0.5 else _part(np.sin(np.pi * in_channel) ** 2)} of "
+            f"{_taken(np.sin(np.pi * min(in_channel, 0.5)) ** 2)} of "
             f"{place} on the longest baseline ({_with_unit(longest_baseline, 'm')}).",
             _loss(in_channel, smoothed=True),
         ),
@@ -227,7 +227,7 @@ def _sizes_of_effects(
             "The length of the integrations is not known."
             if in_time is None
             else f"In {integration_time:.3g} s the Earth turns the baselines. This takes up to "
-            f"{_part(1.0 - np.sinc(min(in_time, 1.0)))} of {place} on the longest one "
+            f"{_taken(1.0 - np.sinc(min(in_time, 1.0)))} of {place} on the longest one "
             f"({_with_unit(longest_baseline, 'm')}).",
             _loss(in_time),
         ),
@@ -269,6 +269,11 @@ def _with_unit(value, unit):
         if value >= factor:
             return f"{value / factor:.3g} {prefix}{unit}"
     return f"{value:.3g} {unit}"
+
+
+def _taken(value):
+    """The part of a source that is lost: all of it, or a number with one digit."""
+    return "all" if value >= 0.95 else _part(value)
 
 
 def _part(value):

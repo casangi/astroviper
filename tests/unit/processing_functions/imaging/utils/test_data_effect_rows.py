@@ -200,8 +200,9 @@ def test_what_the_rows_tell():
         "text": "The prediction is for channels that are means over their width, not for "
         "smoothed ones.",
     }
-    far = _rows(distance=18.0 * ARCMIN)["hanning_smoothing"]["text"]
-    assert "This takes all of a source 18 arcmin from the phase centre" in far
+    far = _rows(channel_width=8e6, distance=18.0 * ARCMIN)
+    for effect in ("channel_width", "hanning_smoothing"):
+        assert "takes all of a source 18 arcmin from" in far[effect]["text"], effect
 
     unknown = _rows(channel_width=None, integration_time=None, pointing_motion=None)
     for effect in DATA_EFFECTS[1:]:
