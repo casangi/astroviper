@@ -3204,23 +3204,33 @@ def record_peaks_without_mask(
     img_xds : xarray.Dataset
         The image, with a primary beam.
     image_data_group_in_name : str
-        Data group with the residual image as ``sky``.
+        Data group with the residual image as ``sky``. In a continuum image this is the
+        residual of the orthonormal Taylor terms, and the peak that of their size
+        (:func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.size_of_terms`),
+        as ``peakres``.
     primary_beam_limit : float
         That of ``cycle_control_params``.
     """
+    from astroviper.processing_functions.imaging.normalization.taylor_normalization import (
+        size_of_terms,
+    )
+
     empty = [
         key for key, fields in imaging_dict.items() if _latest(fields, "masksum") == 0
     ]
     if not empty:
         return
-    sky = img_xds.attrs["data_groups"][image_data_group_in_name]["sky"]
-    residual = img_xds[sky].values
+    sky = img_xds[img_xds.attrs["data_groups"][image_data_group_in_name]["sky"]]
     inside = _clean_mask(
         img_xds, image_data_group_in_name, primary_beam_limit, use_mask=False
     )
     for key in empty:
         plane = _key_index(key)
-        peak = imgstats.plane_abs_max(residual[plane], inside[plane])
+        if "taylor_term" in sky.dims:
+            residual = size_of_terms(sky.values[key.time, :, key.pol])
+        else:
+            residual = sky.values[plane]
+        peak = imgstats.plane_abs_max(residual, inside[plane])
         imaging_dict[key]["peakres_empty_mask"] = float(peak)
 
 
