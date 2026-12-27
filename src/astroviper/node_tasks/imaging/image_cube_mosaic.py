@@ -1093,7 +1093,8 @@ def image_cube_mosaic(
         correlations of the data, ``[I + V, Q + iU, Q - iU, I - V]`` for circular feeds and
         ``[I + Q, U + iV, U - iV, I - Q]`` for linear ones. ``stokes`` takes its place
         with the Stokes parameters, ``[I, Q, U, V]``. Their axis of the frequency is that
-        of the image channels, or has length 1; an axis of the time must have length 1.
+        of the image channels, for a continuum image that of the ``frequency_coords`` given
+        to the application, or has length 1; an axis of the time must have length 1.
         ``None`` (default): nothing is subtracted.
 
     Returns

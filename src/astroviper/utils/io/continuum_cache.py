@@ -46,7 +46,25 @@ CONTINUUM_CACHES = {
         "mapping_key": "pb_cache_mapping",
         "task_key": "primary_beam_xds",
     },
+    # Those of a continuum image with beam models, beside its imaging weights: the weights
+    # for the PSFs of the regions, the functions of each region, the residual before a model
+    # update, the clean masks, and large datasets that the tasks of the next graph read.
+    "region_weights": {"group": "_REGION_WEIGHT_CACHE"},
+    "region_functions": {"group": "_REGION_FUNCTION_CACHE"},
+    "residual": {"group": "_RESIDUAL_CACHE"},
+    "clean_mask": {"group": "_CLEAN_MASK_CACHE"},
+    "sky_model": {"group": "_SKY_MODEL_CACHE"},
 }
+BEAM_MODEL_CACHES = (
+    "region_weights",
+    "region_functions",
+    "residual",
+    "clean_mask",
+    "sky_model",
+)
+# The most pixels of a Stokes plane in one chunk of the residual or of a mask: as many as the
+# length of a model update is found from at a time.
+_PIXELS_OF_CHUNK = 1 << 20
 
 
 def kept_caches(caches, memory_modes):
@@ -195,6 +213,158 @@ def remove_cache_group(image_store, cache_name):
     group = CONTINUUM_CACHES[cache_name]["group"]
     if group in root:
         del root[group]
+
+
+def remove_cache_entry(image_store, cache_name, name):
+    """Remove one array or dataset of a continuum cache if it exists.
+
+    Parameters
+    ----------
+    image_store : str
+        The Zarr image store.
+    cache_name : str
+        A key of ``CONTINUUM_CACHES``.
+    name : str
+        The name with which :func:`write_cache_planes` or :func:`write_cache_dataset` wrote
+        it.
+    """
+    group = open_cache_group(
+        image_store, cache_name, "r+", _MISSING_CACHE.format(cache_name)
+    )
+    if name in group:
+        del group[name]
+
+
+_MISSING_CACHE = "The image store has no cache {!r}."
+
+
+def write_cache_planes(image_store, cache_name, name, planes):
+    """Write images with Taylor terms and Stokes planes as one array of a cache.
+
+    Its chunks hold all terms of some rows of one Stokes plane. One of them at a time is
+    copied. An array of numbers that are not whole is not compressed, as noise does not get
+    smaller.
+
+    Parameters
+    ----------
+    image_store : str
+        The Zarr image store.
+    cache_name : str
+        A key of ``CONTINUUM_CACHES``.
+    name : str
+        Name of the array. One of the same name is replaced.
+    planes : numpy.ndarray
+        ``[n_time, n_taylor_terms, n_polarization, n_l, n_m]``.
+    """
+    group = open_cache_group(
+        image_store, cache_name, "r+", _MISSING_CACHE.format(cache_name)
+    )
+    n_time, n_terms, n_polarization, n_l, n_m = planes.shape
+    n_rows = min(n_l, max(1, _PIXELS_OF_CHUNK // n_m))
+    array = group.create_array(
+        name,
+        shape=planes.shape,
+        chunks=(n_time, n_terms, 1, n_rows, n_m),
+        dtype=planes.dtype,
+        compressors=None if planes.dtype.kind == "f" else "auto",
+        fill_value=0,
+        overwrite=True,
+    )
+    for polarization in range(n_polarization):
+        for row in range(0, n_l, n_rows):
+            chunk = (
+                ...,
+                slice(polarization, polarization + 1),
+                slice(row, min(row + n_rows, n_l)),
+                slice(None),
+            )
+            array[chunk] = planes[chunk]
+
+
+def read_cache_planes(
+    image_store, cache_name, name, polarization=slice(None), rows=slice(None)
+):
+    """Read what :func:`write_cache_planes` wrote.
+
+    Parameters
+    ----------
+    image_store : str
+        The Zarr image store.
+    cache_name : str
+        A key of ``CONTINUUM_CACHES``.
+    name : str
+        Name of the array.
+    polarization, rows : slice, optional
+        The Stokes planes and the rows along ``l``. All of them by default.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``[n_time, n_taylor_terms, n_polarization, n_l, n_m]`` of this part.
+    """
+    group = open_cache_group(
+        image_store, cache_name, "r", _MISSING_CACHE.format(cache_name)
+    )
+    return group[name][..., polarization, rows, :]
+
+
+def write_cache_dataset(image_store, cache_name, name, xds):
+    """Write a dataset as a group of a cache, each variable as one chunk.
+
+    Tasks can write datasets of different names at the same time.
+
+    Parameters
+    ----------
+    image_store : str
+        The Zarr image store.
+    cache_name : str
+        A key of ``CONTINUUM_CACHES``.
+    name : str
+        Name of the group. One of the same name is replaced.
+    xds : xarray.Dataset
+        In memory. Its attributes are values for JSON.
+    """
+    group = open_cache_group(
+        image_store, cache_name, "r+", _MISSING_CACHE.format(cache_name)
+    )
+    xds.to_zarr(
+        image_store,
+        group=f"{CONTINUUM_CACHES[cache_name]['group']}/{name}",
+        mode="w",
+        consolidated=False,
+        zarr_format=group.metadata.zarr_format,
+        encoding={
+            variable: {"chunks": xds[variable].shape, "compressors": None}
+            for variable in xds.data_vars
+            if xds[variable].size
+        },
+    )
+
+
+def read_cache_dataset(image_store, cache_name, name, without=()):
+    """Read what :func:`write_cache_dataset` wrote.
+
+    Parameters
+    ----------
+    image_store : str
+        The Zarr image store.
+    cache_name : str
+        A key of ``CONTINUUM_CACHES``.
+    name : str
+        Name of the group.
+    without : sequence of str, optional
+        Variables that are not read.
+
+    Returns
+    -------
+    xarray.Dataset
+        In memory.
+    """
+    import xarray as xr
+
+    group = f"{CONTINUUM_CACHES[cache_name]['group']}/{name}"
+    with xr.open_zarr(image_store, group=group, consolidated=False, chunks=None) as xds:
+        return xds.drop_vars(without, errors="ignore").load()
 
 
 def stored_coordinate_indexer(stored_values, selected_values, dimension):

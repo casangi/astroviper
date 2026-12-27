@@ -1286,9 +1286,7 @@ def image_cube_single_field(
         channel without a sample on the grid is refused.
         ``primary_beam_params`` must be ``None``. All gridders, weightings,
         deconvolvers and masks and the other options work as without beam models, also
-        ``report`` and ``find_continuum_first_round`` of the application. Of the imaging
-        applications only ``image_cube_single_field`` and ``image_cube_mosaic`` take beam
-        models.
+        ``report`` and ``find_continuum_first_round`` of the application.
         A warning tells of channels without a valid sample, and of a strong source where
         ``PRIMARY_BEAM`` is below ``primary_beam_limit``: it is not cleaned, and its
         sidelobes stay in the whole image.
@@ -1510,7 +1508,8 @@ def image_cube_single_field(
         correlations of the data, ``[I + V, Q + iU, Q - iU, I - V]`` for circular feeds and
         ``[I + Q, U + iV, U - iV, I - Q]`` for linear ones. ``stokes`` takes its place
         with the Stokes parameters, ``[I, Q, U, V]``. Their axis of the frequency is that
-        of the image channels, or has length 1; an axis of the time must have length 1.
+        of the image channels, for a continuum image that of the ``frequency_coords`` given
+        to the application, or has length 1; an axis of the time must have length 1.
         ``None`` (default): nothing is subtracted.
 
     Returns

@@ -85,6 +85,7 @@ _LONGEST_MOTION = 0.5
 # What the continuum imagers without beam models can be asked for, with the defaults.
 _CONTINUUM_DEFAULTS = {
     "mvc_model_update_approximation": "local_beam_moments",
+    "weight_memory_mode": "in_place",
     "visibility_memory_mode": "recompute",
     "wideband_primary_beam_memory_mode": "recompute",
     "cache_directory": None,
@@ -486,6 +487,13 @@ def check_wide_field_continuum_params(config, imager=None):
         raise ValueError(
             f"gridder={gridder!r} applies a beam to the data: a continuum image cannot "
             "use it."
+        )
+    prediction = config.get("visibility_prediction_params")
+    if prediction is not None and dict(prediction) != {"predict": "dft"}:
+        raise ValueError(
+            "visibility_prediction_params must be None or {'predict': 'dft'} for a "
+            "continuum image, whose sky model is predicted with the direct sum only, got "
+            f"{prediction}."
         )
     given = [name for name in _ROUND_PRIMARY_BEAM if image_params.get(name) is not None]
     if given:

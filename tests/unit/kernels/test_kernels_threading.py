@@ -85,6 +85,18 @@ CHAIN = {
     ): KEYWORD,
     (f"{DA}/imaging/image_continuum_single_field.py", "run_continuum_imaging"): KEYWORD,
     (
+        f"{DA}/imaging/continuum_wide_field_cycles.py",
+        "run_wide_field_imaging",
+    ): _dict("config", "params"),
+    (
+        f"{DA}/imaging/continuum_wide_field_cycles.py",
+        "run_wide_field_cycles",
+    ): _dict("params"),
+    (
+        f"{DA}/imaging/continuum_wide_field_cycles.py",
+        "_compute_graph",
+    ): _dict("map_params", "append_params"),
+    (
         f"{DA}/imaging/image_continuum_single_field.py",
         "compute_continuum_graph",
     ): _dict("cycle_input_params", "append_input_params"),
@@ -150,6 +162,30 @@ CHAIN = {
     (
         f"{NT}/imaging/image_continuum_single_field.py",
         "continuum_finalize_node",
+    ): _dict("input_params"),
+    (
+        f"{NT}/imaging/image_continuum_wide_field.py",
+        "continuum_wide_field_setup_node",
+    ): KEYWORD,
+    (
+        f"{NT}/imaging/image_continuum_wide_field.py",
+        "residual_update_continuum_wide_field_node",
+    ): KEYWORD,
+    (
+        f"{NT}/imaging/image_continuum_wide_field.py",
+        "_load_data",
+    ): _dict("config"),
+    (
+        f"{NT}/imaging/image_continuum_wide_field.py",
+        "continuum_wide_field_setup_append_node",
+    ): _dict("input_params"),
+    (
+        f"{NT}/imaging/image_continuum_wide_field.py",
+        "taylor_region_functions_node",
+    ): KEYWORD,
+    (
+        f"{NT}/imaging/image_continuum_wide_field.py",
+        "continuum_wide_field_append_node",
     ): _dict("input_params"),
     (
         f"{NT}/imaging/point_spread_function_cube_single_field.py",
@@ -884,26 +920,10 @@ ROOTS = {
             ),
         )
     ),
-    # Nothing calls them yet.
-    (
-        f"{IM}/residual_update_continuum_wide_field.py",
-        "continuum_wide_field_setup",
-    ),
-    (
-        f"{IM}/residual_update_continuum_wide_field.py",
-        "residual_update_continuum_wide_field",
-    ),
-    (
-        f"{IM}/model_update_continuum_wide_field.py",
-        "model_update_continuum_wide_field",
-    ),
+    # Nothing calls it yet.
     (
         f"{IM}/model_update/model_update_by_regions_bytes.py",
         "clean_terms_by_regions_bytes",
-    ),
-    (
-        f"{IM}/imaging_setup/taylor_region_functions.py",
-        "make_taylor_region_functions",
     ),
 }
 

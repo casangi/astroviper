@@ -664,6 +664,8 @@ def compute_continuum_graph(
     reduce_n_batch,
     append_node=None,
     append_input_params=None,
+    map_node=None,
+    reduce_node=None,
 ):
     """The graph performs
 
@@ -695,6 +697,9 @@ def compute_continuum_graph(
         Global node executed after reduction.
     append_input_params : dict, optional
         Parameters forwarded to ``append_node``.
+    map_node, reduce_node : callable, optional
+        The map tasks and the reduction of another imager. By default the residual update
+        of this application and :func:`combine_continuum_chunks`.
 
     Returns
     -------
@@ -725,7 +730,11 @@ def compute_continuum_graph(
     viper_graph = map(
         input_data=ps_xdt,
         node_task_data_mapping=node_task_data_mapping,
-        node_task=node_tasks.imaging.residual_update_continuum_single_field,
+        node_task=(
+            node_tasks.imaging.residual_update_continuum_single_field
+            if map_node is None
+            else map_node
+        ),
         input_params=cycle_input_params,
         in_memory_compute=False,
         data_loading_task=None,
@@ -740,7 +749,7 @@ def compute_continuum_graph(
     # Reduce stage: Combine uv grids
     viper_graph = reduce(
         viper_graph,
-        combine_continuum_chunks,
+        reduce_node or combine_continuum_chunks,
         reduce_input_params,
         mode=reduce_mode,
         n_batch=reduce_n_batch,
@@ -769,7 +778,7 @@ def compute_continuum_graph(
     return graph_result, timings
 
 
-def compute_continuum_finalization_graph(input_data, input_params):
+def compute_continuum_finalization_graph(input_data, input_params, finalize_node=None):
     """Run one final node after residual convergence, without visibility I/O.
 
     Restoration-only state enters this graph once. Intermediate imaging graphs
@@ -781,6 +790,8 @@ def compute_continuum_finalization_graph(input_data, input_params):
         Verified final image, without iterative cache payloads.
     input_params : dict
         Accumulated model, final beam-fit inputs, and restoration controls.
+    finalize_node : callable, optional
+        The final node of another imager. By default ``continuum_finalize_node``.
 
     Returns
     -------
@@ -796,7 +807,12 @@ def compute_continuum_finalization_graph(input_data, input_params):
     import astroviper.node_tasks as node_tasks
 
     start = time.time()
-    task = dask.delayed(node_tasks.imaging.continuum_finalize_node, pure=False)(
+    task = dask.delayed(
+        node_tasks.imaging.continuum_finalize_node
+        if finalize_node is None
+        else finalize_node,
+        pure=False,
+    )(
         input_data,
         input_params,
         input_checked=True,
@@ -2221,7 +2237,7 @@ def image_continuum_single_field(
     cycle_control_params: dict[str, Any],
     gridder: str = "anti_alias",
     deconvolver: str = "hogbom",
-    primary_beam_limit: float = 0.2,
+    primary_beam_limit: float | None = None,
     continuum_mode: str = "mvc",
     mvc_model_update_approximation: str = "local_beam_moments",
     instrument_polarization_basis: str = "linear",
@@ -2273,6 +2289,14 @@ def image_continuum_single_field(
     *,
     kernels: str | dict | None = None,
     input_checked: bool = False,
+    beam_models: list | None = None,
+    beam_model_map: list | dict | None = None,
+    beam_params: dict | None = None,
+    visibility_prediction_params: dict | None = None,
+    pointing: str = "pointing_table",
+    parallactic_angle_site: str | None = None,
+    data_effects: list[str] | None = None,
+    sky_components: list | None = None,
 ) -> dict:
     """Run distributed MFS or MVC continuum imaging.
 
@@ -2345,7 +2369,10 @@ def image_continuum_single_field(
         write the products selected by ``restoration_output``. With at least
         two Taylor terms also write ``ALPHA`` and ``ALPHA_ERROR``; with at least
         three also write ``BETA``. ``ALPHA_ERROR`` is a pixel-residual diagnostic,
-        not a statistically calibrated one-sigma uncertainty.
+        not a statistically calibrated one-sigma uncertainty. With ``beam_models`` it
+        is the standard deviation of ``ALPHA`` from the noise of the restored terms, if
+        the weights of the data are 1 / variance: ``CHI_SQUARED / (2 N_VALID)`` in the
+        ``chi_squared_xds`` of the record is then near 1 at the end.
     scan_intents : list of str or str, optional
         Scan intent or intents passed to
         :func:`xradio.measurement_set.open_processing_set` when opening the
@@ -2426,6 +2453,33 @@ def image_continuum_single_field(
         (default 2, the power beam). A diameter that is left out is that of the
         antennas of the data
         (:func:`~astroviper.processing_functions.antenna_beams.beam_models.airy_disk_diameters`).
+        With ``beam_models``, ``frequency_coords`` gives only the band: each channel of the
+        data that is nearest to one of these frequencies is used, and the application makes
+        the image channels itself. ``direction_reference`` is by default that of the phase
+        centre of the data. ``n_taylor_terms`` is 1 to 4 then, and the terms are
+        those of the sky without the primary beam. They describe spectra that are smooth
+        over the band. The residual reaches 1e-6 of the brightest source only if the sky is
+        such a polynomial. A power law with a spectral index of -0.7 over 2 to 4 GHz differs
+        from two terms by 2 per cent of the flux, from three terms by 0.3 per cent and from
+        four by 0.06 per cent (with ``taylor_variable="log_frequency"`` by 0.9, 0.04 and
+        0.001 per cent). In the residual image about 5e-4 of the brightest source remain
+        with two terms and 1e-4 with three; for an index of -2.5 it is 4e-3 to 8e-3 and
+        1e-3 to 2e-3. Set ``threshold`` above this value: cleaned deeper, false components
+        grow. Then about 1e-3 of the brightest source is wrong in the restored term 0 with
+        three terms and indices from -1 to 1; four terms or ``"log_frequency"`` leave less.
+        Spectral indices need three terms or more. They are right to 0.01 for sources above
+        a third of the brightest one well inside the beam, and to some 0.01 for faint
+        sources near a bright one or far from the pointing centre. An index is written only
+        where Stokes I is above five times its own noise. Q and U turn with the wavelength:
+        over 2 to 4 GHz three terms are right to 1 per cent of the polarized flux up to a
+        rotation measure of 16 rad/m**2, four terms up to 39 rad/m**2; over one spectral
+        window of 128 MHz at 3 GHz two terms are enough up to 295 rad/m**2. What the terms
+        cannot describe stays in the residual image, with its sidelobes. It changes Stokes I
+        only through the instrumental polarization, by about 1e-5 of the brightest source
+        for 5 per cent of polarization and a rotation measure of 100 rad/m**2. The terms of
+        Q and U do not measure the rotation measure: for stronger rotation image a part of
+        the band, or a cube with wide channels, and use rotation measure synthesis. More
+        terms need more signal: the third term has about 30 times the noise of the image.
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
@@ -2433,7 +2487,8 @@ def image_continuum_single_field(
         ``weighting_scope`` is ``"local"`` (default) for a density per
         frequency channel or ``"global"`` for one density across all selected
         channels in distributed continuum imaging. Natural weighting is
-        independent of this scope.
+        independent of this scope. With ``beam_models`` the frequency channel of a
+        density is an image channel, a group of channels of the data (``beam_models``).
     continuum_mode : {"mfs", "mvc"}
         Top-level workflow selection; do not place it inside ``image_params``.
         The default is ``"mvc"``.
@@ -2451,7 +2506,8 @@ def image_continuum_single_field(
         the intrinsic spectrum under the common-beam convention, so
         ``tt1 / tt0`` excludes the primary-beam spectral index. These conventions
         match CASA's standard-gridder MT-MFS and MVC behavior. MVC images the two
-        parallel hands only; ``["I", "Q", "U", "V"]`` is refused.
+        parallel hands only; ``["I", "Q", "U", "V"]`` is refused. With ``beam_models``
+        the mode must be ``"mvc"``, which then images all four Stokes planes, too.
     mvc_model_update_approximation : {"channel_psf", "local_beam_moments"}, optional
         MVC approximation used to construct the Taylor residuals and PSFs.
         The default ``"local_beam_moments"`` is the least-squares-consistent
@@ -3399,7 +3455,7 @@ def image_continuum_single_field(
     from astroviper.processing_functions.imaging.imager_registry import imager_name
 
     return run_continuum_imaging(
-        imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode),
+        imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode, beam_models is not None),
         ps_store=ps_store,
         image_store=image_store,
         image_params=image_params,
@@ -3452,6 +3508,14 @@ def image_continuum_single_field(
         momentum_coefficient=momentum_coefficient,
         kernels=kernels,
         input_checked=input_checked,
+        beam_models=beam_models,
+        beam_model_map=beam_model_map,
+        beam_params=beam_params,
+        visibility_prediction_params=visibility_prediction_params,
+        pointing=pointing,
+        parallactic_angle_site=parallactic_angle_site,
+        data_effects=data_effects,
+        sky_components=sky_components,
     )
 
 
@@ -3510,6 +3574,14 @@ def run_continuum_imaging(
     *,
     kernels: str | dict | None = None,
     input_checked,
+    beam_models,
+    beam_model_map,
+    beam_params,
+    visibility_prediction_params,
+    pointing,
+    parallactic_angle_site,
+    data_effects,
+    sky_components,
 ):
     """Run an application that makes a continuum image, with one imager.
 
@@ -3529,11 +3601,22 @@ def run_continuum_imaging(
     dict
         As for :func:`image_continuum_single_field`.
     """
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+    from astroviper.processing_functions.imaging.utils.cycle_control import (
+        complete_cycle_control_params,
+    )
     from astroviper.utils.data_partitioning import resolve_processing_function_threads
 
     processing_function_threads = resolve_processing_function_threads(
         processing_function_threads, "dask"
     )
+    uses_beam_models = IMAGERS[imager].uses_beam_models
+    if primary_beam_limit is None and uses_beam_models:
+        primary_beam_limit = complete_cycle_control_params(cycle_control_params, True)[
+            "primary_beam_limit"
+        ]
+    elif primary_beam_limit is None:
+        primary_beam_limit = 0.2
 
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
@@ -3565,7 +3648,6 @@ def run_continuum_imaging(
         check_task_inputs,
         get_data_group_of_tasks,
         load_clean_mask,
-        log_driver_timing,
         make_empty_image_xds,
         make_frequency_parallel_coords,
         map_tasks_to_input,
@@ -3610,6 +3692,7 @@ def run_continuum_imaging(
         restore,
         restoration_output,
         restoring_beam,
+        uses_beam_models,
     )
 
     # Every driver step is timed into ``timing_distributed_application``; the
@@ -3649,6 +3732,29 @@ def run_continuum_imaging(
         )
         for ms_name, ms_xdt in ps_xdt.items()
     }
+
+    if uses_beam_models:
+        from astroviper.distributed_applications.imaging.continuum_wide_field_cycles import (
+            run_wide_field_imaging,
+        )
+
+        # The limit is one of the cycle controls of this imager.
+        cycle_control_params = complete_cycle_control_params(
+            {"primary_beam_limit": primary_beam_limit, **cycle_control_params},
+            True,
+            deconvolver,
+        )
+        config = {**locals(), "kernels": kernels}
+        return_dict = run_wide_field_imaging(
+            ps_xdt, config, timing_distributed_application
+        )
+        _add_driver_timing(
+            return_dict,
+            timing_distributed_application,
+            return_dict["timing_graphs"],
+            application_start,
+        )
+        return return_dict
 
     # Infer and validate the beam once from the full metadata before output
     # creation. Reuse the resolved copy for every frequency task and cycle.
@@ -3715,12 +3821,7 @@ def run_continuum_imaging(
     )
     img_xds.attrs["input_validation"] = {"spectral_design": spectral_diagnostics}
 
-    from astroviper.processing_functions.imaging.imager_registry import (
-        IMAGERS,
-        imager_name,
-    )
-
-    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
+    imager = IMAGERS[imager]
     kept = kept_caches(
         imager.caches,
         {
@@ -4365,31 +4466,61 @@ def run_continuum_imaging(
                 time.time() - start
             )
 
-    timing_distributed_application["T_total"] = time.time() - application_start
+    _add_driver_timing(
+        return_dict, timing_distributed_application, timing_graphs, application_start
+    )
+    return return_dict
+
+
+def _add_driver_timing(return_dict, timing, timing_graphs, start):
+    """Give the record of a run the times of the application and of its graphs, and log both.
+
+    Parameters
+    ----------
+    return_dict : dict
+        The record. Changed in place: it gets ``timing_distributed_application`` and
+        ``timing_graphs``.
+    timing : dict
+        Seconds of the steps of the application. Changed in place: it gets the total.
+    timing_graphs : list of dict
+        The records of the graphs.
+    start : float
+        Time (``time.time()``) at which the application began.
+    """
+    import time
+
+    from astroviper.distributed_applications.imaging.driver_steps import (
+        log_driver_timing,
+    )
+
+    timing["T_total"] = time.time() - start
 
     # The reduce already produced ``{"timing_node_tasks", "deconvolution"}``; add
     # the driver-level timing so the full return dict carries timing for both the
     # distributed application (this driver) and the per-chunk node tasks.
-    return_dict["timing_distributed_application"] = timing_distributed_application
+    return_dict["timing_distributed_application"] = timing
     return_dict["timing_graphs"] = timing_graphs
 
     # Driver-level ("distributed application") timing breakdown.
     log_driver_timing(
-        timing_distributed_application,
+        timing,
         DISTRIBUTED_APPLICATION_TIMING_PHASES,
         DISTRIBUTED_APPLICATION_TIMING_TOTAL_KEY,
     )
 
     _log_continuum_task_timing(timing_graphs, return_dict)
 
-    return return_dict
-
 
 def _kept_continuum_image_variables(
-    image_data_variables_keep, image_params, restore, restoration_output, restoring_beam
+    image_data_variables_keep,
+    image_params,
+    restore,
+    restoration_output,
+    restoring_beam,
+    uses_beam_models=False,
 ):
-    """The image variables the continuum driver keeps: those asked for, and
-    the spectral and restored products of a restore.
+    """The image variables the continuum driver keeps: those asked for, with beam models
+    the number of the Taylor terms, and the spectral and restored products of a restore.
 
     Parameters
     ----------
@@ -4403,13 +4534,18 @@ def _kept_continuum_image_variables(
         The restored images of a restore.
     restoring_beam : list of float or None
         The restoring beam of a restore.
+    uses_beam_models : bool, optional
+        Whether the imager uses beam models: the number of the Taylor terms then changes
+        over the image.
 
     Returns
     -------
     list of str
-        ``image_data_variables_keep`` itself without a restore; with a restore,
-        a new list of its variables followed by the added ones.
+        ``image_data_variables_keep`` itself if nothing is added; otherwise a new list of
+        its variables followed by the added ones.
     """
+    if uses_beam_models and "n_taylor_terms" not in image_data_variables_keep:
+        image_data_variables_keep = [*image_data_variables_keep, "n_taylor_terms"]
     # When restoring, ensure the derived spectral products are written without
     # retaining the intermediate apparent restored Taylor image.
     if restore:

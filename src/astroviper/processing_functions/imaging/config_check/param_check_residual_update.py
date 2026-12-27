@@ -33,6 +33,7 @@ IMAGE_PARAMS = (
     "fft_padding",
     "n_taylor_terms",
     "n_psf_taylor_terms",
+    "taylor_variable",
     "reference_frequency",
     "primary_beam_model",
     "list_dish_diameters",

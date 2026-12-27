@@ -1,0 +1,281 @@
+"""The graph nodes of a continuum image with beam models, each called as a graph calls it."""
+
+import numpy as np
+import pytest
+import xarray as xr
+
+import astroviper.node_tasks.imaging as nodes
+from astroviper.node_tasks.imaging.image_continuum_wide_field import data_blocks
+from astroviper.node_tasks.imaging.task_input import make_task_image
+from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+from astroviper.utils.io.image_store import write_zarr_image_store
+from tests.unit.processing_functions.imaging import exact_small_continuum as continuum
+
+IMAGER = "continuum_mvc_wide_field"
+GRIDDER = "direct_fourier_transform"
+# Two image channels of four data channels.
+DATA_FREQUENCY = np.linspace(2.8e9, 3.1e9, 8)
+IMAGE_FREQUENCY = DATA_FREQUENCY.reshape(2, 4).mean(axis=1)
+N_TIME = 4
+IMAGE_SIZE = (40, 32)
+SOURCES = (
+    ((12, 20), ((1.0, 0.1, -0.06, 0.02), (-0.7, 0.05, 0.1, 0.0))),
+    ((29, 9), ((0.5, -0.04, 0.1, -0.03), (0.3, 0.02, -0.05, 0.02))),
+)
+
+
+@pytest.fixture(scope="module")
+def arguments(tmp_path_factory):
+    """The arguments that the two map nodes have in common, for a stored field."""
+    folder = tmp_path_factory.mktemp("field")
+    of_application = continuum.write_wide_field(
+        folder, continuum.SOURCES[:1], (("first", DATA_FREQUENCY, N_TIME),)
+    )
+    return {
+        "image_params": continuum.image_params(
+            2,
+            IMAGE_FREQUENCY,
+            of_application["image_params"]["phase_direction"],
+            IMAGE_SIZE,
+            continuum.WIDE_FIELD["cell"],
+            direction_reference="icrs",
+        ),
+        "input_data_store": of_application["ps_store"],
+        "image_store": str(folder / "field.img.zarr"),
+        "imager": IMAGER,
+        "gridder": GRIDDER,
+        **{
+            name: of_application[name]
+            for name in (
+                "beam_models",
+                "beam_model_map",
+                "imaging_weights_params",
+                "instrument_polarization_basis",
+                "processing_set_data_group_name",
+            )
+        },
+    }
+
+
+def tasks_of(n_tasks, n_data_blocks=1, **selection):
+    """The image channels of each task."""
+    image_channels = [
+        {
+            "image_channel": number,
+            "task_coords": {"frequency": {"data": [frequency]}},
+            "data_selection": {
+                "first": {"frequency": slice(4 * number, 4 * number + 4), **selection}
+            },
+            "n_data_blocks": n_data_blocks,
+        }
+        for number, frequency in enumerate(IMAGE_FREQUENCY)
+    ]
+    return [list(task) for task in np.array_split(image_channels, n_tasks)]
+
+
+def add(results, is_first_cycle):
+    """What the reduction of a graph makes of the results of its tasks."""
+    return nodes.add_taylor_sums(
+        results,
+        {"imager": IMAGER, "gridder": GRIDDER, "is_first_cycle": is_first_cycle},
+    )
+
+
+def setup(arguments, tasks, **options):
+    return add(
+        [
+            nodes.continuum_wide_field_setup_node(
+                task,
+                cycle_control_params={"primary_beam_limit": 0.05},
+                **{**arguments, **options},
+            )
+            for task in tasks
+        ],
+        True,
+    )
+
+
+def update(arguments, tasks, of_setup, sky_xds=None, **options):
+    return add(
+        [
+            nodes.residual_update_continuum_wide_field_node(
+                task,
+                setup_products=of_setup["setup_products"],
+                sky_xds=sky_xds,
+                **{**arguments, **options},
+            )
+            for task in tasks
+        ],
+        False,
+    )
+
+
+def append_params(arguments, **options):
+    return {
+        **{name: arguments[name] for name in ("imager", "gridder", "image_store")},
+        "io_engine": "chunk",
+        "compressor": None,
+        "processing_function_threads": 1,
+        "kernels": None,
+        "cycle_control_params": {"primary_beam_limit": 0.05},
+        "restoring_beam": None,
+        "image_data_variables_keep": [],
+        **options,
+    }
+
+
+@pytest.fixture(scope="module")
+def of_setup(arguments):
+    """The answer of the append node of the setup, for images in both precisions."""
+    image_channel = tasks_of(1)[0][0]
+    empty_xds = make_task_image(
+        arguments["image_params"], image_channel["task_coords"], "circular"
+    ).assign_coords(polarization=list("IQUV"))
+    write_zarr_image_store(empty_xds, arguments["image_store"])
+    return {
+        single: nodes.continuum_wide_field_setup_append_node(
+            setup(arguments, tasks_of(1), single_precision_image=single),
+            append_params(arguments),
+        )
+        for single in (True, False)
+    }
+
+
+def assert_same_sums(found, expected, tolerance, is_first_cycle=False):
+    names = IMAGERS[IMAGER].additive_variables(GRIDDER, is_first_cycle, False, None)
+    for name in names:
+        one, other = (
+            sums["taylor_sums_xds"][name].values for sums in (found, expected)
+        )
+        assert one.dtype == other.dtype and one.shape == other.shape
+        assert np.abs(one - other).max() <= tolerance * np.abs(other).max(), name
+
+
+# A task for each image channel, the data of an image channel in four blocks, and the times in
+# two parts.
+DIVISIONS = {
+    "tasks": tasks_of(2),
+    "blocks": tasks_of(1, n_data_blocks=4),
+    "times": [
+        task
+        for times in (slice(0, 1), slice(1, N_TIME))
+        for task in tasks_of(1, time=times)
+    ],
+}
+
+
+@pytest.mark.parametrize("single, tolerance", [(True, 1e-6), (False, 1e-12)])
+def test_the_sums_do_not_depend_on_the_tasks(arguments, of_setup, single, tolerance):
+    arguments = {**arguments, "single_precision_image": single}
+    one_task = tasks_of(1)
+    expected = setup(arguments, one_task)
+    assert_same_sums(setup(arguments, tasks_of(2)), expected, tolerance, True)
+
+    of_setup = of_setup[single]
+    sky_xds = continuum.sky(of_setup["static_xds"], SOURCES)
+    expected = update(arguments, one_task, of_setup, sky_xds)
+    for name, tasks in DIVISIONS.items():
+        found = update(arguments, tasks, of_setup, sky_xds)
+        assert_same_sums(found, expected, tolerance)
+        n_blocks = found["timing_node_tasks"]["n_data_blocks"].tolist()
+        assert n_blocks == {"tasks": [1, 1], "blocks": [8], "times": [2, 2]}[name]
+
+
+def test_the_blocks_of_a_gridder_with_a_kernel(arguments, of_setup):
+    """``anti_alias`` divides each of its grids by the sum of the weights times the sums of its
+    kernel over the pixels, which differ from sample to sample by the error of the kernel. So
+    the blocks change the sums by as much, and the tasks do not change a bit."""
+    arguments = {**arguments, "gridder": "anti_alias"}
+    expected = update(arguments, tasks_of(1), of_setup[True])
+    found = update(arguments, DIVISIONS["tasks"], of_setup[True])
+    assert_same_sums(found, expected, 0.0)
+    found = update(arguments, DIVISIONS["blocks"], of_setup[True])
+    assert_same_sums(found, expected, 1.2e-4)
+
+
+def test_the_blocks_have_each_data_channel_once():
+    selection = {
+        "first": {"frequency": slice(3, 10), "time": slice(0, 2)},
+        "second": {"frequency": slice(0, 2)},
+    }
+    blocks = list(data_blocks(selection, 4))
+    assert len(blocks) == 4
+    for ms_name, of_ms in selection.items():
+        parts = [block[ms_name] for block in blocks if ms_name in block]
+        channels = [
+            channel for part in parts for channel in range(100)[part["frequency"]]
+        ]
+        assert channels == list(range(100)[of_ms["frequency"]])
+        assert all({**part, "frequency": of_ms["frequency"]} == of_ms for part in parts)
+    # No block is without data.
+    assert [
+        len(block) for block in data_blocks({"second": selection["second"]}, 4)
+    ] == [
+        1,
+        1,
+    ]
+
+
+def test_the_sum_leaves_its_input(arguments, of_setup):
+    """Dask hands over arrays that nothing may write to."""
+    results = [update(arguments, [task], of_setup[True]) for task in tasks_of(2)]
+    before = []
+    for result in results:
+        for image in result["taylor_sums_xds"].data_vars.values():
+            image.values.flags.writeable = False
+        before.append(result["taylor_sums_xds"].copy(deep=True))
+    total = add(results, False)["taylor_sums_xds"]
+    for result_xds, before_xds in zip(results[1:], before[1:], strict=True):
+        xr.testing.assert_identical(result_xds["taylor_sums_xds"], before_xds)
+    expected = sum(xds.TAYLOR_SKY_SUM.values for xds in before)
+    np.testing.assert_allclose(
+        total.TAYLOR_SKY_SUM, expected, atol=1e-6 * abs(expected).max()
+    )
+
+    others = results[1]["taylor_sums_xds"]
+    results[1]["taylor_sums_xds"] = others.isel(polarization=[0])
+    with pytest.raises(ValueError, match="of two tasks must have the same shape"):
+        add(results, False)
+    others = others.copy()
+    others.attrs = {**others.attrs, "taylor_terms": {"n_taylor_terms": 2}}
+    results[1]["taylor_sums_xds"] = others
+    with pytest.raises(ValueError, match="must have the same Taylor terms"):
+        add(results, False)
+
+
+def test_a_restoring_beam_that_does_not_contain_the_fitted_one(arguments, tmp_path):
+    """It is refused before the first imaging cycle, and nothing is written."""
+    sums = setup(arguments, tasks_of(1))
+    image_store = tmp_path / "field.img.zarr"
+    beam = 1e-5
+    params = append_params(
+        arguments, image_store=str(image_store), restoring_beam=[beam, beam, 0.0]
+    )
+    with pytest.raises(ValueError, match="restoring_beam"):
+        nodes.continuum_wide_field_setup_append_node(sums, params)
+    assert not image_store.exists()
+
+
+@pytest.mark.parametrize(
+    "node",
+    ["continuum_wide_field_setup_node", "residual_update_continuum_wide_field_node"],
+)
+def test_a_task_that_takes_too_long(arguments, of_setup, tmp_path, node):
+    """The run ends with the times of the task in a file."""
+    options = {
+        "continuum_wide_field_setup_node": {
+            "cycle_control_params": {"primary_beam_limit": 0.05}
+        }
+    }.get(node, {"setup_products": of_setup[True]["setup_products"]})
+    arguments = {**arguments, "image_store": str(tmp_path / "field.img.zarr")}
+    with pytest.raises(RuntimeError, match="task 7 took") as error:
+        getattr(nodes, node)(
+            tasks_of(2)[0],
+            task_id=7,
+            task_time_kill_switch_seconds=0.0,
+            **options,
+            **arguments,
+        )
+    log_path = str(error.value).rpartition(" ")[2]
+    with open(log_path) as log:
+        assert "T_load" in log.read()
