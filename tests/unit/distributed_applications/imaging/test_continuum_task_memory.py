@@ -10,6 +10,10 @@ from astroviper.distributed_applications.imaging.continuum_task_memory import (
     continuum_stage_bytes,
     divide_continuum_work,
 )
+from tests.unit.processing_functions.imaging.exact_small_continuum import (
+    FIXED_BEAM_MODELS,
+)
+from tests.unit.processing_functions.imaging.exact_small_field import beam_dataset
 
 GIB = 1024**3
 MB = 10**6
@@ -41,6 +45,7 @@ def image(n_pixels, stokes="IQUV", width=38):
 def config(n_terms=2, has_regions=True, **options):
     """The parameters of a run with the default automatic mask, in a Dask cluster."""
     return {
+        "imager": "continuum_mvc_wide_field",
         "image_params": {"n_taylor_terms": n_terms, "fft_padding": 1.2},
         "gridder": "anti_alias",
         "deconvolver": "mtmfs",
@@ -51,6 +56,7 @@ def config(n_terms=2, has_regions=True, **options):
         "restore": True,
         "restoration_output": "both",
         "restoring_beam": None,
+        "visibility_prediction_params": {"predict": "dft"},
         "single_precision_image": True,
         "processing_function_threads": 2,
         "fft_backend": "scipy",
@@ -143,6 +149,38 @@ def test_the_estimates_are_upper_limits_near_the_peaks(
         assert of_process() + estimates[stage] <= 1.3 * (PROCESS + peak * MB), stage
 
 
+# One data channel in an image channel, which is a frequency of the tables, or three channels
+# with two tables.
+@pytest.mark.parametrize(
+    "n_pixels, peak", [(1024, 290.3), (1024, 473.4), (2048, 508.2)]
+)
+def test_the_estimate_of_the_degridder_is_an_upper_limit(n_pixels, peak):
+    """The degridder predicts the whole sky model of these runs, with two beam models. Their
+    tables are smaller than the largest that the estimate counts: it takes ``w`` of any size."""
+    img_xds = image(n_pixels).assign_coords(frequency=np.linspace(2.05e9, 3.95e9, 8))
+    options = {
+        "beam_models": [beam_dataset(m, "circular", np.inf) for m in FIXED_BEAM_MODELS],
+        "beam_params": None,
+        "visibility_prediction_params": {
+            "n_dft_pixels": 0,
+            "convolution_function_tolerance": 1e-3,
+        },
+        "cycle_control_params": {
+            "psf_region_size": 1.532e-3,
+            "max_cycles": 2,
+            "max_iter": -1,
+            "max_iter_per_cycle": 20,
+        },
+    }
+    estimates = [
+        continuum_stage_bytes(img_xds, config(**of_run), 4, n_row=144)[
+            "residual update"
+        ]
+        for of_run in ({}, options)
+    ]
+    assert max(estimates[0], peak * MB) < estimates[1]
+
+
 def measurement_set(n_time, n_baseline, n_channel):
     """Without numbers in the memory: 52 bytes for a sample and 24 for a row. Its longest
     baseline has 11 km, and it has the frequencies of VLASS."""
@@ -219,7 +257,7 @@ def test_three_epochs_of_vlass_fit_into_12_gb():
 def simple_sizes(monkeypatch):
     """The images of a residual update take 4 GB, and all data of an image channel 8 GB."""
 
-    def of_stages(img_xds, config, n_correlations, n_planes_at_once=None):
+    def of_stages(img_xds, config, n_correlations, n_planes_at_once=None, **_):
         n_planes = n_planes_at_once or config["processing_function_threads"]
         return {
             "setup": GB,

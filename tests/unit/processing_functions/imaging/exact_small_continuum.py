@@ -113,6 +113,15 @@ def scaling_beam_model(seed):
 
 
 SCALING_BEAM_MODELS = [scaling_beam_model(1), scaling_beam_model(2)]
+# The same beams at one elevation, for the tables of a gridder or a degridder.
+FIXED_BEAM_MODELS = [
+    model
+    | {
+        name: model[name][:1]
+        for name in ("elevation", "coefficients", "radius", "axis_ratio")
+    }
+    for model in SCALING_BEAM_MODELS
+]
 
 
 def taylor_variable(frequency, name="frequency"):

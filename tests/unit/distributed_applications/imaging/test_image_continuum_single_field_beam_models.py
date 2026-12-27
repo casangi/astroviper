@@ -176,6 +176,52 @@ def test_the_record_of_a_run(run, five_sources):
     assert result["timing_distributed_application"]["T_total"] > 0.0
 
 
+def test_the_faint_pixels_through_the_degridder(tmp_path):
+    """The images differ from those with the direct sum by its error. This has no part from
+    the pointing errors here, because the degridder takes the mean of two antennas."""
+    arguments = continuum.write_wide_field(
+        tmp_path, SOURCES, n_taylor_terms=N_TERMS, models=continuum.FIXED_BEAM_MODELS
+    )
+    controls = {**continuum.CYCLE_CONTROLS, "max_cycles": N_CYCLES}
+
+    def image(name, prediction):
+        result = image_continuum_single_field(
+            **{**arguments, "cycle_control_params": controls},
+            image_store=str(tmp_path / f"{name}.img.zarr"),
+            image_data_variables_keep=["sky_model", "sky_residual", "primary_beam"],
+            thread_info={"n_threads": N_TASKS, "memory_per_thread": 4.0},
+            pointing="phase_center",
+            visibility_prediction_params=prediction,
+        )
+        return result, result["image"].load()
+
+    summed, exact = image("exact", None)
+    tolerance, n_dft_pixels = 1e-3, 2
+    gridded, found = image(
+        "gridded",
+        {"n_dft_pixels": n_dft_pixels, "convolution_function_tolerance": tolerance},
+    )
+    equation = gridded["measurement_equation"]
+    assert equation["n_dft_pixels"] == n_dft_pixels
+    assert equation["prediction"].endswith("a tolerance of 0.001 for the others")
+    assert summed["measurement_equation"]["n_dft_pixels"] == 1_000_000
+    # The brightest pixels of any Stokes parameter in the band, here those of Stokes I.
+    model = found.SKY_MODEL.values[0].copy()
+    brightest = np.argsort(np.abs(model[0, 0]), axis=None)[-n_dft_pixels:]
+    model[..., brightest // model.shape[-1], brightest % model.shape[-1]] = 0.0
+    assert np.count_nonzero(model[0, 0]) == 2
+    for polarization in range(4):
+        fields = gridded["residual_statistics"][Key(0, polarization, 0)]
+        flux = fields["gridded_model_flux"][-1]
+        assert flux == pytest.approx(model[0, polarization].sum(), abs=1e-6)
+        # A part of these visibilities. The tolerance is one of the peak of the beam, and at the
+        # two pixels the beam has 0.1 and less at the highest frequency.
+        assert 0.0 < fields["gridded_prediction_error"] < 10.0 * tolerance
+    for name in ("SKY_MODEL", "SKY_RESIDUAL"):
+        difference = np.abs(found[name] - exact[name]).max().item()
+        assert 0.0 < difference < tolerance * model[0, 0].sum(), name
+
+
 def test_a_larger_restoring_beam_with_regions(tmp_path):
     """A source that is only in the residual keeps its flux density and its spectral index. For
     this the setup makes all orders of the point spread function of the image, also where the

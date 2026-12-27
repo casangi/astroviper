@@ -567,7 +567,8 @@ _CONTINUUM_BEAM_MODELS_DOC = (
     "dicts, and beam polynomials and aperture (Zernike) models as open datasets. As in\n"
     "a cube, each antenna has its own beam with its own pointing and parallactic angle,\n"
     "every pixel of the sky model is a point source, and its visibilities are the exact\n"
-    "sum, here with the beams and the flux of each channel of the data.\n"
+    "sum, here with the beams and the flux of each channel of the data. If there are many\n"
+    "pixels, a degridder predicts the faint ones (``visibility_prediction_params``).\n"
     "``PRIMARY_BEAM`` is the effective primary beam of the whole band, one for all\n"
     "Stokes planes and Taylor terms\n"
     "(:mod:`~astroviper.processing_functions.imaging.normalization.taylor_normalization`)."
@@ -584,10 +585,12 @@ _CONTINUUM_APPLICATION_BEAM_MODELS_DOC = (
     "With beam models every pixel of the sky model is a point source. Its visibilities\n"
     "are the exact sum, in each channel of the data with its own beams and with the flux\n"
     "that the Taylor terms have there: through the Jones matrices of the two antennas,\n"
-    "each with its own pointing and parallactic angle, with the ``w`` term. The gridder\n"
-    "makes only the images. So the residual is zero where the sky model is right, also\n"
-    "with beams that change with the frequency, are different, turn on the sky or mix\n"
-    "the polarizations, and the Taylor terms are those of the sky, without the beams.\n"
+    "each with its own pointing and parallactic angle, with the ``w`` term. If there are\n"
+    "many pixels, a degridder predicts the faint ones (``visibility_prediction_params``).\n"
+    "The gridder makes only the images. So the residual is zero where the sky model is\n"
+    "right, also with beams that change with the frequency, are different, turn on the\n"
+    "sky or mix the polarizations, and the Taylor terms are those of the sky, without the\n"
+    "beams.\n"
     "The channels of the data are put together to image channels: at least four for each\n"
     "Taylor term, and none wider than 6.5 per cent of its frequency\n"
     "(:func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.make_frequency_groups`).\n"
@@ -620,10 +623,10 @@ _CONTINUUM_APPLICATION_BEAM_MODELS_DOC = (
     "finite, if its ``uvw`` is not finite, or if it is beyond the uv grid because the\n"
     "cells of the image are too large. A gridder without the ``w`` term is refused if\n"
     "``|w| (1 - n)`` is above 0.16 turns at the farthest pixel that the sky model can use.\n"
-    "The time of the sum is proportional to the visibilities times the pixels of the sky\n"
-    "model that are not zero, about 2e7 of these products in a second for one thread of\n"
-    "the reference (``vis`` of ``kernels``): give a ``threshold`` of some times the\n"
-    "noise, or a mask.\n"
+    "The time of the sum is proportional to the visibilities times the pixels that it\n"
+    "takes, about 2e7 of these products in a second for one thread of the reference\n"
+    "kernel and 6e8 for one of the fast one (``vis`` of ``kernels``): give a\n"
+    "``threshold`` of some times the noise, or a mask.\n"
     "``mvc_model_update_approximation``, ``weight_memory_mode``,\n"
     "``visibility_memory_mode``, ``wideband_primary_beam_memory_mode``,\n"
     "``cache_directory``, ``clear_cache`` and ``cycle_acceleration`` must have their\n"
@@ -657,11 +660,14 @@ _VISIBILITY_PREDICTION_PARAMS_DOC = (
     "  ``(ba, dc)``, and if the tables at one frequency need more than 2 GiB: for\n"
     "  many beam models, or for a beam that ends with an edge, as beam polynomials\n"
     "  do, with a small tolerance.\n"
-    "- ``n_dft_pixels`` (default 1000000): with fewer pixels the degridder is not\n"
-    "  used. For one channel of the VLASS (303000 visibilities, an image of 7200 x\n"
-    "  7200 pixels, 4 threads) the sum with its fast kernel takes about as long for\n"
-    "  this number as the degridder. With the reference kernel this is so for 60000\n"
-    "  pixels, and in a smaller image for fewer, too. 0: no sum.\n"
+    "- ``n_dft_pixels``: with fewer pixels the degridder is not used. ``None``\n"
+    "  (default): 1000000, or fewer if these pixels times the visibilities of a\n"
+    "  channel of the data are more than 3.1e11. For one channel of the VLASS\n"
+    "  (303000 visibilities, an image of 7200 x 7200 pixels, 4 threads) the sum with\n"
+    "  its fast kernel takes about as long for 1000000 pixels as the degridder. With\n"
+    "  the reference kernel this is so for 60000 pixels, and in a smaller image for\n"
+    "  fewer, too. 0: no sum. The attribute ``measurement_equation`` of the image\n"
+    "  has the number.\n"
     "- ``convolution_function_tolerance`` (default 1e-4, 3e-5 to 1e-2): the error\n"
     "  of the degridder, rms, in units of the visibilities of its pixels. It sets\n"
     "  the steps, the support and the radius of the tables of the beams, and their\n"
@@ -685,6 +691,17 @@ _VISIBILITY_PREDICTION_PARAMS_DOC = (
     "deconvolution has the error in units of the visibilities of the faint pixels\n"
     "as ``gridded_prediction_error`` (NaN: not measured), and as\n"
     "``gridded_model_flux`` the flux that went through the degridder."
+)
+_TAYLOR_PREDICTION_DOC = (
+    "In a continuum image each channel of the data has the flux densities that the\n"
+    "Taylor terms give there. The pixels with the exact sum are those with the largest\n"
+    "value of the sky model times ``PRIMARY_BEAM`` in the band, and the same ones for all\n"
+    "channels. There are tables at some frequencies only, and a channel between two of\n"
+    "them takes both, with the weights of a linear interpolation. The tables are as near\n"
+    "to each other as the ``convolution_function_tolerance`` needs, for the VLA in the\n"
+    "band S about 50 MHz. The two of a channel have at most 2 GiB together. If this is\n"
+    "not possible at the frequency of one image channel, all pixels have the exact sum in\n"
+    "the whole run, and there is one warning before it."
 )
 # For the functions that image one field or a mosaic.
 _IMAGER_OF_BOTH_BEAM_MODELS_DOC = (
@@ -1492,11 +1509,18 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         for function in ("image_cube_mosaic", "imaging_cycle")
     },
     "visibility_prediction_params": _VISIBILITY_PREDICTION_PARAMS_DOC,
-    "image_continuum_single_field.visibility_prediction_params": (
-        "How the visibilities of the sky model are predicted with ``beam_models``:\n"
-        '``{"predict": "dft"}`` or ``None`` (default), the exact sum over all pixels of the\n'
-        "sky model that are not zero. A continuum image has no other way."
-    ),
+    **{
+        f"{function}.visibility_prediction_params": (
+            _VISIBILITY_PREDICTION_PARAMS_DOC + "\n\n" + _TAYLOR_PREDICTION_DOC
+        )
+        for function in (
+            "image_continuum_single_field",
+            "ImagerContinuum.residual_update",
+            "predict_taylor_sky",
+            "residual_update_continuum_wide_field",
+            "residual_update_continuum_wide_field_node",
+        )
+    },
     "gridder": (
         "Registry name of the gridder (a key of\n"
         ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):\n"

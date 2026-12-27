@@ -184,7 +184,16 @@ parallactic angle. A cube and a continuum image (`ImagerContinuumMvcWideField`, 
   image after the other, and at most 2 GiB of them are in the memory, unless one
   alone has more (`groups_of_tables`).
 - `predict_taylor_sky.py` predicts a sky with Taylor terms, a list of pixels in the
-  place of an image cube, always with the exact sum.
+  place of an image cube, with the flux densities of each channel of the data. Its
+  degridder (`degrid_taylor_sky.py`) makes the image of the sky at one channel after the
+  other. It has tables at some frequencies only, and a channel takes the two beside it
+  with the weights of a linear interpolation. The beams themselves give these
+  frequencies (`groups_of_tables(..., is_interpolated=True)`): with a fixed distance the
+  error is larger than the tolerance where a beam model has a bend, which is at each of
+  its own frequencies. The two tables of a channel have at most 2 GiB together.
+- The default of `n_dft_pixels` depends on the visibilities of a whole channel
+  (`resolve_visibility_prediction_params`). So the check of the application finds it, and
+  all tasks get the same number.
 - Strong sources outside of the image are subtracted from the data before the
   cycles (`simulation/subtract_sky_components.py`): the model has only the pixels
   of the image, and their sidelobes would stop the cycles.

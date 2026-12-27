@@ -100,7 +100,7 @@ def test_the_prediction_is_that_of_the_exact_interferometer(
     )
 
     def predict(sky_xds, **options):
-        T_degrid = predict_taylor_sky(
+        timing = predict_taylor_sky(
             ps_xdt,
             sky_xds,
             products,
@@ -109,7 +109,7 @@ def test_the_prediction_is_that_of_the_exact_interferometer(
             taylor_variable=taylor_variable,
             **options,
         )
-        assert T_degrid > 0.0
+        assert timing["T_degrid"] >= timing["T_direct_sum"] > 0.0
         return [ms_xdt.VISIBILITY_MODEL for ms_xdt in ps_xdt.values()]
 
     for predicted, ms_xdt in zip(

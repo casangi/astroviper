@@ -3432,10 +3432,12 @@ def image_continuum_single_field(
         With beam models every pixel of the sky model is a point source. Its visibilities
         are the exact sum, in each channel of the data with its own beams and with the flux
         that the Taylor terms have there: through the Jones matrices of the two antennas,
-        each with its own pointing and parallactic angle, with the ``w`` term. The gridder
-        makes only the images. So the residual is zero where the sky model is right, also
-        with beams that change with the frequency, are different, turn on the sky or mix
-        the polarizations, and the Taylor terms are those of the sky, without the beams.
+        each with its own pointing and parallactic angle, with the ``w`` term. If there are
+        many pixels, a degridder predicts the faint ones (``visibility_prediction_params``).
+        The gridder makes only the images. So the residual is zero where the sky model is
+        right, also with beams that change with the frequency, are different, turn on the
+        sky or mix the polarizations, and the Taylor terms are those of the sky, without the
+        beams.
         The channels of the data are put together to image channels: at least four for each
         Taylor term, and none wider than 6.5 per cent of its frequency
         (:func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.make_frequency_groups`).
@@ -3468,10 +3470,10 @@ def image_continuum_single_field(
         finite, if its ``uvw`` is not finite, or if it is beyond the uv grid because the
         cells of the image are too large. A gridder without the ``w`` term is refused if
         ``|w| (1 - n)`` is above 0.16 turns at the farthest pixel that the sky model can use.
-        The time of the sum is proportional to the visibilities times the pixels of the sky
-        model that are not zero, about 2e7 of these products in a second for one thread of
-        the reference (``vis`` of ``kernels``): give a ``threshold`` of some times the
-        noise, or a mask.
+        The time of the sum is proportional to the visibilities times the pixels that it
+        takes, about 2e7 of these products in a second for one thread of the reference
+        kernel and 6e8 for one of the fast one (``vis`` of ``kernels``): give a
+        ``threshold`` of some times the noise, or a mask.
         ``mvc_model_update_approximation``, ``weight_memory_mode``,
         ``visibility_memory_mode``, ``wideband_primary_beam_memory_mode``,
         ``cache_directory``, ``clear_cache`` and ``cycle_acceleration`` must have their
@@ -3501,9 +3503,62 @@ def image_continuum_single_field(
         Where a beam model ends inside the image above about 2 per cent of its power,
         the spectrum of a source is not reliable.
     visibility_prediction_params : dict or None, optional
-        How the visibilities of the sky model are predicted with ``beam_models``:
-        ``{"predict": "dft"}`` or ``None`` (default), the exact sum over all pixels of the
-        sky model that are not zero. A continuum image has no other way.
+        How the visibilities of the sky model are predicted with ``beam_models``;
+        ``None`` without them. ``None`` or a dict with some of these keys:
+
+        - ``predict``: ``"dft"``, the exact sum over all pixels of the sky model that
+          are not zero, or ``"gridded"``, this sum over the ``n_dft_pixels`` pixels
+          with the largest absolute value in any Stokes parameter or channel, and a
+          degridder for the others. The degridder is that of
+          ``gridder="aw_projection"`` with the Jones matrices of the beam models, for
+          every ``gridder``. ``None`` (default): ``"gridded"`` where there can be a
+          table of the beams, else ``"dft"``. There is none for a beam model that
+          depends on the elevation, for a ``mueller_selection`` without all 16
+          elements for linear receptors, or with an element ``(ab, cd)`` but not
+          ``(ba, dc)``, and if the tables at one frequency need more than 2 GiB: for
+          many beam models, or for a beam that ends with an edge, as beam polynomials
+          do, with a small tolerance.
+        - ``n_dft_pixels``: with fewer pixels the degridder is not used. ``None``
+          (default): 1000000, or fewer if these pixels times the visibilities of a
+          channel of the data are more than 3.1e11. For one channel of the VLASS
+          (303000 visibilities, an image of 7200 x 7200 pixels, 4 threads) the sum with
+          its fast kernel takes about as long for 1000000 pixels as the degridder. With
+          the reference kernel this is so for 60000 pixels, and in a smaller image for
+          fewer, too. 0: no sum. The attribute ``measurement_equation`` of the image
+          has the number.
+        - ``convolution_function_tolerance`` (default 1e-4, 3e-5 to 1e-2): the error
+          of the degridder, rms, in units of the visibilities of its pixels. It sets
+          the steps, the support and the radius of the tables of the beams, and their
+          number: with the default nearly each channel of the data has its own.
+
+        One table for one beam model takes 0.44 GiB at a tolerance of 1e-4 and 0.02
+        GiB at 1e-3 for the VLASS. Each prediction makes them again, for one channel
+        of the image after the other, and has at most 2 GiB of them in the memory at a
+        time, unless one alone has more.
+
+        Of the ``data_effects`` the degridder has the aberration only. The pixels that go
+        through it do not get the mean over a channel or its smoothing, nor the mean over an
+        integration. A larger ``n_dft_pixels`` keeps these effects.
+
+        The degridder takes the mean of the pointings and of the parallactic angles of
+        two antennas. If they differ, its error is larger than the tolerance: for the
+        VLASS 7e-4 (2e-3 in RL and LR) with 20 arcsec between the pointings (rms), and
+        more for antennas with different beams. Each prediction measures the error
+        with a part of the data. There is a warning if it is more than 10 times the
+        tolerance in units of the visibilities of all pixels. The record of the
+        deconvolution has the error in units of the visibilities of the faint pixels
+        as ``gridded_prediction_error`` (NaN: not measured), and as
+        ``gridded_model_flux`` the flux that went through the degridder.
+
+        In a continuum image each channel of the data has the flux densities that the
+        Taylor terms give there. The pixels with the exact sum are those with the largest
+        value of the sky model times ``PRIMARY_BEAM`` in the band, and the same ones for all
+        channels. There are tables at some frequencies only, and a channel between two of
+        them takes both, with the weights of a linear interpolation. The tables are as near
+        to each other as the ``convolution_function_tolerance`` needs, for the VLA in the
+        band S about 50 MHz. The two of a channel have at most 2 GiB together. If this is
+        not possible at the frequency of one image channel, all pixels have the exact sum in
+        the whole run, and there is one warning before it.
     pointing : {"pointing_table", "phase_center"}, optional
         Where the antennas point, with ``beam_models``. ``"pointing_table"`` (default):
         each antenna points where the pointing table of the data (``pointing_xds``)

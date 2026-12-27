@@ -234,8 +234,9 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         gridder="anti_alias",
         sky_xds=None,
         setup_products=None,
+        visibility_prediction_params=None,
     ):
-        """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.residual_update` for data that belong to one image channel, or to a few. The model visibilities are the exact sum over the pixels of ``sky_xds``, for each channel of the data and through the beams of its antennas."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.residual_update` for data that belong to one image channel, or to a few. :func:`~astroviper.processing_functions.imaging.residual_update.predict_taylor_sky.predict_taylor_sky` predicts the visibilities of ``sky_xds``, for each channel of the data and through the beams of its antennas."""
         if not input_checked:
             _check(locals())
 
@@ -273,11 +274,11 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         for ms_xdt in ps_xdt.values():
             leave_out_unusable_samples(ms_xdt, ps_data_group_name, uv_grid)
 
-        T_degrid = 0.0
+        timing = {"T_degrid": 0.0}
         T_residual_vis = 0.0
         if sky_xds is not None:
             taylor_normalization_xds = setup_products["taylor_normalization_xds"]
-            T_degrid = predict_taylor_sky(
+            timing = predict_taylor_sky(
                 ps_xdt,
                 sky_xds,
                 setup_products,
@@ -286,6 +287,8 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
                 processing_function_threads,
                 complex_dtype,
                 taylor_variable=taylor_normalization_xds.attrs["taylor_variable"],
+                visibility_prediction_params=visibility_prediction_params,
+                fft_backend=fft_backend,
                 kernels=kernels,
             )
             ps_data_group_name, T_residual_vis = residual_visibilities_to_grid(
@@ -310,15 +313,18 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
             gridder=gridder,
             kernels=kernels,
         )
-        return continuum_residual_update_timing(
+        timing_df = continuum_residual_update_timing(
             T_gcf,
-            T_degrid,
+            timing.pop("T_degrid"),
             T_residual_vis,
             time.time() - start,
             n_taylor_terms,
             is_first_cycle,
             make_undeconvolved_image_return_df,
         )
+        for name, seconds in timing.items():
+            timing_df[name] = seconds
+        return timing_df
 
     @staticmethod
     def prepare_combine(

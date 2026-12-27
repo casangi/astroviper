@@ -31,6 +31,7 @@ from astroviper.processing_functions.image_analysis.transform_polarization_basis
     transform_polarization_basis,
 )
 from astroviper.processing_functions.imaging.config_check.wide_field import (
+    most_visibilities,
     resolve_visibility_prediction_params,
 )
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
@@ -200,9 +201,6 @@ def predict_sky_model_visibilities(
     antenna_responses = {
         ms_name: setup_products["antenna_responses"][ms_name] for ms_name in ps_xdt
     }
-    params = resolve_visibility_prediction_params(
-        visibility_prediction_params, antenna_responses
-    )
     data = {
         ms_name: data_of_ms(
             ms_xdt,
@@ -212,6 +210,13 @@ def predict_sky_model_visibilities(
         )
         for ms_name, ms_xdt in ps_xdt.items()
     }
+    params = resolve_visibility_prediction_params(
+        visibility_prediction_params,
+        antenna_responses,
+        most_visibilities(
+            ps_xdt, {ms_name: of_ms.image_channel for ms_name, of_ms in data.items()}
+        ),
+    )
     data_group = img_xds.attrs["data_groups"][image_data_group_in_name]
     model = img_xds[data_group["sky"]]
     # The primary beam is the same in all polarization planes.
@@ -562,7 +567,7 @@ def _record_error(setup_products, degridder, measured, sky_model, img_xds):
         )
     setup_products["gridded_prediction_error"] = measured["error"]
     if not setup_products.get("degridder_had_warning", False):
-        setup_products["degridder_had_warning"] = degridder.warn_of_error(
+        warning = degridder.warning_of_error(
             measured,
             img_xds.frequency.values,
             (
@@ -570,3 +575,6 @@ def _record_error(setup_products, degridder, measured, sky_model, img_xds):
                 _flux_of_pixels(sky_model, np.ones(sky_model.planes.shape[2:], bool)),
             ),
         )
+        if warning is not None:
+            logger.warning(warning)
+        setup_products["degridder_had_warning"] = warning is not None

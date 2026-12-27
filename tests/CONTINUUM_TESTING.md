@@ -61,6 +61,13 @@ Paths below are relative to `tests/`.
   through different beams, against an interferometer that shares no code with
   AstroVIPER, for two Measurement Sets with different channels, circular and
   linear receptors, and the pole in the image.
+- `unit/processing_functions/imaging/residual_update/test_degrid_taylor_sky.py`: 4000 pixels
+  with three Taylor terms in I, Q, U and V through the degridder, against the direct sum. Each
+  channel of the data has the sky at its own frequency, and takes its beams from the tables
+  at the two frequencies beside it. The error that the images record is that of these
+  visibilities. The brightest pixels, which the direct sum gets, are the same for each part
+  of the data. `gridding_convolution_functions/test_aw_term.py` has the frequencies of the
+  tables for a beam model that changes its slope between two channels.
 - `unit/processing_functions/imaging/normalization/test_taylor_normalization.py`:
   the Taylor terms in I, Q, U and V of a source, from sums over the channels,
   against the solution of the equations of all terms and Stokes parameters at

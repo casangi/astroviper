@@ -207,12 +207,14 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         gridder="anti_alias",
         sky_xds=None,
         setup_products=None,
+        visibility_prediction_params=None,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.residual_update`: in a later cycle the channel model visibilities and the residual, then the channel grids."""
         refuse_beam_model_products(
             ImagerContinuumMvcSingleField,
             sky_xds=sky_xds,
             setup_products=setup_products,
+            visibility_prediction_params=visibility_prediction_params,
         )
         if not input_checked:
             from astroviper.processing_functions.imaging.config_check import (

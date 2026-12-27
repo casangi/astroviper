@@ -24,6 +24,7 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_t
     make_aw_term,
     radius_for_predictions,
     radius_of_beam_products,
+    tables_beside,
 )
 from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
     add_tangent_plane_data_group,
@@ -335,6 +336,91 @@ def test_the_frequencies_of_the_tables_for_predictions(monkeypatch, same_shape):
     fewer = groups_of_tables(*arguments)
     assert len(fewer[0]) == 2
     np.testing.assert_array_equal(np.concatenate(fewer), tables)
+
+
+def test_the_frequencies_of_the_tables_for_an_interpolation(monkeypatch):
+    """The beam model has a bend at 1.2 GHz, between two channels. Each channel takes the
+    products of the beams from the two tables beside it, with an error of at most the
+    tolerance."""
+    frequency, tolerance = 1.122e9 + 4e6 * np.arange(40), 1e-3
+    beam_models = pack_beam_models(
+        [as_dataset(aperture_model(1), CORRELATIONS["circular"])],
+        frequency,
+        beyond_valid_radius="extrapolate",
+    )
+    ps_xdt, img_xds, responses, group = _observation(
+        beam_models=beam_models,
+        beam_model_map=(0, 0, 0, 0),
+        frequency=frequency,
+        baseline_length=30.0,
+    )
+    arguments = (ps_xdt, img_xds, responses, group, range(16), tolerance)
+    (tables,) = groups_of_tables(*arguments, is_interpolated=True)
+    numbers = np.searchsorted(frequency, tables)
+    assert numbers[0] == 0 and numbers[-1] == 39 and {19, 20} <= set(numbers.tolist())
+    n_nearest = np.concatenate(groups_of_tables(*arguments)).size
+    assert numbers.size < min(20, n_nearest / 2)
+
+    lm = np.random.default_rng(5).normal(scale=0.005, size=(200, 2))
+
+    def products(table):
+        """The products of the beams of a table at the places ``lm / wavelength``."""
+        jones = sample_jones(
+            beam_models[0], lm * 1.2e9 / frequency[table], frequency, 0.0
+        )
+        return np.einsum("pi,pj->pij", jones[:, table].conj(), jones[:, table])
+
+    beside, factors, distance = tables_beside(tables, frequency)
+    for channel, (pair, factor) in enumerate(
+        zip(numbers[beside], factors, strict=True)
+    ):
+        own = products(channel)
+        found = sum(f * products(table) for f, table in zip(factor, pair, strict=True))
+        assert np.linalg.norm(found - own) < 1.5 * tolerance * np.linalg.norm(own)
+        assert distance[channel] == np.abs(tables - frequency[channel]).min()
+
+    # Memory for the tables at two of the frequencies, and for one.
+    xds = make_aw_term(
+        *arguments[:4],
+        mueller_selection=range(16),
+        table_frequency=tables,
+        tolerance=tolerance,
+        is_interpolated=True,
+    )
+    size = xds.A_TERM.nbytes / tables.size
+    monkeypatch.setattr(aw_term, "MAX_TABLE_SIZE", int(2.2 * size))
+    pairs = groups_of_tables(*arguments, is_interpolated=True)
+    np.testing.assert_array_equal(pairs, np.stack([tables[:-1], tables[1:]], axis=1))
+    monkeypatch.setattr(aw_term, "MAX_TABLE_SIZE", int(1.7 * size))
+    with pytest.raises(ValueError, match="at two frequencies near 1.122 GHz"):
+        groups_of_tables(*arguments, is_interpolated=True)
+    # No channel is between two tables.
+    of_two = _observation(
+        beam_models=pack_beam_models(
+            [as_dataset(aperture_model(1), CORRELATIONS["circular"])],
+            frequency[:2],
+            beyond_valid_radius="extrapolate",
+        ),
+        beam_model_map=(0, 0, 0, 0),
+        frequency=frequency[:2],
+        baseline_length=30.0,
+    )
+    groups = groups_of_tables(*of_two, range(16), tolerance, is_interpolated=True)
+    np.testing.assert_array_equal(groups, frequency[:2, None])
+
+
+def test_the_tables_beside_a_channel():
+    """Also for channels at the frequency of a table, and beyond the first and the last."""
+    tables, factors, distance = tables_beside(
+        np.array([1.0, 3.0, 4.0]), np.array([0.5, 1.0, 1.5, 3.0, 3.75, 4.0, 6.0])
+    )
+    np.testing.assert_array_equal(
+        tables, [[0, 0], [0, 0], [0, 1], [1, 1], [1, 2], [2, 2], [2, 2]]
+    )
+    np.testing.assert_array_equal(
+        factors, [[1, 0], [1, 0], [0.75, 0.25], [1, 0], [0.25, 0.75], [1, 0], [1, 0]]
+    )
+    np.testing.assert_array_equal(distance, [0.5, 0.0, 0.5, 0.0, 0.25, 0.0, 2.0])
 
 
 def test_an_antenna_without_a_direction_changes_nothing():

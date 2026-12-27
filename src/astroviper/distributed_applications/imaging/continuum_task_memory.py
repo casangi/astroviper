@@ -14,7 +14,9 @@ import numpy as np
 
 from astroviper.distributed_applications.imaging.task_memory import (
     CARD_START_BYTES,
+    has_model_updates,
     mask_box,
+    phase_center_lm,
 )
 
 _GIB = 1024**3
@@ -121,7 +123,7 @@ def divide_continuum_work(ps_xdt, img_xds, image_channels, config):
         ``data_selection`` of each image channel, as the map nodes take them. Changed in place:
         ``n_data_blocks`` is the number of blocks of its data in a residual update.
     config : mapping
-        The parameters of :func:`continuum_stage_bytes`, with ``thread_info``,
+        The parameters of :func:`continuum_stage_bytes`, with ``imager``, ``thread_info``,
         ``n_mapping_parallelism``, ``processing_set_data_group_name`` and
         ``compute_resources`` (:func:`~astroviper.utils.data_partitioning.get_compute_resources`).
 
@@ -146,6 +148,7 @@ def divide_continuum_work(ps_xdt, img_xds, image_channels, config):
     import toolviper.utils.logger as logger
 
     from astroviper.node_tasks.imaging.image_continuum_wide_field import data_blocks
+    from astroviper.processing_functions.imaging.imager_registry import imaging_mode
 
     # Dask's threads in the process of the application, or workers of their own.
     is_one_process = config["compute_resources"]["scheduler"] != "distributed"
@@ -153,9 +156,23 @@ def divide_continuum_work(ps_xdt, img_xds, image_channels, config):
     selections = [channel["data_selection"] for channel in image_channels]
     n_channel = len(selections)
     requested = (config["n_mapping_parallelism"] or {}).get("frequency")
-    needs = continuum_stage_bytes(img_xds, config, _n_correlations(ps_xdt, selections))
-    of_sums = needs["sum of two tasks"] / 2
     group_name = config["processing_set_data_group_name"]
+    is_mosaic = imaging_mode(config["imager"]).field_layout == "mosaic"
+    of_run = {
+        "pointing_lm": phase_center_lm(ps_xdt, img_xds, group_name)
+        if is_mosaic
+        else None,
+        "n_row": max(
+            sum(
+                ps_xdt[name].sizes["time"] * ps_xdt[name].sizes["baseline_id"]
+                for name in of_channel
+            )
+            for of_channel in selections
+        ),
+    }
+    n_correlations = _n_correlations(ps_xdt, selections)
+    needs = continuum_stage_bytes(img_xds, config, n_correlations, **of_run)
+    of_sums = needs["sum of two tasks"] / 2
     # Once for each Measurement Set: a look into a tree takes a millisecond.
     stored = {
         name: _stored_bytes(ps_xdt[name], group_name)
@@ -221,7 +238,9 @@ def divide_continuum_work(ps_xdt, img_xds, image_channels, config):
     n_planes = min(config["processing_function_threads"], img_xds.sizes["polarization"])
     while n_planes > 1 and needs["model update"] > cluster.room(1):
         n_planes -= 1
-        fewer = continuum_stage_bytes(img_xds, config, 1, n_planes)
+        fewer = continuum_stage_bytes(
+            img_xds, config, n_correlations, n_planes, **of_run
+        )
         needs["model update"] = fewer["model update"]
 
     rows, too_large = {}, []
@@ -326,18 +345,22 @@ def _region_weights_bytes(ps_xdt, data_selection, psf_region_size):
     return n_bytes
 
 
-def continuum_stage_bytes(img_xds, config, n_correlations, n_planes_at_once=None):
+def continuum_stage_bytes(
+    img_xds, config, n_correlations, n_planes_at_once=None, pointing_lm=None, n_row=1
+):
     """Largest memory of a task in each stage, without its visibilities.
 
     Parameters
     ----------
     img_xds : xarray.Dataset
-        Image of the run. Its coordinates ``l``, ``m`` and ``polarization`` are read.
+        Image of the run. Its coordinates are read.
     config : mapping
-        The parameters of the application: ``image_params``, ``gridder``, ``deconvolver``,
-        ``cycle_control_params`` with ``psf_region_size``, ``imaging_weights_params``,
-        ``clean_mask_array`` (the mask of the user or ``None``), ``auto_mask_params``,
-        ``restore``, ``restoration_output``, ``restoring_beam``,
+        The parameters of the application: ``image_params``, ``gridder``, ``beam_models``,
+        ``beam_params``, ``visibility_prediction_params`` with the number of
+        :func:`~astroviper.processing_functions.imaging.config_check.wide_field.prediction_params_of_tasks`,
+        ``deconvolver``, ``cycle_control_params`` with ``psf_region_size``,
+        ``imaging_weights_params``, ``clean_mask_array`` (the mask of the user or ``None``),
+        ``auto_mask_params``, ``restore``, ``restoration_output``, ``restoring_beam``,
         ``single_precision_image``, ``processing_function_threads``, ``fft_backend`` and
         ``kernels``.
     n_correlations : int
@@ -345,6 +368,12 @@ def continuum_stage_bytes(img_xds, config, n_correlations, n_planes_at_once=None
     n_planes_at_once : int or None, optional
         The most Stokes planes that a model update cleans at the same time; ``None`` for as many
         as threads.
+    pointing_lm : numpy.ndarray, [n, 2], optional
+        Direction cosines of the phase centres about the centre of the image; ``None`` for one
+        at its centre.
+    n_row : int, optional
+        The most rows, a time and a baseline, of a data channel. The degridder predicts one
+        channel after the other.
 
     Returns
     -------
@@ -398,7 +427,17 @@ def continuum_stage_bytes(img_xds, config, n_correlations, n_planes_at_once=None
         # terms. The search for the main lobe, before the fit of the clean beam, makes an image
         # of it for each plane, and for one plane three images and 6 bytes of masks and labels.
         "images of the setup": (real * (n_orders + n_plane + 3) + 11) * pixels,
-        "residual update": sums + gridding,
+        # The model is predicted before the residual gets its images.
+        "residual update": sums
+        + max(
+            gridding,
+            _degridding_bytes(
+                img_xds,
+                config,
+                np.zeros((1, 2)) if pointing_lm is None else pointing_lm,
+                (n_row, 2, n_correlations),
+            ),
+        ),
         "sum of two tasks": 2 * sums,
         "model update": sums + _model_update_bytes(img_xds, config, n_planes_at_once),
         "conclusion": real * of_images * pixels,
@@ -447,6 +486,60 @@ def _gridding_bytes(config, image_shape, n_uv, n_correlations):
         # These have what each task has beside its images, too.
         beside.append(n_bytes - _TASK_BYTES)
     return n_correlations * itemsize * pixels + beside[0], of_psf + beside[1]
+
+
+def _degridding_bytes(img_xds, config, pointing_lm, visibility_shape):
+    """What the degridder of the faint pixels of the sky model holds, 0 if the sky model cannot
+    get enough pixels for it. A channel of the data is there twice, once for each of the two
+    tables beside it."""
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
+        pack_beam_models,
+        packed_model_at_channels,
+    )
+    from astroviper.processing_functions.imaging.config_check.wide_field import (
+        most_model_pixels,
+        resolve_imaging_beam_params,
+        resolve_visibility_prediction_params,
+    )
+    from astroviper.processing_functions.imaging.residual_update.degrid_sky_model import (
+        degridder_bytes,
+    )
+    from astroviper.utils.io.antenna_response_model import load_beam_models
+
+    params = resolve_visibility_prediction_params(
+        config["visibility_prediction_params"], {}
+    )
+    controls = config["cycle_control_params"]
+    if params["predict"] == "dft" or not has_model_updates(controls):
+        return 0
+    n_pixels = most_model_pixels(
+        img_xds, config["clean_mask_array"], config["deconvolver"], controls["max_iter"]
+    )
+    if n_pixels <= params["n_dft_pixels"]:
+        return 0
+    beam_params = resolve_imaging_beam_params(config["beam_params"])
+    # The uv planes are largest at the lowest frequency, and the tables at one of both.
+    frequency = img_xds.frequency.values
+    ends = [int(frequency.argmin()), int(frequency.argmax())]
+    models = pack_beam_models(
+        load_beam_models(config["beam_models"]),
+        frequency[ends],
+        beam_params["frequency_interpolation"],
+        beam_params["beyond_valid_radius"],
+    )
+    return max(
+        degridder_bytes(
+            img_xds.isel(frequency=[channel]),
+            pointing_lm,
+            [packed_model_at_channels(model, [number]) for model in models],
+            params["convolution_function_tolerance"],
+            visibility_shape,
+            2,
+            config["processing_function_threads"],
+            kernels=config["kernels"],
+        )
+        for number, channel in enumerate(ends)
+    )
 
 
 def _region_bytes(img_xds, config):

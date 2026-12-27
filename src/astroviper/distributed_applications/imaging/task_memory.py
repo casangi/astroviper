@@ -63,7 +63,7 @@ def memory_beside_images(ps_xdt, img_xds, config, mode):
 
         if "gpu" in parse_kernels(kernels).selection.values():
             beside_images["start of the graphics card"] = (0, CARD_START_BYTES)
-    if _has_model_updates(config["cycle_control_params"]):
+    if has_model_updates(config["cycle_control_params"]):
         of_deconvolver = _model_update_bytes(img_xds, config, of_regions)
         if config["beam_models"] is not None:
             of_models = _kept_models_bytes(img_xds, config)
@@ -76,7 +76,8 @@ def memory_beside_images(ps_xdt, img_xds, config, mode):
     }
 
 
-def _has_model_updates(cycle_control_params):
+def has_model_updates(cycle_control_params):
+    """Whether a run with these controls can change its sky model."""
     return bool(cycle_control_params["max_iter"] and cycle_control_params["max_cycles"])
 
 
@@ -209,7 +210,7 @@ def wide_field_bytes(ps_xdt, img_xds, config, mode):
         ps_xdt, img_xds, config, mode, visibility_shape
     )
     residual = 0
-    if _has_model_updates(config["cycle_control_params"]):
+    if has_model_updates(config["cycle_control_params"]):
         n_pixels = np.prod([img_xds.sizes[axis] for axis in ("polarization", "l", "m")])
         residual = int(n_pixels) * np.dtype(_image_dtype(config)).itemsize
     beside_images = {
@@ -301,7 +302,7 @@ def _beam_bytes(ps_xdt, img_xds, config, mode, visibility_shape):
     models = [packed_model_at_channels(model, [0]) for model in of_both]
     all_models = np.arange(len(models))
     threads = config["processing_function_threads"]
-    pointing_lm = _phase_center_lm(
+    pointing_lm = phase_center_lm(
         ps_xdt, img_xds, config["processing_set_data_group_name"]
     )
     n_pixels = _most_model_pixels(img_xds, config)
@@ -351,11 +352,12 @@ def _beam_bytes(ps_xdt, img_xds, config, mode, visibility_shape):
                     "beam_models": models,
                 }
             },
+            visibility_shape[0] * visibility_shape[1],
         )
         if (
             prediction["predict"] == "gridded"
             and n_pixels > prediction["n_dft_pixels"]
-            and _has_model_updates(config["cycle_control_params"])
+            and has_model_updates(config["cycle_control_params"])
         ):
             # Each channel of the data in a channel of the image can need its own table.
             of_data = np.unique(
@@ -404,7 +406,7 @@ def _region_bytes(img_xds, config, radius, power_beam, pointing_lm):
 
     controls = config["cycle_control_params"]
     size = controls.get("psf_region_size", region_size_of_beam(radius, power_beam[-1]))
-    if size is None or not _has_model_updates(controls):
+    if size is None or not has_model_updates(controls):
         return 0, None
     of_psfs, psf_shape = region_psf_bytes(img_xds, size, radius[-1], pointing_lm)
     of_update = model_update_by_regions_bytes(
@@ -420,7 +422,7 @@ def _region_bytes(img_xds, config, radius, power_beam, pointing_lm):
     return of_psfs, of_update
 
 
-def _phase_center_lm(ps_xdt, img_xds, group_name):
+def phase_center_lm(ps_xdt, img_xds, group_name):
     """Direction cosines ``[n, 2]`` of the phase centres about the centre of the image."""
     from astroviper.processing_functions.coordinates.coordinate_transforms import (
         direction_offset,

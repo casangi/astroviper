@@ -97,6 +97,10 @@ DIRECT_STAGE_IMPORTS = {
     ): "the empty sums to which the blocks of a map task are added",
     (
         "node_tasks/imaging/image_continuum_wide_field.py",
+        "astroviper.processing_functions.imaging.residual_update.predict_taylor_sky",
+    ): "the record of the degridder that the sum of two tasks keeps",
+    (
+        "node_tasks/imaging/image_continuum_wide_field.py",
         "astroviper.processing_functions.imaging.imaging_setup.fit_point_spread_function_continuum",
     ): "the beam fit of the PSF of all image channels, which the append node of the setup runs",
     (
@@ -123,6 +127,10 @@ DIRECT_STAGE_IMPORTS = {
         "distributed_applications/imaging/continuum_task_memory.py",
         "astroviper.processing_functions.imaging.model_update.model_update_by_regions_bytes",
     ): "the memory of a clean with a PSF for each region",
+    (
+        "distributed_applications/imaging/continuum_task_memory.py",
+        "astroviper.processing_functions.imaging.residual_update.degrid_sky_model",
+    ): "the memory of the degridder, for that of a residual update",
     (
         "distributed_applications/imaging/continuum_wide_field_cycles.py",
         "astroviper.processing_functions.imaging.residual_update.chi_squared",

@@ -719,6 +719,7 @@ def model_update_continuum_wide_field(
         make_cycle_control_state_from_params,
         merge_imaging_dicts,
         record_cycle_time,
+        record_gridded_prediction,
         record_model_step,
         record_model_update,
         record_peaks_without_mask,
@@ -843,6 +844,7 @@ def model_update_continuum_wide_field(
         residual_statistics = imager.residual_imaging_dict(
             img_xds, image_data_group_in_name, cycle_control_params
         )
+        record_gridded_prediction(residual_statistics, setup_products)
         record_model_step(cycle_control_state, residual_statistics, model_step, excess)
         record_best_model(cycle_control_state, residual_statistics, best_models)
         record_peaks_without_mask(

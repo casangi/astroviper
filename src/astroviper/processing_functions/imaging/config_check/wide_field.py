@@ -109,13 +109,17 @@ _FREQUENCY_STEP = 0.02
 # the latter. Analytic models have an effective diameter, 11 % smaller for ALMA.
 _DISH_TOLERANCE = 0.2
 
-# The direct sum over n_dft_pixels with its fast kernel takes about as long as the degridder
-# for one channel of the VLASS: 303000 visibilities, an image of 7200 x 7200 pixels, 4 threads.
 _VISIBILITY_PREDICTION_DEFAULTS = {
     "predict": None,
-    "n_dft_pixels": 1_000_000,
+    "n_dft_pixels": None,
     "convolution_function_tolerance": 1e-4,
 }
+# Without n_dft_pixels the direct sum has at most this number of pixels, and at most this number
+# of products of pixels and visibilities for a channel. For the VLASS, with 303,000 visibilities
+# in a channel and images of 7200 x 7200 pixels, it then takes about as long as the degridder:
+# measured 0.4 ns for a product with the fast kernel and 4 threads, 0.05 ns on a graphics card.
+# For smaller images it takes longer, up to five times. It is the more accurate of the two.
+_MOST_DFT_PIXELS, _MOST_DFT_PRODUCTS = 1_000_000, 3.1e11
 # At the first tolerance the table of one pair of beam models has 1.6 GiB for the VLASS, near
 # the limit MAX_TABLE_SIZE. Above the second a table with a few samples has no use.
 _TOLERANCE_RANGE = (3e-5, 1e-2)
@@ -166,8 +170,47 @@ def describe_beam_models(beam_models):
     ]
 
 
+def most_visibilities(ps_xdt, image_channel=None, n_time=None):
+    """The number of visibilities of the channel that has the most.
+
+    A visibility is one time, baseline and channel of the data, with or without flags.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        Measurement Sets ``{name: node}`` with all data of the channels. Only their sizes and
+        the frequencies are read.
+    image_channel : dict, optional
+        ``{name: [n_frequency]}``, the channel of the image for each channel of the data, -1
+        for none. ``None``: each frequency of the data is a channel of its own, as for a sky
+        model with Taylor terms.
+    n_time : dict, optional
+        ``{name: [n_frequency]}``, the number of times that count for each channel of the
+        data. ``None``: all.
+
+    Returns
+    -------
+    int
+    """
+    numbers = {}
+    for ms_name, ms_xdt in ps_xdt.items():
+        channels = (
+            ms_xdt.frequency.values if image_channel is None else image_channel[ms_name]
+        )
+        times = ms_xdt.sizes["time"] if n_time is None else n_time[ms_name]
+        n_visibility = (
+            np.broadcast_to(times, channels.shape) * ms_xdt.sizes["baseline_id"]
+        )
+        for channel, number in zip(
+            channels.tolist(), n_visibility.tolist(), strict=True
+        ):
+            if image_channel is None or channel >= 0:
+                numbers[channel] = numbers.get(channel, 0) + number
+    return max(numbers.values(), default=0)
+
+
 def resolve_visibility_prediction_params(
-    visibility_prediction_params, antenna_responses
+    visibility_prediction_params, antenna_responses, n_visibility=None
 ):
     """How the visibilities of the sky model are predicted, with the defaults filled in.
 
@@ -180,12 +223,16 @@ def resolve_visibility_prediction_params(
         Of each are used ``mueller_selection``, ``circular_receptors``,
         ``beam_model_map`` and ``beam_models``. Empty if they are not known yet: then the
         degridder is taken to be possible.
+    n_visibility : int, optional
+        From :func:`most_visibilities`, for all data of a channel: the number of pixels in
+        the direct sum must not depend on the division of the data into tasks.
 
     Returns
     -------
     dict
         A new dict with ``predict``, which is ``"gridded"`` or ``"dft"``,
-        ``n_dft_pixels`` and ``convolution_function_tolerance``.
+        ``n_dft_pixels`` and ``convolution_function_tolerance``. ``n_dft_pixels`` is ``None``
+        only if neither the user has given a number nor the caller ``n_visibility``.
 
     Raises
     ------
@@ -209,7 +256,12 @@ def resolve_visibility_prediction_params(
             f"{name}['predict'] must be 'dft', 'gridded' or None, got "
             f"{params['predict']!r}."
         )
-    require_integer(f"{name}['n_dft_pixels']", params["n_dft_pixels"])
+    if params["n_dft_pixels"] is not None:
+        require_integer(f"{name}['n_dft_pixels']", params["n_dft_pixels"])
+    elif n_visibility is not None:
+        params["n_dft_pixels"] = int(
+            min(_MOST_DFT_PIXELS, _MOST_DFT_PRODUCTS // max(n_visibility, 1))
+        )
     tolerance = params["convolution_function_tolerance"]
     smallest, largest = _TOLERANCE_RANGE
     if not isinstance(tolerance, float) or not smallest <= tolerance <= largest:
@@ -246,6 +298,30 @@ def _error_without_table(antenna_responses):
         except ValueError as error:
             return str(error)
     return None
+
+
+def prediction_params_of_tasks(visibility_prediction_params, measurement_equation):
+    """``visibility_prediction_params`` with the number of pixels in the direct sum that the
+    record has. A task cannot know it: it has a part of the data of a channel. A record
+    without a number is that of a run whose direct sum predicts all pixels.
+
+    Parameters
+    ----------
+    visibility_prediction_params : dict or None
+        From the user.
+    measurement_equation : dict
+        The record of :func:`check_wide_field_data`.
+
+    Returns
+    -------
+    dict
+    """
+    if "n_dft_pixels" not in measurement_equation:
+        return {"predict": "dft"}
+    return {
+        **(visibility_prediction_params or {}),
+        "n_dft_pixels": measurement_equation["n_dft_pixels"],
+    }
 
 
 def _error_of_request(error):
@@ -487,13 +563,6 @@ def check_wide_field_continuum_params(config, imager=None):
         raise ValueError(
             f"gridder={gridder!r} applies a beam to the data: a continuum image cannot "
             "use it."
-        )
-    prediction = config.get("visibility_prediction_params")
-    if prediction is not None and dict(prediction) != {"predict": "dft"}:
-        raise ValueError(
-            "visibility_prediction_params must be None or {'predict': 'dft'} for a "
-            "continuum image, whose sky model is predicted with the direct sum only, got "
-            f"{prediction}."
         )
     given = [name for name in _ROUND_PRIMARY_BEAM if image_params.get(name) is not None]
     if given:
@@ -816,6 +885,9 @@ def check_wide_field_data(
 
         - ``prediction``: how many pixels of the sky model the direct sum predicts, and
           whether the degridder predicts the others,
+        - ``n_dft_pixels``: the largest number of pixels in the direct sum, that of the
+          user or the default for the number of visibilities. A sky model with more pixels
+          needs the degridder. There is no number if the direct sum predicts them all,
         - ``polarization_frame``, ``parallactic_angle_correction`` and ``primary_beam``:
           what they mean, in words,
         - ``gridder``, ``beam_params``, ``primary_beam_limit`` and
@@ -963,18 +1035,29 @@ def check_wide_field_data(
             check_receptors(
                 packed_models[i_model], polarization_basis(ms_xdt.polarization.values)
             )
-    antenna_responses = _responses_at_frequency(
-        ps_xdt, geometry, used_radius, beam_models, beam_params, frequency, config
-    )
-    _check_beams_of_gridder(config, ps_xdt, antenna_responses, frequency, img_xds)
+    is_continuum = mode.imaging_kind == "continuum"
+    # The tables of a continuum image are for all of a wide band.
+    antenna_responses = {
+        of_channel: _responses_at_frequency(
+            ps_xdt, geometry, used_radius, beam_models, beam_params, of_channel, config
+        )
+        for of_channel in (
+            img_xds.frequency.values.tolist() if is_continuum else [frequency]
+        )
+    }
+    for of_channel, responses in antenna_responses.items():
+        _check_beams_of_gridder(config, ps_xdt, responses, of_channel, img_xds)
     prediction, prediction_messages = _prediction_of_model(
         config,
         ps_xdt,
         antenna_responses,
-        frequency,
         img_xds,
         phase_center_lm,
         clean_mask,
+        _visibilities_of_channel(
+            ps_xdt, img_xds, reaches_image if is_mosaic else None, is_continuum
+        ),
+        is_continuum,
     )
     sky_components, distance = _known_sources(
         config.get("sky_components"), ps_xdt, img_xds, centers
@@ -1038,7 +1121,7 @@ def check_wide_field_data(
                 "image. They are left out."
             )
     record = {
-        "prediction": prediction,
+        **prediction,
         "gridder": gridder,
         "beam_models": of_beam_models,
         "beam_params": {
@@ -1470,11 +1553,12 @@ def _check_tables(
     name,
     processing_function_threads,
     radius=None,
+    is_interpolated=False,
 ):
     """Refuse beam models and elements of the Mueller matrix for which there can be no
     table. ``name`` is the parameter with the ``selection``, and ``radius`` gives the end of
     the products of the beams (rad) from ``{number: packed beam model}``. ``None``: that of
-    a gridder."""
+    a gridder. ``is_interpolated``: a channel takes the tables at two frequencies."""
     from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
         check_beam_products,
         elements_of_table,
@@ -1495,6 +1579,7 @@ def _check_tables(
         tolerance,
         None if radius is None else radius(packed_models),
         processing_function_threads,
+        is_interpolated,
     )
 
 
@@ -1580,23 +1665,53 @@ def most_model_pixels(img_xds, clean_mask, deconvolver, max_iter):
     return int(n_pixels)
 
 
+def _visibilities_of_channel(ps_xdt, img_xds, reaches_image, is_continuum):
+    """:func:`most_visibilities` of an image. A mosaic leaves out the times that do not reach
+    the image in a channel."""
+    image_channel = {
+        ms_name: get_frequency_map(img_xds, ms_xdt)
+        if img_xds.sizes["frequency"] > 1
+        else np.zeros(ms_xdt.sizes["frequency"], dtype=np.int64)
+        for ms_name, ms_xdt in ps_xdt.items()
+    }
+    n_time = None
+    if reaches_image is not None:
+        n_time = {
+            ms_name: reaches_image[ms_name].values.sum(axis=0)[channels]
+            for ms_name, channels in image_channel.items()
+        }
+    return most_visibilities(ps_xdt, None if is_continuum else image_channel, n_time)
+
+
 def _prediction_of_model(
-    config, ps_xdt, antenna_responses, frequency, img_xds, pointing_lm, clean_mask
+    config,
+    ps_xdt,
+    antenna_responses,
+    img_xds,
+    pointing_lm,
+    clean_mask,
+    n_visibility,
+    is_continuum,
 ):
     """What the record says of the prediction, and the warning, in a list, if the degridder
-    is not possible for a sky model that needs it. ``pointing_lm``, ``[n, 2]``, are the
-    directions of the phase centres."""
+    is not possible for a sky model that needs it. ``antenna_responses`` are those at each
+    frequency to look at, ``{frequency (Hz): {name: antenna response}}``, ``pointing_lm``,
+    ``[n, 2]``, are the directions of the phase centres, and ``n_visibility`` is from
+    :func:`_visibilities_of_channel`."""
     from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
         radius_with_sidelobes,
     )
 
     params = config.get("visibility_prediction_params")
     threads = config.get("processing_function_threads", 1)
-    resolved = resolve_visibility_prediction_params(params, antenna_responses)
-    direct_sum = "direct sum over the pixels of the sky model"
+    resolved = resolve_visibility_prediction_params(
+        params, next(iter(antenna_responses.values())), n_visibility
+    )
+    record = {"prediction": "direct sum over the pixels of the sky model"}
     request = (params or {}).get("predict")
     if request == "dft":
-        return direct_sum, []
+        return record, []
+    of_tasks = {"n_dft_pixels": resolved["n_dft_pixels"]}
     n_pixels = most_model_pixels(
         img_xds,
         clean_mask,
@@ -1604,36 +1719,41 @@ def _prediction_of_model(
         config["cycle_control_params"]["max_iter"],
     )
     if request is None and n_pixels <= resolved["n_dft_pixels"]:
-        return direct_sum, []
+        return record | of_tasks, []
     tolerance = resolved["convolution_function_tolerance"]
     try:
-        _check_tables(
-            ps_xdt,
-            antenna_responses,
-            frequency,
-            next(iter(antenna_responses.values()))["mueller_selection"],
-            tolerance,
-            "beam_params",
-            threads,
-            lambda packed_models: radius_with_sidelobes(
-                packed_models, frequency, img_xds, pointing_lm, tolerance, threads
-            ),
-        )
+        for frequency, responses in antenna_responses.items():
+            _check_tables(
+                ps_xdt,
+                responses,
+                frequency,
+                next(iter(responses.values()))["mueller_selection"],
+                tolerance,
+                "beam_params",
+                threads,
+                lambda packed_models, frequency=frequency: radius_with_sidelobes(
+                    packed_models, frequency, img_xds, pointing_lm, tolerance, threads
+                ),
+                is_interpolated=is_continuum,
+            )
     except ValueError as error:
         if request == "gridded":
             raise _error_of_request(error) from error
-        return direct_sum, [
+        if not is_continuum:
+            # A task looks at the channels that it has. At a lower frequency there can be
+            # a table.
+            record |= of_tasks
+        return record, [
             f"The direct sum predicts all pixels of the sky model, up to {n_pixels}, and "
             "its time is proportional to their number. The degridder can have no table "
             f"for the beam_models and beam_params. {error}"
         ]
-    if n_pixels <= resolved["n_dft_pixels"]:
-        return direct_sum, []
-    return (
-        f"direct sum over the {resolved['n_dft_pixels']} brightest pixels of the sky model, "
-        f"degridder with a tolerance of {tolerance} for the others",
-        [],
-    )
+    if n_pixels > resolved["n_dft_pixels"]:
+        record["prediction"] = (
+            f"direct sum over the {resolved['n_dft_pixels']} brightest pixels of the sky "
+            f"model, degridder with a tolerance of {tolerance} for the others"
+        )
+    return record | of_tasks, []
 
 
 def _leakage(names, packed_models, selection):
