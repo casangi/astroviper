@@ -386,8 +386,10 @@ def continuum_stage_bytes(img_xds, config, n_correlations, n_planes_at_once=None
         stages[_WEIGHTS] = 2 * 8 * pixels
     stages |= {
         "setup": setup_sums + sampling,
-        # The primary beam and the numbers of terms of all planes, and their work arrays.
-        "images of the setup": setup_sums + real * (n_plane + 4) * pixels,
+        # The point spread functions, with 5 bytes for the primary beam and the numbers of
+        # terms. The search for the main lobe, before the fit of the clean beam, makes an image
+        # of it for each plane, and for one plane three images and 6 bytes of masks and labels.
+        "images of the setup": (real * (n_orders + n_plane + 3) + 11) * pixels,
         "residual update": sums + gridding,
         "sum of two tasks": 2 * sums,
         "model update": sums + _model_update_bytes(img_xds, config, n_planes_at_once),
@@ -399,32 +401,44 @@ def continuum_stage_bytes(img_xds, config, n_correlations, n_planes_at_once=None
 
 
 def _gridding_bytes(config, image_shape, n_uv, n_correlations):
-    """The images of the correlations with what the gridder holds beside them, and what it holds
-    for a point spread function."""
+    """The bytes of the images of the correlations, and of a point spread function, each with
+    what the gridder holds beside them."""
     from astroviper.processing_functions.imaging.gridders.gridder_bytes import (
         gridder_bytes,
     )
 
-    itemsize = 8 if config["single_precision_image"] else 16
+    is_single = config["single_precision_image"]
+    itemsize = 8 if is_single else 16
     pixels = math.prod(image_shape)
     of_image = 1.05 * itemsize * pixels
+    # A point spread function has one plane for all correlations, and it is real.
+    of_psf = itemsize // 2 * pixels
     if config["gridder"] == "direct_fourier_transform":
-        return n_correlations * of_image, of_image
+        return n_correlations * of_image, of_image + of_psf
     if config["gridder"] != "w_projection":
         # The uv planes of all correlations.
         uv_plane = itemsize * math.prod(int(n) for n in n_uv)
-        return n_correlations * (uv_plane + of_image), uv_plane
-    beside, _ = gridder_bytes(
-        "w_projection",
-        (1, 1, n_correlations, *image_shape),
-        np.complex64 if itemsize == 8 else np.complex128,
-        n_uv,
-        # The visibilities are counted with their size in the store.
-        (1, 1, n_correlations),
-        processing_function_threads=config["processing_function_threads"],
-        kernels=config["kernels"],
+        return n_correlations * (uv_plane + of_image), uv_plane + of_psf
+
+    def beside(n_image, dtype):
+        n_bytes, _ = gridder_bytes(
+            "w_projection",
+            (1, 1, n_image, *image_shape),
+            dtype,
+            n_uv,
+            # The visibilities are counted with their size in the store.
+            (1, 1, n_image),
+            processing_function_threads=config["processing_function_threads"],
+            kernels=config["kernels"],
+        )
+        # These have what each task has beside its images, too.
+        return n_bytes - _TASK_BYTES
+
+    of_correlations = beside(n_correlations, np.complex64 if is_single else complex)
+    return (
+        n_correlations * itemsize * pixels + of_correlations,
+        of_psf + beside(1, np.float32 if is_single else float),
     )
-    return n_correlations * itemsize * pixels + beside, beside
 
 
 def _region_bytes(img_xds, config):

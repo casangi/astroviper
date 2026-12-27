@@ -140,9 +140,9 @@ Paths below are relative to `tests/`.
   files, and calls that are refused before anything is written.
 - `unit/distributed_applications/imaging/test_continuum_task_memory.py`: the estimates of the
   memory of each stage, against peaks that were measured once in a process like that of a Dask
-  worker, for images with 1024 and 2048 pixels, two and three Taylor terms, with and without
-  regions. An estimate is never below the peak and at most 1.3 times above it. The numbers of
-  tasks, blocks and planes that follow from them, and a worker that is too small.
+  worker, for images with 1024 to 4096 pixels, two and three Taylor terms, three gridders, with
+  and without regions. An estimate is never below the peak and at most 1.3 times above it. The
+  numbers of tasks, blocks and planes that follow from them, and a worker that is too small.
 
 The component comparisons are within each algorithm configuration. They do
 **not** require MFS and MVC, local and global weighting, or native and CASA
