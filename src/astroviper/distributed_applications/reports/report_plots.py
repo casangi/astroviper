@@ -855,8 +855,9 @@ def _draw_panel(
 
 def _has_only_points(drawn, signed, panel):
     """Whether an image shows nothing but single points: hardly any dot is not 0 or, in an
-    image without the beam such as a model, looks different from 0 in the scale of colors."""
-    is_seen = drawn
+    image without the beam such as a model, looks different from 0 in the scale of colors.
+    A dot without a value is no point."""
+    is_seen = np.isfinite(drawn) & (drawn != 0)
     if not panel.get("has_beam", True):
         norm = color_scale(
             drawn,

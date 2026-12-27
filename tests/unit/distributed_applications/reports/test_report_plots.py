@@ -887,6 +887,10 @@ def test_points_of_a_model_are_drawn_wide():
         drawn = np.asarray(figure.axes[0].images[0].get_array())
         assert drawn.shape == (n_dots, n_dots)
         assert ("Single pixels" in " ".join(figure_texts(figure))) == (not has_beam)
+    # An image of zeros has no point, also if some of its pixels have no value.
+    empty = np.where(plane == 1.0, np.nan, 0.0)
+    figure = plot_sky_images([{"plane": empty, "title": "Model"}], l, m, "Model")
+    assert "Single pixels" not in " ".join(figure_texts(figure))
 
 
 def test_of_circles_that_would_touch_one_is_drawn():
