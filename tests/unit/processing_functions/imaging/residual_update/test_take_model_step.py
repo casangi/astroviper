@@ -535,8 +535,10 @@ def test_extended_emission_that_diverges_with_whole_changes(monkeypatch):
 
     restored, residual, record = image(5)
     assert len(calls) == 7
-    step = [fields["model_step"] for fields in record.values()]
-    assert 0.4 < step[0] < 0.75
+    # One value before the first model update, and one after each of the five.
+    of_dirty_image, first, *later = record[0, 0, 0]["model_step"]
+    assert of_dirty_image == first == 1.0 and len(later) == 4
+    assert 0.4 < min(later) and max(later) < 0.75
 
     # The images and the visibilities of the result are those of its sky model.
     (ps_xdt, _, *args), kwargs = calls[-1]
@@ -583,7 +585,7 @@ def test_a_run_that_converges_keeps_every_bit(measurement_set, monkeypatch):
     for name in expected.data_vars:
         assert np.array_equal(img_xds[name], expected[name], equal_nan=True), name
     for key, fields in expected_record.items():
-        assert fields["model_step"] == 1.0
+        assert fields["model_step"] == [1.0] * len(fields["iter_done"])
         for name in ("iter_done", "peakres", "stop_code", "model_step"):
             assert record[key][name] == fields[name], name
 
@@ -621,7 +623,8 @@ def test_a_plane_whose_change_has_no_useful_part_stops(measurement_set, monkeypa
     for key, fields in record.items():
         is_q = key.pol == 1
         assert fields["stop_code"].imaging == (5 if is_q else 9)
-        assert fields["model_step"] == (0.0 if is_q else 1.0)
+        assert fields["model_step"][:2] == [1.0, 1.0]
+        assert set(fields["model_step"][2:]) == {0.0 if is_q else 1.0}
         assert np.all(np.array(fields["iter_done"][2:-1]) == 0) == is_q
     error = field.errors(img_xds)["residual"][0]
     assert error[0] < 0.1 * error[1]
@@ -655,7 +658,8 @@ def test_a_change_that_is_rejected_in_the_last_model_update(
             "polarization_threshold_fraction": 0.0,
         },
     )
-    assert [record[0, pol, 0]["model_step"] for pol in range(4)] == [1.0, 1.0, 1.0, 0.0]
+    kept = [record[0, pol, 0]["model_step"][-1] for pol in range(4)]
+    assert kept == [1.0, 1.0, 1.0, 0.0]
     assert [record[0, pol, 0]["stop_code"].imaging for pol in range(4)] == [2, 2, 2, 9]
 
 

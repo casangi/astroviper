@@ -1177,13 +1177,13 @@ def imaging_cycle(
         sources, too, times the primary beam, and ``threshold_per_cycle`` is higher
         than the level of cycle control where the fit has left false peaks.
         With ``beam_models`` it has the fields of
-        :func:`~astroviper.processing_functions.imaging.utils.wide_field_record.add_wide_field_record`
-        and ``model_step``, the part of its last change that the sky model of the
-        plane has kept: 1 for the whole change, and 0 if no part of it was
-        useful. This stops the plane as diverged (stop code 5), with a list of point
-        sources after the second time in a row. Every entry
-        holds the ``gridded_model_flux`` of the residual update, and once the degridder
-        was used, the plane holds its ``gridded_prediction_error``
+        :func:`~astroviper.processing_functions.imaging.utils.wide_field_record.add_wide_field_record`,
+        and every entry has ``model_step``, the part of its last change that the sky
+        model of the plane has kept: 1 for the whole change and before the first one,
+        and 0 if no part of it was useful. This stops the plane as diverged (stop
+        code 5), with a list of point sources after the second time in a row.
+        Every entry holds the ``gridded_model_flux`` of the residual update, and once
+        the degridder was used, the plane holds its ``gridded_prediction_error``
         (``visibility_prediction_params``).
         With ``beam_models`` every entry also tells how well the sky model fits
         the data of the channel, with the same numbers for all its planes:
