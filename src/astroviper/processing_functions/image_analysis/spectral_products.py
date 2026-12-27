@@ -5,6 +5,10 @@ import copy
 import numpy as np
 import xarray as xr
 
+from astroviper.processing_functions.image_analysis.flat_noise_image import (
+    flat_noise_image,
+)
+
 
 def spectral_products(
     img_xds,
@@ -17,11 +21,12 @@ def spectral_products(
     Parameters
     ----------
     img_xds : xarray.Dataset
-        Public continuum image with flat-sky restored coefficients and residual.
+        Public continuum image with flat-sky restored coefficients, coefficient-space
+        residual, and the physical primary-beam polynomial.
     image_data_group_in_name : str, optional
         Group whose sky role identifies the flat-sky restored coefficients.
     image_data_group_in_residual_name : str, optional
-        Group identifying the flat-sky coefficient-space residual.
+        Group identifying the flat-sky coefficient-space residual and physical beam.
     products : tuple of str, optional
         Requested ALPHA, ALPHA_ERROR and/or BETA. Alpha requires two Taylor
         coefficients; beta requires three. No unrequested product is allocated.
@@ -31,8 +36,10 @@ def spectral_products(
     xarray.Dataset
         Input with requested diagnostics on a singleton reference-frequency axis.
         The diagnostics are standalone XRADIO image variables, not data-group
-        members. Invalid pixels are NaN. ALPHA_ERROR is a residual-based
-        diagnostic, not a statistically calibrated one-sigma uncertainty.
+        members. Each time and polarization plane requires |TT0 × PB0| above
+        five times the spatial RMS of residual TT0 × PB0. ALPHA is the ratio
+        of the flat-sky TT1 and TT0. Invalid pixels are NaN. ALPHA_ERROR is a
+        residual-based diagnostic, not a statistically calibrated one-sigma uncertainty.
     """
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
         resolve_restoration_product,
@@ -74,8 +81,17 @@ def spectral_products(
     zero = restored.isel(frequency_polynomial=0, drop=True)
     one = restored.isel(frequency_polynomial=1, drop=True)
     rzero = residual.isel(frequency_polynomial=0, drop=True)
-    threshold = abs(rzero).max(dim=("l", "m"), skipna=True) / 10.0
-    valid = np.isfinite(zero) & np.isfinite(one) & (abs(zero) > threshold) & (zero != 0)
+    beam_name = resolve_restoration_product(
+        img_xds, image_data_group_in_residual_name, "primary_beam"
+    )
+    # The zeroth coefficient of a Taylor product is just TT0 × PB0.
+    beam = img_xds[beam_name].isel(frequency_polynomial=0, drop=True)
+    beam = beam.where(np.isfinite(beam) & (beam > 0))
+    apparent = flat_noise_image(zero, beam)
+    noise = flat_noise_image(rzero, beam)
+    noise_power = np.square(noise.where(np.isfinite(noise)), dtype=np.float64)
+    rms = np.sqrt(noise_power.mean(dim=("l", "m"), skipna=True))
+    valid = np.isfinite(apparent) & np.isfinite(one) & (abs(apparent) > 5 * rms)
     with np.errstate(divide="ignore", invalid="ignore"):
         alpha = xr.where(valid, one / zero, np.nan)
         calculated = {}

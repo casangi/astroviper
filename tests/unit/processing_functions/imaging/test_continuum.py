@@ -78,6 +78,7 @@ from astroviper.utils.io.planes_without_fit import (
 from tests.utils.continuum_images import (
     analyze_restored_for_numerics,
     convert_mvc_cubes_to_taylor_normal_equations,
+    expected_spectral_mask,
     make_continuum_image,
     restore_continuum_for_numerics,
 )
@@ -482,23 +483,31 @@ def test_corrected_only_continuum_restoration_matches_the_both_product_path():
     expected_alpha = both.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(
         taylor_term=1
     ) / both.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(taylor_term=0)
-    np.testing.assert_array_equal(corrected_only.ALPHA, expected_alpha)
+    valid = expected_spectral_mask(
+        both.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(taylor_term=0),
+        both.SKY_RESIDUAL.isel(taylor_term=0),
+        both.PRIMARY_BEAM.isel(taylor_term=0),
+    )
+    assert valid.any()
+    np.testing.assert_array_equal(corrected_only.ALPHA, expected_alpha.where(valid))
     expected_beta = both.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(
         taylor_term=2
     ) / both.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(
         taylor_term=0
     ) - 0.5 * expected_alpha * (expected_alpha - 1.0)
-    np.testing.assert_array_equal(corrected_only.BETA, expected_beta)
+    np.testing.assert_array_equal(corrected_only.BETA, expected_beta.where(valid))
+    apparent_ratio = both.SKY_RESTORED.isel(taylor_term=1) / both.SKY_RESTORED.isel(
+        taylor_term=0
+    )
     assert not np.allclose(
-        corrected_only.ALPHA,
-        both.SKY_RESTORED.isel(taylor_term=1) / both.SKY_RESTORED.isel(taylor_term=0),
+        corrected_only.ALPHA.values[valid], apparent_ratio.values[valid]
     )
     assert corrected_only.attrs["data_groups"]["primary_beam_corrected_restored"][
         "sky"
     ] == ("SKY_PRIMARY_BEAM_CORRECTED_RESTORED")
 
 
-def test_spectral_product_mask_uses_flat_sky_residual_per_polarization():
+def test_spectral_product_mask_uses_flat_noise_residual_per_polarization():
     """A bright residual in Stokes I must not mask a negative Stokes Q source."""
     image = make_continuum_image().reindex(polarization=["I", "Q"])
     image["SKY_MODEL"] = xr.zeros_like(image.SKY_MODEL)
@@ -600,7 +609,15 @@ def test_mfs_restoration_divides_primary_beam_taylor_polynomial_before_restore()
         taylor_term=1
     ) / result.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(taylor_term=0)
     result = analyze_restored_for_numerics(result)
-    np.testing.assert_allclose(result.ALPHA, expected_alpha, equal_nan=True)
+    valid = expected_spectral_mask(
+        result.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(taylor_term=0),
+        result.SKY_RESIDUAL.isel(taylor_term=0),
+        result.PRIMARY_BEAM.isel(taylor_term=0),
+    )
+    assert valid.any()
+    np.testing.assert_allclose(
+        result.ALPHA, expected_alpha.where(valid), equal_nan=True
+    )
 
 
 def test_mfs_taylor_division_excludes_zero_beam_at_zero_limit():
@@ -743,7 +760,7 @@ def test_mfs_restore_to_a_target_convolves_the_taylor_divided_residual(
         corrected.isel(taylor_term=0, drop=True)
     )
     zero = corrected.isel(taylor_term=0, drop=True)
-    valid = abs(zero) > abs(rzero).max(dim=("l", "m"), skipna=True) / 10
+    valid = expected_spectral_mask(zero, rzero, result.PRIMARY_BEAM.isel(taylor_term=0))
     expected_error = expected_error.where(valid)
     np.testing.assert_allclose(
         result.ALPHA_ERROR, expected_error, rtol=1e-6, equal_nan=True

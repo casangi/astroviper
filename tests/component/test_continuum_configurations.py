@@ -19,6 +19,7 @@ from astroviper.distributed_applications.imaging import image_continuum_single_f
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     elliptical_gaussian_kernel,
 )
+from tests.utils.continuum_images import expected_spectral_mask
 
 
 @pytest.fixture
@@ -213,12 +214,8 @@ def _assert_restoration_values(image):
     )
     rzero = image.SKY_RESIDUAL.isel(frequency_polynomial=0, drop=True)
     rone = image.SKY_RESIDUAL.isel(frequency_polynomial=1, drop=True)
-    valid = (
-        np.isfinite(zero)
-        & np.isfinite(one)
-        & (zero != 0)
-        & (abs(zero) > abs(rzero).max(dim=("l", "m")) / 10)
-    )
+    beam = image.PRIMARY_BEAM.isel(frequency_polynomial=0, drop=True)
+    valid = expected_spectral_mask(zero, rzero, beam)
     alpha = xr.where(valid, one / zero, np.nan)
     error = xr.where(valid, np.sqrt(rone**2 + (alpha * rzero) ** 2) / abs(zero), np.nan)
     xr.testing.assert_allclose(analyzed.ALPHA.isel(frequency=0, drop=True), alpha)

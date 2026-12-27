@@ -230,12 +230,9 @@ def test_mtmfs_restoration_uses_principal_residual_copy(dtype):
         )
     assert "ALPHA" not in result
     result = analyze_restored_for_numerics(result)
-    np.testing.assert_allclose(result.ALPHA, coefficients[1] / coefficients[0])
-    np.testing.assert_allclose(
-        result.ALPHA_ERROR,
-        abs(coefficients[1] / coefficients[0]) * np.sqrt(2.0),
-        rtol=1e-6,
-    )
+    # A spatially uniform residual alone is everywhere at one RMS.
+    assert result.ALPHA.isnull().all()
+    assert result.ALPHA_ERROR.isnull().all()
     for term, coefficient in enumerate(coefficients):
         np.testing.assert_allclose(
             result.SKY_RESIDUAL.isel(taylor_term=term), coefficient / 0.5, rtol=1e-6
@@ -250,11 +247,8 @@ def test_restoration_creates_alpha_error_and_beta(dtype):
     nl, nm = image.sizes["l"], image.sizes["m"]
     image = image.drop_dims("taylor_term").assign_coords(taylor_term=np.arange(3))
     dims = ("time", "taylor_term", "polarization", "l", "m")
-    residual = np.empty((1, 3, 1, nl, nm), dtype=dtype)
-    residual[:, 0] = 2.0
-    residual[:, 1] = 1.0
-    residual[:, 2] = 3.0
-    residual[0, :, 0, 0, 0] = (0.1, 1.0, 3.0)
+    residual = np.full((1, 3, 1, nl, nm), 0.1, dtype=dtype)
+    residual[0, :, 0, nl // 2, nm // 2] = (2.0, 1.0, 3.0)
     image["SKY_RESIDUAL"] = (dims, residual)
     image["SKY_MODEL"] = (dims, np.zeros_like(residual))
 
@@ -268,13 +262,13 @@ def test_restoration_creates_alpha_error_and_beta(dtype):
     assert result.ALPHA.dtype == dtype
     assert result.ALPHA_ERROR.dtype == dtype
     assert result.BETA.dtype == dtype
-    np.testing.assert_allclose(result.ALPHA.values[0, 0, 1:, 1:], 0.5)
+    np.testing.assert_allclose(result.ALPHA.values[0, 0, nl // 2, nm // 2], 0.5)
     np.testing.assert_allclose(
-        result.ALPHA_ERROR.values[0, 0, 1:, 1:],
+        result.ALPHA_ERROR.values[0, 0, nl // 2, nm // 2],
         0.5 * np.sqrt(2.0),
         rtol=1e-6,
     )
-    np.testing.assert_allclose(result.BETA.values[0, 0, 1:, 1:], 1.625)
+    np.testing.assert_allclose(result.BETA.values[0, 0, nl // 2, nm // 2], 1.625)
     assert np.isnan(result.ALPHA.values[0, 0, 0, 0])
     assert np.isnan(result.ALPHA_ERROR.values[0, 0, 0, 0])
     assert np.isnan(result.BETA.values[0, 0, 0, 0])

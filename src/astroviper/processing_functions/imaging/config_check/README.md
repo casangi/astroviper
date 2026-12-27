@@ -578,7 +578,11 @@ disabled; `wideband_primary_beam_memory_mode` must be `recompute`.
 
 `ALPHA`, `ALPHA_ERROR`, and `BETA` are produced by the separate
 `processing_functions.image_analysis.spectral_products` tool, from flat-sky
-restored coefficients and the reported residual. The diagnostics have their own
+restored coefficients and the reported residual. In MFS and MVC, a pixel must
+have `abs(TT0 × PB0) > 5 × RMS(residual_TT0 × PB0)`. Here `PB0` is the
+zeroth coefficient of the physical `PRIMARY_BEAM`. The RMS uses the finite
+flat-noise residual pixels in each time and polarization plane. At detected
+pixels, `ALPHA = TT1 / TT0` uses the flat-sky coefficients. The diagnostics have their own
 XRADIO types and a singleton reference-frequency axis; they do not belong to a
 data group. Imaging keep lists reject these diagnostics. `ALPHA_ERROR` is a
 residual diagnostic, not a calibrated uncertainty.
