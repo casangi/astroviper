@@ -1072,7 +1072,7 @@ def image_cube_single_field(
     axes of the PSF fit of every channel against it and channels without a
     compatible PSF fit; the maximum over frequency
     (``moments``) of the residual, the model and the primary beam corrected
-    restored image per Stokes plane; the brightest sources with zooms; every
+    restored image per Stokes plane; the centre-channel sources ranked by peak SNR with zooms; every
     per-plane statistic of the residual, the model and the restored images,
     and per channel the cycle control stop codes, the occurrences of the
     model update stop codes, the iterations, the imaging cycles, the peak

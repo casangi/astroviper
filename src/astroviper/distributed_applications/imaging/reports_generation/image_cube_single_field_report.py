@@ -98,8 +98,8 @@ def image_cube_single_field_report(
     :func:`~astroviper.distributed_applications.image_analysis.moments.moments`)
     of the residual, the model and the primary beam corrected restored image
     (the apparent one when only it was kept) per Stokes plane, and with
-    ``known_sky_image`` the known sky against the run's images; the brightest
-    sources of the restored image of the centre channel (Stokes I) with
+    ``known_sky_image`` the known sky against the run's images; the sources
+    ranked by peak SNR in the centre channel (Stokes I) with
     their values in the restored images, the model and the residual, and
     zooms on them; every per-plane statistic of the residual, the model and
     the restored images, their sums over the pixels as fluxes in Jy; per
@@ -290,6 +290,7 @@ def image_cube_single_field_report(
             output_image_format,
             available,
             planes_without_fit,
+            (parameters or {}).get("cycle_control_params") or {},
         )
         try:
             beam_areas = _beam_areas(
@@ -1292,10 +1293,77 @@ def _beam_of_channel(
     return None
 
 
-def _add_sources(
-    document, image_store, output_image_format, available, planes_without_fit=None
+def _source_search_plane(
+    image_store,
+    output_image_format,
+    available,
+    key,
+    channel,
+    plane,
+    cycle_control_params,
 ):
-    """The brightest local maxima of the restored image of the centre channel
+    """Return beam-masked apparent peaks and the matching Stokes I residual RMS."""
+    from astroviper.processing_functions.image_analysis.flat_noise_image import (
+        flat_noise_image,
+    )
+    from astroviper.processing_functions.image_analysis.make_mask import (
+        DEFAULT_PRIMARY_BEAM_LIMIT,
+        primary_beam_support,
+    )
+
+    pb = None
+    if "primary_beam" in available:
+        pb = _plane(image_store, output_image_format, "primary_beam", channel)
+    if pb is None:
+        values = np.asarray(plane.values)
+        return (
+            np.where(np.isfinite(values), values, -np.inf),
+            np.nan,
+            " (primary beam unavailable)",
+        )
+    pb = np.asarray(pb.values)
+    limit = (cycle_control_params or {}).get(
+        "primary_beam_limit", DEFAULT_PRIMARY_BEAM_LIMIT
+    )
+    support = primary_beam_support(pb, limit)
+    # FITS images may lack sky_convention. The public product names identify
+    # the apparent restored image and the PB-corrected restored image/model.
+    convention = "flat_noise" if key == "sky_restored" else "flat_sky"
+    signal = flat_noise_image(
+        plane.values,
+        pb,
+        sky_attrs={"sky_convention": plane.attrs.get("sky_convention", convention)},
+    )
+    values = np.where(support & np.isfinite(signal), signal, -np.inf)
+    del signal
+    rms = np.nan
+    if key != "sky_model" and "sky_residual" in available:
+        residual = _plane(image_store, output_image_format, "sky_residual", channel)
+        if residual is not None:
+            # Untagged legacy Zarr residuals used the flat-noise convention.
+            convention = "flat_sky" if output_image_format == "fits" else "flat_noise"
+            noise = flat_noise_image(
+                residual.values,
+                pb,
+                sky_attrs={
+                    "sky_convention": residual.attrs.get("sky_convention", convention)
+                },
+            )
+            samples = noise[support & np.isfinite(noise)]
+            if samples.size:
+                rms = np.sqrt(np.mean(np.square(samples, dtype=np.float64)))
+    return values, rms, f" inside PB > {limit:g}"
+
+
+def _add_sources(
+    document,
+    image_store,
+    output_image_format,
+    available,
+    planes_without_fit=None,
+    cycle_control_params=None,
+):
+    """The highest-SNR local maxima of the restored image of the centre channel
     (Stokes I; the model without a restored image), with their values in the
     restored images, the model and the residual, and zooms on them."""
     import pandas as pd
@@ -1307,8 +1375,8 @@ def _add_sources(
 
     document.subsection("Sources")
     candidates = (
+        ("sky_restored", "apparent restored"),
         ("sky_primary_beam_corrected_restored", "primary beam corrected"),
-        ("sky_restored", "restored"),
         ("sky_model", "model"),
     )
     found = [entry for entry in candidates if entry[0] in available]
@@ -1331,8 +1399,18 @@ def _add_sources(
         image_store, output_image_format, available, channel, planes_without_fit
     )
     beam_pixels = 2.0 if beam is None else max(2.0, beam[0] / cell)
-    values = np.asarray(plane.values, dtype=np.float64)
-    values = np.where(np.isfinite(values), values, -np.inf)
+    values, rms, region = _source_search_plane(
+        image_store,
+        output_image_format,
+        available,
+        key,
+        channel,
+        plane,
+        cycle_control_params,
+    )
+    # The RMS is common to the flat-noise plane, so sorting its peaks is
+    # exactly the SNR order. A model in Jy/pixel has no restored peak SNR.
+    has_snr = np.isfinite(rms) and rms > 0
     peak = values.max()
     if not np.isfinite(peak) or peak <= 0:
         document.note(f"The {description} image has no positive pixel.")
@@ -1343,6 +1421,7 @@ def _add_sources(
     ) & (values >= SOURCE_FRACTION * peak)
     places = np.argwhere(is_peak)
     places = places[np.argsort(-values[tuple(places.T)], kind="stable")][:MAX_SOURCES]
+    snrs = values[tuple(places.T)] / rms if has_snr else None
     values = None
     half = max(ZOOM_MIN_HALF_PIXELS, int(np.ceil(ZOOM_HALF_WIDTH_BEAMS * beam_pixels)))
     window = 2 * radius  # the pixels on either side summed and searched
@@ -1384,6 +1463,9 @@ def _add_sources(
         }
         for i, j in places
     ]
+    if has_snr:
+        for row, snr in zip(table, snrs, strict=True):
+            row["peak SNR"] = float(snr)
     panels = [{} for _ in places]
     # One plane in memory at a time.
     for variable in dict.fromkeys([*columns, *zoomed]):
@@ -1429,9 +1511,14 @@ def _add_sources(
     rows = [[row[variable] for variable in zoomed if variable in row] for row in panels]
     frame = pd.DataFrame(table, index=pd.RangeIndex(1, len(table) + 1, name="source"))
     frequency = float(data["frequency"].values[channel])
+    ranking = (
+        f"ranked by peak SNR using a flat-noise residual RMS of {rms:.6g} Jy/beam"
+        if has_snr
+        else "ranked by peak brightness (peak SNR unavailable)"
+    )
     document.table(
         frame,
-        caption=f"The {len(table)} brightest local maxima of the {description} image "
+        caption=f"The {len(table)} local maxima{region}, {ranking} "
         f"(Stokes I, channel {channel}, {frequency / 1e9:.6g} GHz) of at least "
         f"{SOURCE_FRACTION:.0%} of its peak, at least a beam apart; offsets from "
         "the phase centre (direction cosines), and the values of the other "

@@ -151,7 +151,7 @@ def test_html_report_of_a_monitored_single_task_run(processing_set, tmp_path):
     assert "w term</th>" in text and "not corrected" in text
     assert "The beam spans" in text and "pixels" in text
     assert "samples lies on the uv grid" in text or "lie beyond the uv grid" in text
-    assert "brightest local maxima of the primary beam corrected image" in text
+    assert "ranked by peak SNR using a flat-noise residual RMS" in text
     assert "Every imaging cycle of the deconvolved planes" in text
     assert "The first residual, which is the dirty image" in text
     assert "Making this report took" in text
@@ -584,6 +584,64 @@ class _Document:
         self.calls.append(("table", caption, frame))
 
 
+@pytest.mark.parametrize("output", ["apparent", "primary_beam_corrected", "both"])
+def test_sources_rank_by_snr_inside_the_pb_cutoff(tmp_path, output, monkeypatch):
+    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
+        _add_sources,
+    )
+
+    dims = ("time", "frequency", "polarization", "l", "m")
+    cube = xr.Dataset(
+        coords={
+            "time": [0],
+            "frequency": [1e9],
+            "polarization": ["I"],
+            "l": np.arange(18) * ARCSEC,
+            "m": np.arange(20) * ARCSEC,
+        }
+    )
+    shape = (1, 1, 1, 18, 20)
+    pb = np.ones(shape)
+    pb[..., :5, :] = 0.25
+    pb[..., 0, :] = 0.21
+    apparent = np.zeros(shape)
+    apparent[..., 10, 10] = 8
+    apparent[..., 3, 3] = 3
+    apparent[..., 0, 15] = 100
+    cube["PRIMARY_BEAM"] = (dims, pb)
+    residual = np.where(np.indices(shape)[-1] % 2, 1.0, -1.0) / pb
+    # Below or exactly at the cutoff contributes neither a peak nor noise.
+    residual[..., 0, :] = 1e5
+    cube["SKY_RESIDUAL"] = (dims, residual, {"sky_convention": "flat_sky"})
+    if output in ("both", "apparent"):
+        cube["SKY_RESTORED"] = (dims, apparent, {"sky_convention": "flat_noise"})
+    if output in ("both", "primary_beam_corrected"):
+        cube["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"] = (
+            dims,
+            apparent / pb,
+            {"sky_convention": "flat_sky"},
+        )
+    store = str(tmp_path / "sources.img.zarr")
+    cube.to_zarr(store)
+    document = _Document()
+    monkeypatch.setattr(
+        "astroviper.distributed_applications.reports.report_plots.plot_image_zooms",
+        lambda rows, **kwargs: None,
+    )
+    _add_sources(
+        document,
+        store,
+        "zarr",
+        {key.lower() for key in cube.data_vars},
+        cycle_control_params={"primary_beam_limit": 0.21},
+    )
+    table = next(call[2] for call in document.calls if call[0] == "table")
+    assert table["pixel (l, m)"].tolist() == ["(10, 10)", "(3, 3)"]
+    np.testing.assert_allclose(table["peak SNR"], [8, 3])
+    if output != "apparent":
+        np.testing.assert_allclose(table["primary beam corrected (Jy/beam)"], [8, 12])
+
+
 def test_results_notes_without_statistics_or_record():
     from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
         _add_deconvolution,
@@ -771,6 +829,8 @@ def test_html_report_of_fits_output_lists_the_files(processing_set, tmp_path):
         report="html",
     )
     text = html.unescape(_text(result["report"]))
+    assert "ranked by peak SNR using a flat-noise residual RMS" in text
+    assert "<th>peak SNR</th>" in text
     assert "The FITS files written, with their main header keys." in text
     assert "SKY_RESIDUAL.fits" in text and "<th>CTYPE3</th>" in text
     assert "The output image section could not be made" not in text
