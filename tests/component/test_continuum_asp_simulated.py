@@ -160,6 +160,7 @@ def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=
                 "casa_weighting_implementation": True,
             },
             cycle_control_params={
+                "primary_beam_limit": 0.2,
                 "max_iter": 300,
                 "max_cycles": 5,
                 "max_iter_per_cycle": 100,
@@ -176,7 +177,6 @@ def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=
             continuum_mode=continuum_mode,
             instrument_polarization_basis="circular",
             restore=True,
-            primary_beam_limit=0.2,
             scan_intents=["OBSERVE_TARGET#ON_SOURCE"],
             processing_set_data_group_name="base",
             image_data_variables_keep=[
@@ -276,9 +276,9 @@ def test_continuum_asp_recovers_simulated_sources(
         if continuum_mode == "mvc"
         else primary_beam
     )
-    assert np.isfinite(
-        residual[np.isfinite(support_beam) & (support_beam >= 0.2)]
-    ).all()
+    np.testing.assert_array_equal(
+        np.isfinite(residual), np.isfinite(support_beam) & (support_beam > 0.2)
+    )
     assert np.nanmax(np.abs(residual * primary_beam)) < 0.03 * apparent["point"]
 
     # Asp writes the same sole, intrinsic restored product as Hogbom.
@@ -295,7 +295,7 @@ def test_continuum_asp_recovers_simulated_sources(
                 frequency_polynomial=0, drop=True
             )
         ),
-        np.isfinite(beam) & (beam >= 0.2),
+        np.isfinite(beam) & (beam > 0.2),
     )
 
 

@@ -791,19 +791,13 @@ def test_append_has_no_threshold_reached_for_the_first_mask(auto_mask_call):
 
 
 @pytest.mark.parametrize(
-    "top_level_limit, control_limit, expected_limit",
-    [
-        (0.2, None, 0.2),
-        (0.2, 0.2, 0.2),
-        (None, 0.2, 0.2),
-        (None, None, 0.0),
-        (0.0, None, 0.0),
-    ],
+    "control_limit, expected_limit",
+    [(None, 0.2), (0.35, 0.35), (0.0, 0.0)],
 )
 def test_append_gives_the_mask_the_limit_of_the_model_update(
-    auto_mask_call, top_level_limit, control_limit, expected_limit
+    auto_mask_call, control_limit, expected_limit
 ):
-    """The driver sends the limit at the top level, beside the cycle controls."""
+    """The auto-mask receives the cutoff from cycle control."""
     controls = {"threshold": 0.1}
     if control_limit is not None:
         controls["primary_beam_limit"] = control_limit
@@ -813,8 +807,6 @@ def test_append_gives_the_mask_the_limit_of_the_model_update(
         "auto_mask_params": {},
         "cycle_control_params": controls,
     }
-    if top_level_limit is not None:
-        input_params["primary_beam_limit"] = top_level_limit
 
     continuum_node.continuum_cycle_append_node({"image": xr.Dataset()}, input_params)
 
@@ -1607,11 +1599,11 @@ def test_mvc_stops_when_exact_taylor_zero_residual_grows_threefold(
     assert any("not scientifically usable" in warning for warning in warnings)
 
 
-@pytest.mark.parametrize("primary_beam_limit", [None, 0.2])
+@pytest.mark.parametrize("primary_beam_limit", [0.0, 0.2])
 def test_native_mtmfs_imaging_cycles_clean_what_the_stop_test_measures(
     primary_beam_limit,
 ):
-    """A source where the primary beam is 0.15 is cleaned by default, and the
+    """A source where the primary beam is 0.15 is cleaned at a zero cutoff, and the
     imaging cycles end on the threshold; with primary_beam_limit 0.2 neither
     the stop test nor the model update sees it.
 
@@ -1695,8 +1687,7 @@ def test_native_mtmfs_imaging_cycles_clean_what_the_stop_test_measures(
     }
     controller = make_cycle_control_state(**params)
     cycle_control_params = {**params, "scales": [0.0]}
-    if primary_beam_limit is not None:
-        cycle_control_params["primary_beam_limit"] = primary_beam_limit
+    cycle_control_params["primary_beam_limit"] = primary_beam_limit
     model = np.zeros((2, n, n))
     residual = dirty
     deconvolution = None
@@ -1723,14 +1714,14 @@ def test_native_mtmfs_imaging_cycles_clean_what_the_stop_test_measures(
     assert result["stopcode"].imaging == IMAGING_THRESHOLD
     level = params["threshold"] * (1 + controller["threshold_tolerance"])
     near_outer = (slice(outer[0] - 2, outer[0] + 3), slice(outer[1] - 2, outer[1] + 3))
-    if primary_beam_limit is None:
+    if primary_beam_limit == 0.0:
         assert primary_beam[outer] == pytest.approx(0.146, abs=1e-3)
         assert np.abs(residual[0]).max() <= level
         assert model[0][near_outer].sum() == pytest.approx(0.5, abs=level)
     else:
-        assert np.abs(residual[0][primary_beam >= 0.2]).max() <= level
+        assert np.abs(residual[0][primary_beam > 0.2]).max() <= level
         assert residual[0][outer] == pytest.approx(0.5, abs=0.01)
-        np.testing.assert_array_equal(model[:, primary_beam < 0.2], 0.0)
+        np.testing.assert_array_equal(model[:, primary_beam <= 0.2], 0.0)
     assert model[0][centre, centre] == pytest.approx(1.0, abs=level)
 
 
@@ -2835,17 +2826,11 @@ def test_accelerated_imaging_cycles_book_the_flux_of_the_accelerated_model(
 
 
 @pytest.mark.parametrize(
-    "top_level_limit,control_limit,expected_limit,expected_peak",
-    [
-        (0.2, None, 0.2, 0.05),
-        (0.2, 0.2, 0.2, 0.05),
-        (None, 0.2, 0.2, 0.05),
-        (None, None, 0.0, 5.0),
-        (0.0, None, 0.0, 5.0),
-    ],
+    "control_limit,expected_limit,expected_peak",
+    [(None, 0.2, 0.05), (0.35, 0.35, 0.05), (0.0, 0.0, 5.0)],
 )
 def test_continuum_stopping_and_model_update_share_effective_beam_limit(
-    monkeypatch, top_level_limit, control_limit, expected_limit, expected_peak
+    monkeypatch, control_limit, expected_limit, expected_peak
 ):
     """An outer residual must affect cycle thresholds only if it can be cleaned."""
     image, _, _ = make_single_term_continuum_image()
@@ -2867,8 +2852,6 @@ def test_continuum_stopping_and_model_update_share_effective_beam_limit(
         controls["primary_beam_limit"] = control_limit
     original_controls = controls.copy()
     input_params = {"cycle_control_params": controls}
-    if top_level_limit is not None:
-        input_params["primary_beam_limit"] = top_level_limit
 
     class BackendReached(Exception):
         pass

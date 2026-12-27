@@ -18,7 +18,6 @@ SIZE = 128
 CELL = 1e-5
 CLEAN_BEAM = (6 * CELL, 4 * CELL, 0.4)
 TARGET_BEAM = (9 * CELL, 7 * CELL, 0.9)
-LIMIT = 0.2
 ALPHA = -0.7
 SOURCES = ((64, 64), (90, 64), (40, 45), (64, 95))
 FREQUENCIES = np.array([0.9, 1.0, 1.1])
@@ -31,6 +30,10 @@ def _primary_beam(frequency):
     """A Gaussian power beam of 60 pixels at frequency 1, narrower above it."""
     radius = np.hypot(*np.meshgrid(L, M, indexing="ij")) / (60 * CELL)
     return np.exp(-4 * np.log(2) * (radius * frequency) ** 2)
+
+
+# Use a sampled gain so the reference-frequency plane contains pixels exactly at the cutoff.
+LIMIT = _primary_beam(1.0)[SIZE // 2, SIZE // 2 + 45]
 
 
 def _sky(beam):
@@ -118,7 +121,7 @@ def test_the_corrected_cube_is_the_sky_convolved_with_the_beam(target):
     )
     sky = _sky(target or CLEAN_BEAM)
     for channel, (flux, beam) in enumerate(zip(spectrum, beams, strict=True)):
-        inside = beam >= LIMIT
+        inside = np.isfinite(beam) & (beam > LIMIT)
         corrected = img_xds.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values[0, channel, 0]
         np.testing.assert_allclose(corrected[inside], flux * sky[inside], atol=1e-12)
         assert np.isnan(corrected[~inside]).all()
@@ -149,7 +152,7 @@ def test_the_corrected_continuum_is_the_sky_and_its_spectrum(continuum_mode, tar
         restoring_beam=target,
     )
     sky = _sky(target or CLEAN_BEAM)
-    inside = beam >= LIMIT
+    inside = np.isfinite(beam) & (beam > LIMIT)
     corrected = img_xds.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values[0, :, 0]
     np.testing.assert_allclose(corrected[0][inside], sky[inside], atol=1e-12)
     np.testing.assert_allclose(corrected[1][inside], ALPHA * sky[inside], atol=1e-12)

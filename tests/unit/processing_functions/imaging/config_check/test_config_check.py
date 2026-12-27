@@ -51,7 +51,7 @@ def test_validators_accept_read_only_config_and_preserve_values(check, mode):
         "reference_frequency": 1e9,
         "n_taylor_terms": np.int64(2) if mode.imaging_kind == "continuum" else 1,
     }
-    controls = {"threshold": 0.0}
+    controls = {"threshold": 0.0, "primary_beam_limit": 0.2}
     config = MappingProxyType(
         {
             "image_params": MappingProxyType(image),
@@ -63,7 +63,6 @@ def test_validators_accept_read_only_config_and_preserve_values(check, mode):
                 if mode.imaging_kind == "continuum"
                 else {"restoration_output": "both"}
             ),
-            "primary_beam_limit": 0.2,
             "memory_mode": "in_memory",
         }
     )
@@ -73,7 +72,7 @@ def test_validators_accept_read_only_config_and_preserve_values(check, mode):
     assert type(image["n_taylor_terms"]) is type(before["n_taylor_terms"])
     for key in image:
         np.testing.assert_array_equal(image[key], before[key])
-    assert controls == {"threshold": 0.0}
+    assert controls == {"threshold": 0.0, "primary_beam_limit": 0.2}
 
 
 @pytest.mark.parametrize("check", CHECKS)
@@ -260,9 +259,12 @@ def test_model_thresholds(name, value, error):
     "options,message",
     [
         ({"primary_beam_correction": True, "restore": False}, "restoration_output"),
-        ({"primary_beam_limit": 1.01}, "primary_beam_limit"),
-        ({"primary_beam_limit": -0.1}, "primary_beam_limit"),
-        ({"primary_beam_limit": np.nan}, "primary_beam_limit"),
+        ({"cycle_control_params": {"primary_beam_limit": 1.01}}, "primary_beam_limit"),
+        ({"cycle_control_params": {"primary_beam_limit": -0.1}}, "primary_beam_limit"),
+        (
+            {"cycle_control_params": {"primary_beam_limit": np.nan}},
+            "primary_beam_limit",
+        ),
         ({"memory_mode": "cache"}, "memory_mode"),
         ({"compute_backend": "mpi"}, "compute_backend"),
     ],

@@ -35,7 +35,7 @@ residual written is the residual of the true model.
   they are the same bit for bit). The internal primary beams are exactly
   equal because both imagers use the same evaluator. On their common support,
   the published beams agree to ``CONTINUUM_PRIMARY_BEAM_ATOL``.
-  The written continuum beam is blanked below the primary-beam limit and is
+  The written continuum beam is blanked at or below the primary-beam limit and is
   compared with the cube's unblanked beam only on their common support.
   The imaging (visibilities to image) is checked on its own: the
   dirty image and the PSF of both imagers at the source pixels and at seeded
@@ -600,9 +600,8 @@ def image(
                 **IMAGING_WEIGHTS_PARAMS,
                 "weighting_scope": "local",
             },
-            cycle_control_params=controls,
+            cycle_control_params={**controls, "primary_beam_limit": PRIMARY_BEAM_LIMIT},
             continuum_mode="mfs",
-            primary_beam_limit=PRIMARY_BEAM_LIMIT,
             image_data_variables_keep=(
                 KEEP + ["sky_primary_beam_corrected_restored"] if deconvolve else KEEP
             ),
@@ -871,7 +870,7 @@ def assert_same_products(cube, continuum, sky):
     np.testing.assert_array_equal(continuum["primary_beam"], cube["primary_beam"])
     cube_beam = cube["written_primary_beam"]
     continuum_beam = continuum["written_primary_beam"]
-    support = cube_beam >= PRIMARY_BEAM_LIMIT
+    support = np.isfinite(cube_beam) & (cube_beam > PRIMARY_BEAM_LIMIT)
     np.testing.assert_array_equal(np.isfinite(continuum_beam), support)
     np.testing.assert_allclose(
         continuum_beam[support],

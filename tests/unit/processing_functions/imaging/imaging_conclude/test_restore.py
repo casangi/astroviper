@@ -423,7 +423,7 @@ class TestPrimaryBeamCorrectionInRestore:
         primary_beam = xds["PRIMARY_BEAM"].values
         return_df = restore_image(xds, restoration_output="both")
         corrected = xds["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"].values
-        inside = primary_beam >= 0.2
+        inside = primary_beam > 0.2
         # the true sky convolved with the beam: the restored image of the
         # model divided by the primary beam at the source, with no residual
         true_flux = model / np.where(inside, primary_beam, np.nan)
@@ -553,7 +553,7 @@ class TestPrimaryBeamCorrectionInRestore:
         )
         restore_image(xds, restoration_output="both")
         primary_beam = xds["PRIMARY_BEAM"].values
-        inside = primary_beam >= 0.2
+        inside = primary_beam > 0.2
         expected = (model + residual) / primary_beam
         np.testing.assert_allclose(
             xds["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"].values[inside],
@@ -721,7 +721,7 @@ def _divided(plane, primary_beam_plane, outside, dtype=np.float64):
         plane,
         primary_beam_plane,
         out=np.full(plane.shape, outside, dtype=dtype),
-        where=primary_beam_plane >= 0.2,
+        where=primary_beam_plane > 0.2,
     )
 
 
@@ -829,7 +829,7 @@ def test_target_restore_matches_the_float64_construction(
                 np.nan,
             ),
             "SKY_PRIMARY_BEAM_CORRECTED_RESTORED": np.where(
-                (primary_beam_plane >= 0.2) & finite,
+                (primary_beam_plane > 0.2) & finite,
                 model_part
                 + convolved(
                     _divided(residual_zero, primary_beam_plane, 0.0), transform
@@ -935,7 +935,7 @@ def test_point_source_in_the_residual_keeps_its_peak(output, dtype):
 def test_a_nan_residual_pixel_is_the_only_nonfinite_pixel(output, dtype, consume_model):
     xds = _target_inputs(dtype)
     xds.SKY_RESIDUAL.values[0, 0, 0, 10, 50] = np.nan
-    inside = xds.PRIMARY_BEAM.values >= 0.2
+    inside = xds.PRIMARY_BEAM.values > 0.2
     restored = _restored(xds, output, consume_model, TARGET)
     expected = np.zeros(inside.shape, dtype=bool)
     expected[0, 0, 0, 10, 50] = True
@@ -1084,7 +1084,7 @@ def test_target_equal_within_the_tolerance_scales_the_residual(
             np.testing.assert_array_equal(
                 restored["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"][0, 0, q], expected
             )
-            assert np.isfinite(expected[primary_beam_plane >= 0.2]).all()
+            assert np.isfinite(expected[primary_beam_plane > 0.2]).all()
         if output != "primary_beam_corrected":
             expected = convolve_with_clean_beam(model[0, 0, q], kernel_ft, 1)
             expected += residual[0, 0, q] * ratio

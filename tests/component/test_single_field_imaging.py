@@ -862,11 +862,15 @@ def _compare_to_truth(
     ):
         # The archived references contain apparent-sky values even outside the
         # beam cutoff. The public cube has no recoverable residual there.
-        supported = truth_xds.PRIMARY_BEAM >= PRIMARY_BEAM_LIMIT
+        supported = np.isfinite(truth_xds.PRIMARY_BEAM) & (
+            truth_xds.PRIMARY_BEAM > PRIMARY_BEAM_LIMIT
+        )
 
         def comparison_view(image):
             if image.attrs.get("public_image_convention") == "flat_sky":
-                beam_support = image.PRIMARY_BEAM >= PRIMARY_BEAM_LIMIT
+                beam_support = np.isfinite(image.PRIMARY_BEAM) & (
+                    image.PRIMARY_BEAM > PRIMARY_BEAM_LIMIT
+                )
                 for name in ("SKY_MODEL", "SKY_RESIDUAL"):
                     if name not in image:
                         continue
@@ -1033,6 +1037,27 @@ def test_single_field_imaging_niter0(plot_saver, processing_function_threads):
     print("imaging_dict (global channel numbering):")
     print_imaging_dict(imaging_dict["deconvolution"])
     _check_image_statistics(imaging_dict, img_av_xds, expect_mask=False)
+
+    # Cycle control measures the apparent dirty residual before publication.
+    # With the default cutoff the two brightest Q pixels in channels 0 and 1
+    # lie outside the mask. The archived v9 apparent image retains those pixels.
+    record = imaging_dict["deconvolution"]
+    apparent = apparent_model_and_residual_for_numerics(truth_xds)
+    for plane, fields in record.items():
+        index = dict(time=plane.time, frequency=plane.chan, polarization=plane.pol)
+        beam = truth_xds.PRIMARY_BEAM.isel(index).values
+        inside = np.isfinite(beam) & (beam > PRIMARY_BEAM_LIMIT)
+        residual = np.abs(apparent.SKY_RESIDUAL.isel(index).values)
+        assert fields["masksum"] == [np.count_nonzero(inside)]
+        np.testing.assert_allclose(
+            fields["peakres"], [residual[inside].max()], rtol=TRUTH_RTOL
+        )
+    # The public flat-sky image blanks these pixels. Pin the full-plane peaks
+    # from the v9 reference independently of that output convention.
+    for channel, peak in enumerate((0.121046065865332, 0.11798320767823187)):
+        np.testing.assert_allclose(
+            record[(0, 1, channel)]["peakres_nomask"], [peak], rtol=TRUTH_RTOL
+        )
 
     _compare_to_truth(
         img_av_xds,
@@ -1355,7 +1380,7 @@ def test_single_field_imaging_max_cycles0(plot_saver, processing_function_thread
     primary_beam_limit = _CONFIGS["max_cycles0"]["cycle_control_params"][
         "primary_beam_limit"
     ]
-    masksums = (primary_beam >= primary_beam_limit * np.nanmax(primary_beam)).sum(
+    masksums = (np.isfinite(primary_beam) & (primary_beam > primary_beam_limit)).sum(
         axis=(-2, -1)
     )
     for key, fields in deconv.items():

@@ -1,6 +1,9 @@
 """The clean mask of a continuum model update."""
 
 from astroviper.processing_functions import fft
+from astroviper.processing_functions.image_analysis.make_mask import (
+    primary_beam_support,
+)
 from astroviper.processing_functions.imaging.utils.taylor_planes import (
     plane_zero,
     plane_zero_cube,
@@ -15,18 +18,9 @@ def continuum_clean_support(img_xds, image_data_group_in_name, control_params):
 
     One support for the stop test (:func:`~astroviper.processing_functions.imaging.model_update.continuum_residual_statistics.build_continuum_residual_imaging_dict`)
     and every model update, so that a plane is never kept going
-    for a peak its model update may not clean. It is the clean mask of the
-    data group (values above 0.5) or, without one, the pixels where the
-    primary beam is at least ``primary_beam_limit`` times its peak and not 0.
-    When both are present, their intersection is used so an explicit mask
-    cannot re-enable pixels below the primary-beam cutoff.
-    ``primary_beam_limit`` defaults to 0, every pixel where the primary beam
-    is above 0, as for cube imaging,
-    which makes the same mask with the same default
-    (:func:`~astroviper.processing_functions.image_analysis.make_mask.make_mask`):
-    the residual holds the sky seen through the primary beam wherever that
-    is above 0, and a source there that is not cleaned leaves its sidelobes
-    across the image.
+    for a peak its model update may not clean. A finite primary-beam gain
+    must exceed the absolute ``primary_beam_limit``. A supplied CLEAN mask
+    further restricts the support to mask values above 0.5.
 
     Parameters
     ----------
@@ -57,13 +51,10 @@ def continuum_clean_support(img_xds, image_data_group_in_name, control_params):
     if primary_beam_name is not None:
         primary_beam = plane_zero(img_xds[primary_beam_name])
         primary_beam_limit = float(control_params.get("primary_beam_limit", 0.0))
-        primary_beam_support = (
-            (primary_beam >= primary_beam_limit * primary_beam.max(skipna=True))
-            & (primary_beam != 0)
+        beam_support = primary_beam_support(
+            primary_beam, primary_beam_limit
         ).broadcast_like(residual_plane)
-        support = (
-            primary_beam_support if support is None else support & primary_beam_support
-        )
+        support = beam_support if support is None else support & beam_support
     if support is None:
         return None
     return np.ascontiguousarray(
@@ -104,7 +95,7 @@ def make_auto_mask_continuum(
         What this function returned after the preceding residual update;
         ``None`` for the first.
     primary_beam_limit : float, optional
-        Fraction of the peak primary beam below which no pixel is masked.
+        Absolute primary-beam gain a pixel must exceed to enter the mask.
     threshold_reached : numpy.ndarray, optional
         ``(time, 1, polarization)`` bool, the planes whose preceding
         ``threshold_per_cycle`` was the absolute ``threshold``.

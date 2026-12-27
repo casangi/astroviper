@@ -697,9 +697,11 @@ def test_mfs_restore_to_a_target_convolves_the_taylor_divided_residual(
     image = _continuum_target_image(dtype).isel(taylor_term=slice(n_taylor_terms))
     kernel_ft, transform = _target_kernel_and_transform()
     primary_beam_taylor = image.PRIMARY_BEAM_TAYLOR.astype(np.float64)
+    # Preserve the stored beam precision at the cutoff in the float64 reference.
+    limit = float(dtype(0.2))
     divided_model, divided_residual = (
         divide_taylor_polynomials(
-            image[name].astype(np.float64), primary_beam_taylor, 0.2, **options
+            image[name].astype(np.float64), primary_beam_taylor, limit, **options
         ).values
         for name, options in (
             ("SKY_MODEL", {"outside_value": 0.0}),
@@ -722,7 +724,7 @@ def test_mfs_restore_to_a_target_convolves_the_taylor_divided_residual(
     )
 
     corrected = result.SKY_PRIMARY_BEAM_CORRECTED_RESTORED
-    inside = np.broadcast_to(primary_beam_taylor.values[:, :1] >= 0.2, corrected.shape)
+    inside = np.broadcast_to(primary_beam_taylor.values[:, :1] > limit, corrected.shape)
     assert np.isfinite(corrected.values[inside]).all()
     assert np.isnan(corrected.values[~inside]).all()
     _assert_close(corrected, expected, dtype)
@@ -756,7 +758,7 @@ def test_mvc_restore_to_a_target_convolves_the_divided_residual(dtype):
     model = image.SKY_MODEL.values
     residual = image.SKY_RESIDUAL.values
     primary_beam = image.PRIMARY_BEAM.values[:, None].astype(np.float64)
-    inside = np.broadcast_to(primary_beam >= 0.2, model.shape)
+    inside = np.broadcast_to(image.PRIMARY_BEAM.values[:, None] > 0.2, model.shape)
 
     def divided(planes):
         return np.divide(planes, primary_beam, out=np.zeros(model.shape), where=inside)
@@ -1627,6 +1629,28 @@ def test_mvc_primary_beam_taylor_fit_survives_chunk_reduction(
         assert np.isnan(fitted).all()
     else:
         np.testing.assert_allclose(fitted.values.squeeze(), expected, rtol=1.0e-12)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_fitted_mfs_beam_applies_cutoff_in_the_returned_precision(dtype):
+    limit = 0.2
+    gains = np.array(
+        [0.19, limit, np.nextafter(dtype(limit), dtype(1)), 0.8], dtype=dtype
+    )
+    dims = ("time", "taylor_term", "polarization", "l", "m")
+    contributions = xr.Dataset(
+        {
+            "MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR": (dims, gains.reshape(1, 1, 1, 1, -1)),
+            "MFS_PRIMARY_BEAM_FIT_MOMENTS": (
+                ("time", "psf_taylor_order", "polarization"),
+                np.ones((1, 1, 1)),
+            ),
+        }
+    )
+    fitted = fit_mfs_primary_beam_taylor(contributions, primary_beam_limit=limit)
+    np.testing.assert_array_equal(
+        fitted.values.ravel(), [np.nan, np.nan, gains[2], gains[3]]
+    )
 
 
 def test_mfs_primary_beam_taylor_fit_survives_chunk_reduction():

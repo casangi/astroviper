@@ -3,6 +3,9 @@
 import numpy as np
 
 from astroviper.processing_functions import fft
+from astroviper.processing_functions.image_analysis.make_mask import (
+    DEFAULT_PRIMARY_BEAM_LIMIT,
+)
 from astroviper.processing_functions.imaging.config_check.common import (
     makes_channel_images,
     require_boolean,
@@ -87,13 +90,17 @@ def check_driver_workflow(config, *, mode, require_complete=False):
         fft.check_fft_backend(config["fft_backend"])
 
     # --- Primary-beam cutoff ---
-    # The fractional cutoff must be one finite value in the interval [0, 1].
     if "primary_beam_limit" in config:
+        raise ValueError("Set primary_beam_limit in cycle_control_params.")
+    controls = require_mapping(
+        "cycle_control_params", config.get("cycle_control_params", {})
+    )
+    if "primary_beam_limit" in controls:
         from astroviper.processing_functions.imaging.config_check.predicates import (
             check_primary_beam_limit,
         )
 
-        check_primary_beam_limit(config["primary_beam_limit"])
+        check_primary_beam_limit(controls["primary_beam_limit"])
 
     # --- Restoring beam ---
     # A target beam is used only by a restore. A major axis not smaller than
@@ -119,7 +126,7 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     # --- Cutoff of a primary-beam corrected restore to a target ---
     # Below 1e-3 the float32 rounding of the residual divided by the primary
     # beam spreads over the corrected image. The cube restores at its cycle
-    # control cutoff, or at 0.2 for 0, as image_cube_single_field does.
+    # control cutoff for both CLEAN and publication.
     if config.get("restoring_beam") is not None and config.get(
         "restoration_output", "primary_beam_corrected"
     ) in ("primary_beam_corrected", "both"):
@@ -127,17 +134,9 @@ def check_driver_workflow(config, *, mode, require_complete=False):
             check_restoring_beam_primary_beam_limit,
         )
 
-        if mode.imaging_kind == "cube":
-            controls = require_mapping(
-                "cycle_control_params", config.get("cycle_control_params", {})
-            )
-            check_restoring_beam_primary_beam_limit(
-                controls.get("primary_beam_limit", 0.0) or 0.2
-            )
-        else:
-            check_restoring_beam_primary_beam_limit(
-                config.get("primary_beam_limit", 0.2)
-            )
+        check_restoring_beam_primary_beam_limit(
+            controls.get("primary_beam_limit", DEFAULT_PRIMARY_BEAM_LIMIT)
+        )
 
     # ========================================================================
     # 2. Configuration structure and backend settings
@@ -443,15 +442,6 @@ def check_driver_workflow(config, *, mode, require_complete=False):
                 "sidelobes. Give a clean_mask or auto_mask_params that leaves more "
                 "pixels of the primary-beam support outside it than the image has "
                 "outside that support."
-            )
-
-    # --- Shared primary-beam limit ---
-    # A per-cycle copy must not silently override the public application limit.
-    controls = config.get("cycle_control_params", {})
-    if "primary_beam_limit" in config and "primary_beam_limit" in controls:
-        if config["primary_beam_limit"] != controls["primary_beam_limit"]:
-            raise ValueError(
-                "cycle_control_params['primary_beam_limit'] conflicts with the application primary_beam_limit."
             )
 
 

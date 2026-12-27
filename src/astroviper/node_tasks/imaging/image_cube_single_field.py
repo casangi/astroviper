@@ -2,6 +2,9 @@ from astroviper.node_tasks.imaging.task_input import (
     load_task_visibilities,
     make_task_image,
 )
+from astroviper.processing_functions.image_analysis.make_mask import (
+    DEFAULT_PRIMARY_BEAM_LIMIT,
+)
 from astroviper.utils.param_docs import shares_param_docs
 from astroviper.utils.task_records import (
     execution_identity,
@@ -895,12 +898,9 @@ def image_cube_single_field(
           ``threshold_per_cycle`` in the same way. ``0`` disables it. Reserved:
           accepted but not yet implemented.
         - ``primary_beam_limit`` [CASA ``pblimit`` / ``pbmask``] : Primary beam
-          mask cutoff as a fraction of the peak primary beam, in ``[0, 1]``.
-          Pixels where the primary beam is below this fraction are excluded
-          from cleaning. A masking cutoff, distinct from ``threshold``. Cube
-          imaging reads this key (default 0). Continuum imaging instead takes
-          the top-level ``primary_beam_limit`` (default 0.2) and injects it into
-          cycle control so cleaning and PB correction use one cutoff.
+          gain must be finite and strictly above this absolute cutoff in ``[0, 1]``
+          for cleaning and flat-sky output in cube, MFS and MVC imaging. The default
+          is 0.2. Zero admits every finite, positive response.
         - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the
           selected peak flux subtracted from the residual image at each
           deconvolution iteration (``0 < gain <= 1``).
@@ -1142,8 +1142,7 @@ def image_cube_single_field(
         this immediately after the PSF fit, before any model update; standalone
         restoration checks the supplied metadata before convolution. With
         primary-beam correction a restore cutoff below 1e-3 is
-        refused (``primary_beam_limit``; in cube imaging that of
-        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
+        refused (``primary_beam_limit``): in the transform to
         the target, the float32 rounding of the residual divided by the primary
         beam, large near its nulls, would spread over the corrected image. The
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
@@ -1228,9 +1227,8 @@ def image_cube_single_field(
         the bool plane loaded from it
         (:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values
         greater than 0.5) for the layers below. It selects the pixels of every
-        residual plane that the model update cleans: in cube imaging in place
-        of the primary-beam mask of ``primary_beam_limit``, in continuum
-        imaging within it. Asp measures the noise of its significance test
+        residual plane eligible for CLEAN within the primary-beam cutoff in
+        both cube and continuum imaging. Asp measures the noise of its significance test
         (``asp_scale_significance``) outside the pixels it cleans. Without
         ``auto_mask_params``, ``None`` keeps the primary-beam mask.
     auto_mask_params : dict or None, optional
@@ -1613,7 +1611,9 @@ def image_cube_single_field(
     # Masked statistics use the clean MASK when present; a max_iter=0 run has
     # none, so the fallback mask PRIMARY_BEAM > primary_beam_limit (the same
     # valid-sky cutoff the deconvolver would use) applies.
-    primary_beam_limit = cycle_control_params.get("primary_beam_limit", 0.2)
+    primary_beam_limit = cycle_control_params.get(
+        "primary_beam_limit", DEFAULT_PRIMARY_BEAM_LIMIT
+    )
     # With max_iter=0 or max_cycles=0 no model update runs: SKY_MODEL is zero.
     no_model_update = (
         cycle_control_params["max_iter"] == 0 or cycle_control_params["max_cycles"] == 0

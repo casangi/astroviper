@@ -341,8 +341,8 @@ NY, NX = 16, 20
 
 def _dirty_dataset(with_mask=False, seed=0):
     """Two Stokes planes of noise inside the primary beam and strong emission
-    outside it, where the clean mask (the primary beam at or above 0.2 of its
-    peak) ends. Plane 1 lies wholly below the cutoff."""
+    outside it. The clean mask selects finite gains above 0.2. Plane 1 lies
+    wholly below that cutoff."""
     rng = np.random.default_rng(seed)
     dims = ("time", "frequency", "polarization", "l", "m")
     inside = np.zeros((NY, NX), dtype=bool)
@@ -457,7 +457,7 @@ class TestResolveAutoMaxCycles:
             25.0, _sensitivity(), 0.2
         )
         assert limit == controller["max_cycles"] == expected
-        # plane 1 has no pixel at or above the cutoff: left out
+        # Plane 1 has no gain above the cutoff.
         assert controller["max_cycles_auto"] == {(0, 0, 0): expected, (0, 0, 1): None}
         # neither the dataset nor the processing set is modified
         assert "MASK" not in xds
@@ -465,8 +465,7 @@ class TestResolveAutoMaxCycles:
         xr.testing.assert_identical(ps_xdt["ms_0"].to_dataset(), ms_xds)
 
     def test_mask_of_the_residual_group(self):
-        """The mask of the residual group has pixels in plane 1, below the
-        primary beam cutoff: that plane gets a limit as well."""
+        """The supplied mask cannot give a cycle budget to a plane below the cutoff."""
         xds, _ = _dirty_dataset(with_mask=True)
         controller, _ = self._resolve(xds, _weighted_processing_set(xds))
         # P0 is the peak inside that mask: noise only
@@ -474,9 +473,9 @@ class TestResolveAutoMaxCycles:
             axis=(-2, -1)
         )
         assert controller["max_cycles_auto"] == {
-            (0, 0, pol): NOISY_CYCLE_SAFETY
-            * predicted_imaging_cycles(peaks[pol], _sensitivity(), 0.2)
-            for pol in range(2)
+            (0, 0, 0): NOISY_CYCLE_SAFETY
+            * predicted_imaging_cycles(peaks[0], _sensitivity(), 0.2),
+            (0, 0, 1): None,
         }
 
     def test_no_plane_needs_the_weights(self):
@@ -1160,7 +1159,7 @@ class TestTheStopTestIsOnTheFreshResidual:
         last_model = seen["models"][-1]
         beam = img["PRIMARY_BEAM"].values
         supported = (
-            np.isfinite(beam) & (beam > 0) & (beam >= img.attrs["primary_beam_limit"])
+            np.isfinite(beam) & (beam > 0) & (beam > img.attrs["primary_beam_limit"])
         )
         flat_residual = np.full_like(last_residual, np.nan)
         flat_model = np.zeros_like(last_model)
@@ -1258,26 +1257,35 @@ class TestTheRecordOfTheStopTest:
         assert xds.attrs["data_groups"] == data_groups
 
     @pytest.mark.parametrize("primary_beam_limit", [0.0, 0.2])
-    def test_the_mask_is_the_one_make_mask_makes(self, primary_beam_limit):
-        from astroviper.processing_functions.image_analysis.make_mask import (
-            make_mask,
-        )
+    def test_absolute_beam_support_in_a_chunk_without_a_unit_peak(
+        self, primary_beam_limit
+    ):
         from astroviper.processing_functions.imaging.utils.cycle_control import (
             _clean_mask,
         )
 
         xds, _ = _dirty_dataset()
-        xds["PRIMARY_BEAM"].values[0, 0, 0, 0, :4] = (np.nan, 0.0, -0.5, 0.2)
-        mask = _clean_mask(xds, "residual", primary_beam_limit)
-        make_mask(
-            xds,
-            primary_beam_limit=primary_beam_limit,
-            image_data_group_in_name="residual",
-            image_data_group_out_name="residual",
-            overwrite=True,
+        beam = xds["PRIMARY_BEAM"].values
+        beam *= 0.7
+        beam[0, 0, 0, 0, :6] = (np.nan, np.inf, 0.0, -0.5, 0.19, 0.2)
+        expected = np.isfinite(beam) & (beam > 0) & (beam > primary_beam_limit)
+        np.testing.assert_array_equal(
+            _clean_mask(xds, "residual", primary_beam_limit), expected
         )
-        assert mask.dtype == bool
-        np.testing.assert_array_equal(mask, xds["MASK"].values)
+
+    def test_intersection_preserves_floating_mask_values_inside_the_beam(self):
+        from astroviper.processing_functions.imaging.utils.clean_mask import (
+            install_cube_clean_mask,
+        )
+
+        xds, _ = _dirty_dataset(with_mask=True)
+        original = xds.MASK.astype(float) * 0.75
+        xds["MASK"] = original
+        install_cube_clean_mask(xds, "residual", 0.2)
+        np.testing.assert_array_equal(
+            xds.MASK, original.where(xds.PRIMARY_BEAM > 0.2, 0)
+        )
+        assert original.values[0, 0, 1].max() == 0.75
 
     def test_the_mask_of_the_residual_group(self):
         from astroviper.processing_functions.imaging.utils.cycle_control import (
@@ -1287,6 +1295,7 @@ class TestTheRecordOfTheStopTest:
         xds, _ = _dirty_dataset(with_mask=True)
         record = build_residual_imaging_dict(xds, "residual", self.PARAMS)
         residual = xds["SKY_RESIDUAL"].values[0, 0]
-        for pol, key in enumerate((STOKES_I, STOKES_Q)):
-            assert record[key]["peakres"] == [np.abs(residual[pol, 3:8, 4:16]).max()]
-            assert record[key]["masksum"] == [5 * 12]
+        assert record[STOKES_I]["peakres"] == [np.abs(residual[0, 3:8, 4:16]).max()]
+        assert record[STOKES_I]["masksum"] == [5 * 12]
+        assert record[STOKES_Q]["peakres"] == [0.0]
+        assert record[STOKES_Q]["masksum"] == [0]

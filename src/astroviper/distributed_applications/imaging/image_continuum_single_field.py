@@ -2142,7 +2142,6 @@ def image_continuum_single_field(
     cycle_control_params: dict[str, Any],
     gridder: str = "anti_alias",
     deconvolver: str = "hogbom",
-    primary_beam_limit: float = 0.2,
     continuum_mode: str = "mvc",
     mvc_model_update_approximation: str = "local_beam_moments",
     instrument_polarization_basis: str = "linear",
@@ -2413,12 +2412,6 @@ def image_continuum_single_field(
         ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
         Aperture (Zernike) models are not supported: they are not azimuthally
         symmetric and turn on the sky with the parallactic angle.
-    primary_beam_limit : float
-        Primary-beam cutoff in ``[0, 1]``. This single setting controls CLEAN
-        support, MVC channel correction and spectral fitting, and final
-        model-first PB-corrected restoration. Pixels below this limit are
-        excluded from cleaning and blanked with NaN in the corrected product.
-        This corresponds to CASA ``pblimit`` / ``pbmask``.
     instrument_polarization_basis : str
         Correlation (instrument) polarization basis the gridding is performed in:
         ``"linear"`` or ``"circular"``. The residual update grids and degrids the
@@ -2579,12 +2572,9 @@ def image_continuum_single_field(
           ``threshold_per_cycle`` in the same way. ``0`` disables it. Reserved:
           accepted but not yet implemented.
         - ``primary_beam_limit`` [CASA ``pblimit`` / ``pbmask``] : Primary beam
-          mask cutoff as a fraction of the peak primary beam, in ``[0, 1]``.
-          Pixels where the primary beam is below this fraction are excluded
-          from cleaning. A masking cutoff, distinct from ``threshold``. Cube
-          imaging reads this key (default 0). Continuum imaging instead takes
-          the top-level ``primary_beam_limit`` (default 0.2) and injects it into
-          cycle control so cleaning and PB correction use one cutoff.
+          gain must be finite and strictly above this absolute cutoff in ``[0, 1]``
+          for cleaning and flat-sky output in cube, MFS and MVC imaging. The default
+          is 0.2. Zero admits every finite, positive response.
         - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the
           selected peak flux subtracted from the residual image at each
           deconvolution iteration (``0 < gain <= 1``).
@@ -2780,8 +2770,7 @@ def image_continuum_single_field(
         this immediately after the PSF fit, before any model update; standalone
         restoration checks the supplied metadata before convolution. With
         primary-beam correction a restore cutoff below 1e-3 is
-        refused (``primary_beam_limit``; in cube imaging that of
-        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
+        refused (``primary_beam_limit``): in the transform to
         the target, the float32 rounding of the residual divided by the primary
         beam, large near its nulls, would spread over the corrected image. The
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
@@ -2831,9 +2820,8 @@ def image_continuum_single_field(
         the bool plane loaded from it
         (:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values
         greater than 0.5) for the layers below. It selects the pixels of every
-        residual plane that the model update cleans: in cube imaging in place
-        of the primary-beam mask of ``primary_beam_limit``, in continuum
-        imaging within it. Asp measures the noise of its significance test
+        residual plane eligible for CLEAN within the primary-beam cutoff in
+        both cube and continuum imaging. Asp measures the noise of its significance test
         (``asp_scale_significance``) outside the pixels it cleans. Without
         ``auto_mask_params``, ``None`` keeps the primary-beam mask.
     auto_mask_params : dict or None, optional
@@ -3330,7 +3318,6 @@ def image_continuum_single_field(
     input_params["restoring_beam"] = (
         None if restoring_beam is None else [float(value) for value in restoring_beam]
     )
-    input_params["primary_beam_limit"] = float(primary_beam_limit)
     # The options that only this imager reads.
     imager_params = {
         name: value
@@ -3624,7 +3611,6 @@ def image_continuum_single_field(
                 "imager_params": imager_params,
                 "visibility_memory_mode": visibility_memory_mode,
                 "image_store": image_store,
-                "primary_beam_limit": primary_beam_limit,
                 "make_primary_beam_taylor": True,
                 "clean_mask": clean_mask_array,
                 "auto_mask_params": auto_mask_params,
@@ -3858,7 +3844,7 @@ def image_continuum_single_field(
             restore,
             restoration_output,
             input_params["restoring_beam"],
-            primary_beam_limit,
+            cycle_control_params,
             processing_function_threads,
             fft_backend,
             timing_distributed_application,
@@ -4173,7 +4159,7 @@ def _finalize_continuum_image(
     restore,
     restoration_output,
     restoring_beam,
-    primary_beam_limit,
+    cycle_control_params,
     processing_function_threads,
     fft_backend,
     timing,
@@ -4208,7 +4194,7 @@ def _finalize_continuum_image(
         "restore": restore,
         "restoration_output": restoration_output,
         "restoring_beam": restoring_beam,
-        "primary_beam_limit": primary_beam_limit,
+        "cycle_control_params": cycle_control_params,
         "processing_function_threads": processing_function_threads,
         "fft_backend": fft_backend,
         "kernels": kernels,

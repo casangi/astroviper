@@ -36,7 +36,7 @@ def test_beam_division_preserves_pixel_bits(dtype, outside, lazy):
     # Reference expression used by the public finalizer before plane-wise division.
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         ref = xr.where(
-            np.isfinite(beam) & (beam > 0) & (beam >= 0.25), image / beam, outside
+            np.isfinite(beam) & (beam > 0) & (beam > 0.25), image / beam, outside
         ).astype(dtype)
         ref = ref.where(np.isfinite(ref), outside).transpose(*image.dims)
     if lazy:
@@ -137,6 +137,58 @@ def test_finalization_exposes_flat_sky_model_and_principal_residual(mode):
     xr.testing.assert_identical(image, original)
     assert finalize_image_products(out, prepare_sky=PREPARE_SKY[mode]) is out
     assert not any(name in out for name in ("ALPHA", "ALPHA_ERROR", "BETA"))
+
+
+@pytest.mark.parametrize("mode", [None, "mfs", "mvc"], ids=["cube", "mfs", "mvc"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_clean_and_finalized_pixels_use_the_absolute_beam_cutoff(mode, dtype):
+    from astroviper.processing_functions.imaging.model_update.continuum_clean_mask import (
+        continuum_clean_support,
+    )
+    from astroviper.processing_functions.imaging.utils.clean_mask import cube_clean_mask
+
+    image, _, _ = image_case(mode)
+    image = image.astype(dtype)
+    limit = 0.2
+    # 0.19 would pass a peak-relative cutoff (0.2 * 0.8). Test the
+    # boundary and its next representable neighbor independently of that.
+    gains = np.array(
+        [0.19, limit, np.nextafter(dtype(limit), dtype(1.0)), 0.8, 0.0, np.nan],
+        dtype=dtype,
+    )
+    n = len(gains)
+    image.PRIMARY_BEAM.values[...] = 0.8
+    image.PRIMARY_BEAM.values[..., 0, :n] = gains
+    if mode == "mfs":
+        image["PRIMARY_BEAM_TAYLOR"] = xr.zeros_like(image.PRIMARY_BEAM_TAYLOR)
+        image.PRIMARY_BEAM_TAYLOR.values[:, 0] = image.PRIMARY_BEAM.values[:, 0]
+    image.SKY_MODEL.values[...] = 1
+    image.SKY_RESIDUAL.values[...] = 1
+
+    if mode is None:
+        support = cube_clean_mask(image, "residual", limit).values
+    else:
+        support = continuum_clean_support(
+            image, "residual", {"primary_beam_limit": limit}
+        )
+    expected = np.array([False, False, True, True, False, False])
+    assert (support[..., 0, :n] == expected).all()
+    public = finalize_image_products(
+        image,
+        prepare_sky=PREPARE_SKY[mode],
+        primary_beam_limit=limit,
+        deconvolver="mtmfs" if mode else "hogbom",
+    )
+    model = public.SKY_MODEL.values[..., 0, :n]
+    residual = public.SKY_RESIDUAL.values[..., 0, :n]
+    assert (model[..., ~expected] == 0).all()
+    assert np.isnan(residual[..., ~expected]).all()
+    for result in (model, residual):
+        assert np.isfinite(result[..., expected]).all()
+        term_zero = result[:, 0][..., expected]
+        np.testing.assert_allclose(
+            term_zero, np.broadcast_to(1 / gains[expected], term_zero.shape)
+        )
 
 
 @pytest.mark.parametrize("mode", [None, "mfs", "mvc"])

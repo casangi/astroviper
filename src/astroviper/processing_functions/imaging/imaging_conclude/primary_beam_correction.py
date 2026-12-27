@@ -29,7 +29,7 @@ def correct_sky_by_primary_beam(
     clean beam, ``I * B``, exactly. CASA's ``pbcor`` divides the restored
     image instead, ``(M * B + R) / P``, which differs from this wherever the
     primary beam changes across the clean beam. Pixels where the primary beam
-    is below ``primary_beam_limit`` are blanked with NaN (as ``tclean`` and
+    is at or below ``primary_beam_limit`` are blanked with NaN (as ``tclean`` and
     ``impbcor`` blank below ``pblimit``); there the correction amplifies noise
     without bound.
 
@@ -47,7 +47,7 @@ def correct_sky_by_primary_beam(
         sky variable is added and registered on the output data group under
         the ``sky_primary_beam_corrected`` role.
     primary_beam_limit : float, optional
-        Primary beam (power) cutoff below which the corrected image is blanked
+        Primary beam (power) cutoff at or below which the corrected image is blanked
         with NaN, as a fraction of the beam peak.  Default ``0.2`` (the CASA
         ``pblimit`` default).
     image_data_group_in_name : str, optional

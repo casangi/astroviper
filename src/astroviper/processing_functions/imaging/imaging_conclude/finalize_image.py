@@ -30,6 +30,10 @@ def _role(image, group, role):
 def _divide_by_beam(image, beam, limit, outside):
     """Divide into a new image using only one spatial plane of scratch."""
 
+    from astroviper.processing_functions.image_analysis.make_mask import (
+        primary_beam_support,
+    )
+
     def divide_planes(values, beams):
         beams = np.broadcast_to(beams, values.shape)
         divided = np.empty_like(values)
@@ -37,9 +41,7 @@ def _divide_by_beam(image, beam, limit, outside):
             for index in np.ndindex(values.shape[:-2]):
                 response, target = beams[index], divided[index]
                 np.divide(values[index], response, out=target)
-                inside = np.isfinite(response)
-                inside &= response > 0
-                inside &= response >= limit
+                inside = primary_beam_support(response, limit)
                 inside &= np.isfinite(target)
                 np.copyto(target, outside, where=~inside)
         return divided

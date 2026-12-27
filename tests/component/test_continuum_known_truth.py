@@ -173,6 +173,7 @@ def _dirty_continuum_image(
                 "weighting_scope": "local",
             },
             cycle_control_params={
+                "primary_beam_limit": 0.1,
                 "max_iter": 0,
                 "max_cycles": 0,
                 "threshold": 0.0,
@@ -191,7 +192,6 @@ def _dirty_continuum_image(
                     "mvc_model_update_approximation": mvc_model_update_approximation,
                 }
             ),
-            primary_beam_limit=0.1,
             processing_set_data_group_name="base",
             image_data_variables_keep=[
                 "sky_residual",
@@ -394,6 +394,7 @@ def test_channel_psf_runaway_stops_on_refreshed_taylor_zero_residual(
             },
             imaging_weights_params={"weighting": "natural", "weighting_scope": "local"},
             cycle_control_params={
+                "primary_beam_limit": 0.01,
                 "max_iter": 3000,
                 "max_cycles": 12,
                 "threshold": 0.0,
@@ -406,7 +407,6 @@ def test_channel_psf_runaway_stops_on_refreshed_taylor_zero_residual(
             continuum_mode="mvc",
             deconvolver="mtmfs",
             mvc_model_update_approximation="channel_psf",
-            primary_beam_limit=0.01,
             processing_set_data_group_name="base",
             image_data_variables_keep=["sky_residual", "point_spread_function"],
             n_mapping_parallelism={"frequency": 1},

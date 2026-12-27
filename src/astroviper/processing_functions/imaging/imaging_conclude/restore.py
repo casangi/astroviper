@@ -2,6 +2,9 @@ import numpy as np
 import xarray as xr
 
 from astroviper.processing_functions import fft
+from astroviper.processing_functions.image_analysis.make_mask import (
+    primary_beam_support,
+)
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
@@ -355,7 +358,7 @@ def primary_beam_corrected_plane(
     the model is divided by the primary beam where it is a pixel value and
     then convolved with the clean beam, so a model that represents the
     apparent sky ``I P`` gives the true sky convolved with the clean beam,
-    ``I * B``, exactly. Pixels where the primary beam is below
+    ``I * B``, exactly. Pixels where the primary beam is at or below
     ``primary_beam_limit`` are blanked with NaN, and the model is taken as
     zero there before the convolution. Non-finite and non-positive beam
     values are always blanked, including when ``primary_beam_limit`` is zero.
@@ -369,7 +372,7 @@ def primary_beam_corrected_plane(
     primary_beam_plane : numpy.ndarray
         The primary beam power of the plane.
     primary_beam_limit : float
-        Cutoff of the primary beam power below which the plane is blanked.
+        Cutoff of the primary beam power at or below which the plane is blanked.
     model_plane, residual_plane : numpy.ndarray
         Model and residual of the plane.
     kernel_ft : numpy.ndarray, optional
@@ -392,11 +395,7 @@ def primary_beam_corrected_plane(
         The corrected plane, at the dtype of the residual plane (``out`` when
         given).
     """
-    inside = (
-        np.isfinite(primary_beam_plane)
-        & (primary_beam_plane > 0.0)
-        & (primary_beam_plane >= primary_beam_limit)
-    )
+    inside = primary_beam_support(primary_beam_plane, primary_beam_limit)
     if out is None:
         out = np.empty(residual_plane.shape, dtype=residual_plane.dtype)
     # the model divided by the primary beam inside the cutoff, zero outside
@@ -487,7 +486,7 @@ def divide_taylor_polynomials(
 
     ``I_t = (J_t - sum(A_p I_(t-p), p=1..t)) / A_0``.
 
-    Pixels whose zeroth-order beam is non-finite, non-positive, or below
+    Pixels whose zeroth-order beam is non-finite or at or below
     ``limit`` receive ``outside_value`` in every output coefficient. Restored
     residuals use NaN; models use zero so masked model pixels do not
     contaminate the clean-beam FFT.
@@ -562,7 +561,7 @@ def divide_taylor_polynomials(
     beam_values = np.asarray(primary_beam.values)
     intrinsic = np.empty_like(apparent_values)
     beam_zero = beam_values[:, 0]
-    supported = np.isfinite(beam_zero) & (beam_zero > 0.0) & (beam_zero >= float(limit))
+    supported = primary_beam_support(beam_zero, limit)
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         for order in range(apparent.sizes["taylor_term"]):
             coefficient = apparent_values[:, order].copy()
@@ -700,15 +699,6 @@ def _growth_factors(beam, restoring_beam, planes):
     ]
 
 
-def _primary_beam_inside(primary_beam_plane, primary_beam_limit):
-    """Pixels where the primary beam is finite, positive and not below the cutoff."""
-    return (
-        np.isfinite(primary_beam_plane)
-        & (primary_beam_plane > 0.0)
-        & (primary_beam_plane >= primary_beam_limit)
-    )
-
-
 def _restore_plane_to_beam(
     model_plane,
     residual_plane,
@@ -727,7 +717,7 @@ def _restore_plane_to_beam(
     The apparent plane is ``M (*) B_T + R (*) K``: the model convolved with
     the target's clean beam (``kernel_ft``, ``None`` for a zero model) plus
     the residual taken to the target. The corrected plane is ``(M / P) (*)
-    B_T + (R / P) (*) K``, NaN where the primary beam is below
+    B_T + (R / P) (*) K``, NaN where the primary beam is at or below
     ``primary_beam_limit``: the residual, like the model, is divided by the
     primary beam before it is convolved, AstroVIPER's convention
     (:func:`primary_beam_corrected_plane`; CASA's ``pbcor`` divides the
@@ -781,7 +771,7 @@ def _restore_plane_to_beam(
             model_plane,
             primary_beam_plane,
             out=corrected_plane,
-            where=_primary_beam_inside(primary_beam_plane, primary_beam_limit),
+            where=primary_beam_support(primary_beam_plane, primary_beam_limit),
         )
         if kernel_ft is not None and corrected_plane.any():
             corrected_plane[...] = convolve_with_clean_beam(
@@ -792,7 +782,7 @@ def _restore_plane_to_beam(
             residual_plane,
             primary_beam_plane,
             out=quotient,
-            where=_primary_beam_inside(primary_beam_plane, primary_beam_limit),
+            where=primary_beam_support(primary_beam_plane, primary_beam_limit),
         )
         if covariance_pixels.any():
             blank = ~np.isfinite(quotient)
@@ -890,7 +880,7 @@ def restore_image_arrays(
         time, plane, ``l`` and ``m`` sizes, and one polarization or as many.
         Required for a primary-beam-corrected output.
     primary_beam_limit : float, optional
-        Beam cutoff below which corrected pixels are set to NaN.
+        Beam cutoff at or below which corrected pixels are set to NaN.
     output : {"apparent", "primary_beam_corrected", "both"}, optional
         Restored products to calculate.
     consume_model : bool, optional
@@ -1297,15 +1287,14 @@ def restore_image(
         this immediately after the PSF fit, before any model update; standalone
         restoration checks the supplied metadata before convolution. With
         primary-beam correction a restore cutoff below 1e-3 is
-        refused (``primary_beam_limit``; in cube imaging that of
-        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
+        refused (``primary_beam_limit``): in the transform to
         the target, the float32 rounding of the residual divided by the primary
         beam, large near its nulls, would spread over the corrected image. The
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
         ``tclean``'s ``restoringbeam='common'``, see
         :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
     primary_beam_limit : float, optional
-        Primary beam (power) cutoff below which the corrected image is blanked
+        Primary beam (power) cutoff at or below which the corrected image is blanked
         with NaN, as a fraction of the beam peak.  Default ``0.2`` (the CASA
         ``pblimit`` default).
     primary_beam_key : str, optional
@@ -1661,6 +1650,9 @@ def check_continuum_restore_configuration(config, img_xds):
 
     check_deconvolver(deconvolver, mode=CONTINUUM_SINGLE_FIELD)
     config = {**config, "restore": config.get("restore", True)}
+    config["cycle_control_params"] = {
+        "primary_beam_limit": config.pop("primary_beam_limit")
+    }
     if config["continuum_mode"] is None:
         del config["continuum_mode"]
     check_driver_workflow(config, mode=CONTINUUM_SINGLE_FIELD)
@@ -1746,8 +1738,7 @@ def restore_continuum_image(
         this immediately after the PSF fit, before any model update; standalone
         restoration checks the supplied metadata before convolution. With
         primary-beam correction a restore cutoff below 1e-3 is
-        refused (``primary_beam_limit``; in cube imaging that of
-        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
+        refused (``primary_beam_limit``): in the transform to
         the target, the float32 rounding of the residual divided by the primary
         beam, large near its nulls, would spread over the corrected image. The
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For

@@ -3,6 +3,9 @@ import toolviper.utils.logger as logger
 import xarray as xr
 
 from astroviper.processing_functions.image_analysis import image_statistics as imgstats
+from astroviper.processing_functions.image_analysis.make_mask import (
+    DEFAULT_PRIMARY_BEAM_LIMIT,
+)
 from astroviper.processing_functions.imaging.model_update.deconvolvers import (
     aspclean,
     hogbom,
@@ -89,9 +92,8 @@ def validate_deconvolve_params(deconvolve_params, *, input_checked=False):
           controller sets it. Not filled in here; without it the model update
           uses ``threshold``.
         - ``primary_beam_limit`` : float in ``[0, 1]``, primary-beam mask
-          cutoff as a fraction of the peak primary beam (used to build the
-          deconvolution mask, *not* the deconvolver stopping threshold).
-          Default 0.0.
+          cutoff on the channel beam response for cube CLEAN and flat-sky
+          output. Default 0.2.
         - ``clean_box`` : 4-tuple ``(xmin, xmax, ymin, ymax)`` with exclusive
           upper bounds. The x axis follows ``m`` and y follows ``l``; the
           nonempty rectangle must fit the image. Default
@@ -167,7 +169,7 @@ def validate_deconvolve_params(deconvolve_params, *, input_checked=False):
         "gain": 0.1,
         "max_iter": 1000,
         "threshold": 0.0,
-        "primary_beam_limit": 0.0,
+        "primary_beam_limit": DEFAULT_PRIMARY_BEAM_LIMIT,
         "clean_box": (-1, -1, -1, -1),
         "min_psf_fraction": 0.05,
         "max_psf_fraction": 0.8,

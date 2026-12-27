@@ -148,7 +148,8 @@ def _robust_sigma(dirty_image):
     crop = np.s_[0, :, :, EDGE_PIXELS:-EDGE_PIXELS, EDGE_PIXELS:-EDGE_PIXELS]
     apparent = apparent_model_and_residual_for_numerics(dirty_image)
     sky = apparent.SKY_RESIDUAL.values[crop]
-    supported = dirty_image.PRIMARY_BEAM.values[crop] >= PRIMARY_BEAM_LIMIT
+    beam = dirty_image.PRIMARY_BEAM.values[crop]
+    supported = np.isfinite(beam) & (beam > PRIMARY_BEAM_LIMIT)
     assert supported.any(axis=(-2, -1)).all()
     assert np.isfinite(sky[supported]).all()
     sky = np.where(supported, sky, np.nan)

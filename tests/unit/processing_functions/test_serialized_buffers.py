@@ -359,11 +359,7 @@ def test_process_workflows_match_after_forced_spilling(tmp_path, mode):
                     else image.COMMON_PRIMARY_BEAM.isel(frequency=0, drop=True)
                 )
                 supported = (
-                    (
-                        np.isfinite(beam)
-                        & (beam > 0)
-                        & (beam >= image.attrs["primary_beam_limit"])
-                    )
+                    (np.isfinite(beam) & (beam > image.attrs["primary_beam_limit"]))
                     .broadcast_like(image.SKY_RESIDUAL)
                     .values
                 )

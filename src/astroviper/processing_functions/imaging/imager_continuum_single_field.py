@@ -2,6 +2,9 @@
 
 import numpy as np
 
+from astroviper.processing_functions.image_analysis.make_mask import (
+    DEFAULT_PRIMARY_BEAM_LIMIT,
+)
 from astroviper.processing_functions.imaging.imager_continuum_base import (
     ImagerContinuum,
 )
@@ -486,7 +489,9 @@ class ImagerContinuumSingleField(ImagerContinuum):
         if input_params.get("make_primary_beam_taylor", False):
             restoration_xds = fit_mfs_primary_beam_taylor(
                 input_data["image"],
-                primary_beam_limit=input_params.get("primary_beam_limit", 0.2),
+                primary_beam_limit=input_params.get("cycle_control_params", {}).get(
+                    "primary_beam_limit", DEFAULT_PRIMARY_BEAM_LIMIT
+                ),
             ).to_dataset()
         return restoration_xds
 

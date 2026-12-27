@@ -22,7 +22,6 @@
             "type": ["str"],
             "allowed": ["hogbom", "asp", "mtmfs"]
         },
-        "primary_beam_limit": {"type": "float"},
         "continuum_mode": {
             "type": ["str"],
             "allowed": ["mfs", "mvc"]

@@ -2,6 +2,9 @@
 
 from abc import abstractmethod
 
+from astroviper.processing_functions.image_analysis.make_mask import (
+    DEFAULT_PRIMARY_BEAM_LIMIT,
+)
 from astroviper.processing_functions.imaging.imager_base import Imager
 from astroviper.utils.param_docs import shares_param_docs
 
@@ -290,7 +293,7 @@ class ImagerCube(Imager):
     def auto_mask(
         img_xds,
         auto_mask_params,
-        primary_beam_limit=0.0,
+        primary_beam_limit=DEFAULT_PRIMARY_BEAM_LIMIT,
         planes_stopped=None,
         threshold_reached=None,
         processing_function_threads=1,

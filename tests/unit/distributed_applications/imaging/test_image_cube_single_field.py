@@ -273,7 +273,7 @@ def _assert_restored_without_model_update(img, chan):
     residual = img.SKY_RESIDUAL.values[:, chan]
     primary_beam = img.PRIMARY_BEAM.values[:, chan]
     corrected = img.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values[:, chan]
-    inside = primary_beam >= 0.2
+    inside = primary_beam > 0.2
     assert (img.SKY_MODEL.values[:, chan] == 0).all()
     np.testing.assert_allclose(
         img.SKY_RESTORED.values[:, chan], residual * primary_beam, equal_nan=True
@@ -937,6 +937,7 @@ def _image_first_round(
     offset=SECOND_WINDOW_OFFSET,
     n_tasks=3,
     freq_delta=0.4e9,
+    primary_beam_limit=0.2,
     **kwargs,
 ):
     """The dirty cube of the point source in two spectral windows of
@@ -964,6 +965,7 @@ def _image_first_round(
         instrument_polarization_basis="circular",
         imaging_weights_params={"weighting": "natural"},
         cycle_control_params={
+            "primary_beam_limit": primary_beam_limit,
             "max_iter": 0,
             "max_cycles": 0,
             "threshold": 0.0,
@@ -972,7 +974,6 @@ def _image_first_round(
             "max_iter_per_cycle": -1,
             "min_psf_fraction": 0.05,
             "max_psf_fraction": 0.8,
-            "primary_beam_limit": 0.2,
         },
         image_data_variables_keep=["sky_residual", "primary_beam"],
         processing_set_data_group_name="base",
@@ -1001,23 +1002,24 @@ def test_find_continuum_first_round(
     monkeypatch.setattr(
         find_continuum_node_tasks, "FIRST_ROUND_WINDOWS_IN_MEMORY", windows_in_memory
     )
-    result = _image_first_round(tmp_path)
+    limit = 0.15
+    result = _image_first_round(tmp_path, primary_beam_limit=limit)
 
     _assert_imaged(result)
     image_store = str(tmp_path / "cube.img.zarr")
     store = str(tmp_path / "cube_find_continuum_first_round.zarr")
     assert result["find_continuum_first_round"] == {
         "store": store,
-        "primary_beam_limit": 0.2,
+        "primary_beam_limit": limit,
         "complete": True,
         "moments_complete": [True, True],
     }
     for index, window in enumerate(WINDOW_RANGES):
         assert validate_find_continuum_first_round(
-            store, image_store, 0.2, window
+            store, image_store, limit, window
         ) == FirstRoundStoreInputs(store, index, True, "image_cube_single_field")
     with pytest.raises(ValueError, match=r"holds channels .* not \[2, 5\)"):
-        validate_find_continuum_first_round(store, image_store, 0.2, [2, 5])
+        validate_find_continuum_first_round(store, image_store, limit, [2, 5])
     assert not find_continuum_node_tasks._FIRST_ROUND_MOMENTS
     assert not os.path.exists(find_continuum_first_round_partials_path(store))
 
@@ -1065,7 +1067,7 @@ def test_find_continuum_first_round(
     flat_sky = sky
     sky = flat_sky * beam
     assert not np.allclose(flat_sky, sky, equal_nan=True)
-    limit_mask, spectrum_mask = primary_beam_masks(beam, 0.2)
+    limit_mask, spectrum_mask = primary_beam_masks(beam, limit)
     assert not limit_mask.all() and spectrum_mask.any()
     assert (spectrum_mask != limit_mask).any()
 

@@ -83,7 +83,7 @@ def test_exact_for_a_point_source():
     primary_beam = img_xds["PRIMARY_BEAM"].values
     return_df = correct_sky_by_primary_beam(img_xds)
     corrected = img_xds["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"].values
-    inside = primary_beam >= 0.2
+    inside = primary_beam > 0.2
     # the true sky (flux / P at the source) convolved with the clean beam
     reference = _add_model_and_residual(
         _make_restored_image(), flux=2.0 / primary_beam[0, 0, 0, 20, 8]
@@ -109,7 +109,7 @@ def test_residual_is_divided_by_the_primary_beam():
     primary_beam = img_xds["PRIMARY_BEAM"].values
     correct_sky_by_primary_beam(img_xds)
     corrected = img_xds["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"].values
-    inside = primary_beam >= 0.2
+    inside = primary_beam > 0.2
     np.testing.assert_array_equal(corrected[inside], 0.5 / primary_beam[inside])
     assert np.isnan(corrected[~inside]).all()
 
@@ -121,7 +121,7 @@ def test_limit_and_dtype():
     assert corrected.dtype == np.float32
     primary_beam = img_xds["PRIMARY_BEAM"].values
     assert np.isnan(corrected.values[primary_beam < 0.5]).all()
-    assert np.isfinite(corrected.values[primary_beam >= 0.5]).all()
+    assert np.isfinite(corrected.values[primary_beam > 0.5]).all()
 
 
 def test_requires_primary_beam_model_and_beam_fit():

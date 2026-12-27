@@ -12,6 +12,9 @@ import zarr
 from numcodecs import Blosc
 
 import astroviper.node_tasks as node_tasks
+from astroviper.processing_functions.image_analysis.make_mask import (
+    DEFAULT_PRIMARY_BEAM_LIMIT,
+)
 from astroviper.utils.param_docs import shares_param_docs
 
 # toolviper reads the parameter-check schemas of this module's functions from
@@ -137,9 +140,9 @@ def _apply_parameters_file(function):
         arguments = signature.bind_partial(*args, **kwargs).arguments
         if arguments.get("parameters_file") is None:
             return function(*args, **kwargs)
-        return function(
-            **{**read_parameters_file(arguments["parameters_file"]), **arguments}
-        )
+        merged = {**read_parameters_file(arguments["parameters_file"]), **arguments}
+        signature.bind_partial(**merged)
+        return function(**merged)
 
     return wrapper
 
@@ -349,12 +352,9 @@ def image_cube_single_field(
           ``threshold_per_cycle`` in the same way. ``0`` disables it. Reserved:
           accepted but not yet implemented.
         - ``primary_beam_limit`` [CASA ``pblimit`` / ``pbmask``] : Primary beam
-          mask cutoff as a fraction of the peak primary beam, in ``[0, 1]``.
-          Pixels where the primary beam is below this fraction are excluded
-          from cleaning. A masking cutoff, distinct from ``threshold``. Cube
-          imaging reads this key (default 0). Continuum imaging instead takes
-          the top-level ``primary_beam_limit`` (default 0.2) and injects it into
-          cycle control so cleaning and PB correction use one cutoff.
+          gain must be finite and strictly above this absolute cutoff in ``[0, 1]``
+          for cleaning and flat-sky output in cube, MFS and MVC imaging. The default
+          is 0.2. Zero admits every finite, positive response.
         - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the
           selected peak flux subtracted from the residual image at each
           deconvolution iteration (``0 < gain <= 1``).
@@ -656,8 +656,7 @@ def image_cube_single_field(
         this immediately after the PSF fit, before any model update; standalone
         restoration checks the supplied metadata before convolution. With
         primary-beam correction a restore cutoff below 1e-3 is
-        refused (``primary_beam_limit``; in cube imaging that of
-        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
+        refused (``primary_beam_limit``): in the transform to
         the target, the float32 rounding of the residual divided by the primary
         beam, large near its nulls, would spread over the corrected image. The
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
@@ -742,9 +741,8 @@ def image_cube_single_field(
         the bool plane loaded from it
         (:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values
         greater than 0.5) for the layers below. It selects the pixels of every
-        residual plane that the model update cleans: in cube imaging in place
-        of the primary-beam mask of ``primary_beam_limit``, in continuum
-        imaging within it. Asp measures the noise of its significance test
+        residual plane eligible for CLEAN within the primary-beam cutoff in
+        both cube and continuum imaging. Asp measures the noise of its significance test
         (``asp_scale_significance``) outside the pixels it cleans. Without
         ``auto_mask_params``, ``None`` keeps the primary-beam mask.
     auto_mask_params : dict or None, optional
@@ -929,9 +927,7 @@ def image_cube_single_field(
         chunk is written, into a store next to the image store
         (``cube.img.zarr`` gives ``cube_find_continuum_first_round.zarr``,
         store version 3): per channel the primary-beam limit mask at the
-        ``primary_beam_limit`` of ``cycle_control_params`` (0.2,
-        findContinuum's default, when the key is absent, although cube
-        imaging then cleans to a limit of 0) and the spectrum mask above
+        cycle-control ``primary_beam_limit`` (default 0.2) and the spectrum mask above
         0.21 inside it, their tile occupancy, the count, minimum and maximum
         of the finite residual and the count and minimum of the finite
         primary beam inside the limit, and with the Dask backend the
@@ -1045,8 +1041,8 @@ def image_cube_single_field(
         * ``"find_continuum_first_round"`` (with
           ``find_continuum_first_round=True``) is ``{"store",
           "primary_beam_limit", "complete", "moments_complete"}``: the path of
-          the first-round store, the ``primary_beam_limit`` of
-          ``cycle_control_params`` (0.2 when the key is absent), ``True``, and
+          the first-round store, the cycle-control
+          ``primary_beam_limit`` (default 0.2), ``True``, and
           per spectral window whether its moments are in the store (every
           channel added exactly once, every slot saved and merged; never with
           MPI); ``None`` when a chunk or its first round could not be
@@ -1419,7 +1415,7 @@ def image_cube_single_field(
         first_round_params = create_find_continuum_first_round(
             image_store,
             img_xds,
-            cycle_control_params.get("primary_beam_limit", 0.2),
+            cycle_control_params.get("primary_beam_limit", DEFAULT_PRIMARY_BEAM_LIMIT),
             compute_backend,
         )
     timing_distributed_application["T_create_empty_data_variables"] = (

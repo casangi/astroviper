@@ -71,7 +71,7 @@ weighting. The cube Dask graph visualization and cube MPI setup remain supported
 uses it to determine the phase centre; the standard cube and continuum drivers
 reserve it for future field selection. Input must already be single-field.
 `mpi_cluster_setup` is retained on all drivers and ignored outside the cube MPI
-backend. `primary_beam_limit` accepts the inclusive interval `[0.0, 1.0]`.
+backend. `cycle_control_params["primary_beam_limit"]` accepts the inclusive interval `[0.0, 1.0]`.
 
 Cube and continuum restoration use the same `restoration_output` selector:
 
@@ -106,9 +106,8 @@ correction a target needs a restore cutoff of at least `1e-3`: the restore
 divides the residual by the primary beam before taking it to the target, and
 below that cutoff the float32 rounding of the large quotients near the nulls
 of the primary beam spreads over the corrected image. The cutoff is
-`primary_beam_limit` for continuum imaging and direct restore calls; cube
-imaging restores at `cycle_control_params['primary_beam_limit']`, or at 0.2
-for 0.
+`cycle_control_params["primary_beam_limit"]` in cube, MFS and MVC imaging.
+It defaults to 0.2 and applies to both CLEAN and flat-sky output. An explicit zero keeps every finite positive response.
 `beam_fit_params_sky_restored` can be kept only with `restore=True`. Whether
 the target contains a plane's PSF beam, and whether that plane has a PSF fit,
 is known only after the PSF fit. Cube planes with zero UV sampling weight

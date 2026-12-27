@@ -94,7 +94,6 @@ def _run(
             deconvolver="mtmfs",
             continuum_mode=continuum_mode,
             restore=True,
-            primary_beam_limit=0.2,
             clean_mask=str(mask_path),
             scan_intents=["OBSERVE_TARGET#ON_SOURCE"],
             processing_set_data_group_name="base",
@@ -317,7 +316,7 @@ def test_continuum_configuration_cache_and_reduction_regression(
     )
     np.testing.assert_array_equal(
         np.isfinite(corrected),
-        (np.isfinite(correction_beam) & (correction_beam >= 0.2)).expand_dims(
+        (np.isfinite(correction_beam) & (correction_beam > 0.2)).expand_dims(
             frequency_polynomial=actual.frequency_polynomial, axis=1
         ),
     )

@@ -45,11 +45,11 @@ def _build_img_xds(shape=(1, 1, 1, 64, 64), pb_var="PRIMARY_BEAM", mask_var=None
 
 
 def test_make_mask_threshold_only():
-    """combine_mask=False produces (primary_beam >= primary_beam_limit * peak)."""
+    """combine_mask=False produces (primary_beam > primary_beam_limit)."""
     img_xds = _build_img_xds()
     primary_beam_limit = 0.1
     pb = img_xds["PRIMARY_BEAM"].values
-    expected = (pb >= primary_beam_limit * np.nanmax(pb)).astype(bool)
+    expected = (pb > primary_beam_limit).astype(bool)
 
     result = make_mask(img_xds, primary_beam_limit=primary_beam_limit)
 
@@ -116,7 +116,7 @@ def test_make_mask_combine_with_existing_mask():
     primary_beam_limit = 0.9
     pb = img_xds["PRIMARY_BEAM"].values
     existing = img_xds["MASK_IN"].values
-    expected = np.logical_or(existing, pb >= primary_beam_limit * np.nanmax(pb))
+    expected = np.logical_or(existing, pb > primary_beam_limit)
 
     make_mask(img_xds, primary_beam_limit=primary_beam_limit, combine_mask=True)
 
@@ -137,7 +137,7 @@ def test_make_mask_overwrite_true_replaces_existing_mask_var():
     img_xds = _build_img_xds(mask_var="MASK")
     primary_beam_limit = 0.1
     pb = img_xds["PRIMARY_BEAM"].values
-    expected = (pb >= primary_beam_limit * np.nanmax(pb)).astype(bool)
+    expected = (pb > primary_beam_limit).astype(bool)
 
     make_mask(img_xds, primary_beam_limit=primary_beam_limit, overwrite=True)
 
@@ -154,13 +154,12 @@ def test_make_mask_missing_input_data_group_raises():
 
 
 def test_make_mask_handles_nan_in_primary_beam():
-    """NaNs in the primary beam do not break the cutoff (nanmax is used)."""
+    """An invalid beam pixel is excluded without changing support elsewhere."""
     img_xds = _build_img_xds()
-    # Inject a NaN into the primary beam — np.nanmax must ignore it.
     img_xds["PRIMARY_BEAM"].values[0, 0, 0, 0, 0] = np.nan
     primary_beam_limit = 0.1
     pb = img_xds["PRIMARY_BEAM"].values
-    expected = (pb >= primary_beam_limit * np.nanmax(pb)).astype(bool)
+    expected = (pb > primary_beam_limit).astype(bool)
 
     make_mask(img_xds, primary_beam_limit=primary_beam_limit)
 

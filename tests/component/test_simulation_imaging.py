@@ -126,7 +126,7 @@ def apparent_residual(img):
     """Select the published beam support before measuring apparent flux or noise."""
     beam = img.PRIMARY_BEAM.values[0]
     assert img.attrs["public_image_convention"] == "flat_sky"
-    support = beam >= PRIMARY_BEAM_LIMIT
+    support = np.isfinite(beam) & (beam > PRIMARY_BEAM_LIMIT)
     public = img.SKY_RESIDUAL.values[0]
     np.testing.assert_array_equal(np.isfinite(public), support)
     assert np.isnan(public[~support]).all()

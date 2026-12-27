@@ -135,9 +135,8 @@ def _image(ps_store, image_store, imager, deconvolver, single_precision_image):
                 "weighting": "natural",
                 "weighting_scope": "local",
             },
-            cycle_control_params=CONTROLS,
+            cycle_control_params={**CONTROLS, "primary_beam_limit": PRIMARY_BEAM_LIMIT},
             continuum_mode="mfs",
-            primary_beam_limit=PRIMARY_BEAM_LIMIT,
             **arguments,
         )
 
