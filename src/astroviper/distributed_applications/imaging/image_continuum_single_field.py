@@ -3457,7 +3457,9 @@ def image_continuum_single_field(
         measure at each pixel; a term above it is NaN in the restored images. Q and U refer
         to north at each pixel. During the imaging cycles they refer to the axis ``m`` of
         the image, which is north at its centre: so do the thresholds, the automatic masks
-        and the record of the cycles in these two planes. The attributes
+        and the record of the cycles in these two planes. An image of I and V alone, or of I
+        and Q, takes the other two as zero: what the beams leak from them stays in it, for
+        sources with 12 % linear polarization 1.6e-3 of the brightest one. The attributes
         ``measurement_equation`` and ``taylor_terms`` of the image tell what the images are,
         how far the beams were used, and what was assumed.
         The visibilities must be corrected for the parallactic angle of each antenna at the
