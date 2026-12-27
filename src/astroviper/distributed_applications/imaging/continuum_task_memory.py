@@ -427,7 +427,12 @@ def _gridding_bytes(config, image_shape, n_uv, n_correlations):
         uv_plane = itemsize * math.prod(int(n) for n in n_uv)
         return n_correlations * (uv_plane + of_image), uv_plane + of_psf
 
-    def beside(n_image, dtype):
+    # What it holds beside the images of the correlations, and beside that of the function.
+    beside = []
+    for n_image, dtype in (
+        (n_correlations, np.complex64 if is_single else np.complex128),
+        (1, np.float32 if is_single else np.float64),
+    ):
         n_bytes, _ = gridder_bytes(
             "w_projection",
             (1, 1, n_image, *image_shape),
@@ -439,13 +444,8 @@ def _gridding_bytes(config, image_shape, n_uv, n_correlations):
             kernels=config["kernels"],
         )
         # These have what each task has beside its images, too.
-        return n_bytes - _TASK_BYTES
-
-    of_correlations = beside(n_correlations, np.complex64 if is_single else complex)
-    return (
-        n_correlations * itemsize * pixels + of_correlations,
-        of_psf + beside(1, np.float32 if is_single else float),
-    )
+        beside.append(n_bytes - _TASK_BYTES)
+    return n_correlations * itemsize * pixels + beside[0], of_psf + beside[1]
 
 
 def _region_bytes(img_xds, config):
