@@ -242,8 +242,8 @@ def _image(store, threads=1, true_model=False, single_precision=False):
             ps_xdt, image_params, threads, model_uv_xds, single_precision
         )
         out["residual"] = img_xds["SKY_RESIDUAL"].values[0].copy()
-        out["model_visibilities"] = ms_xdt["VISIBILITY_MODEL"].values.copy()
-        out["residual_visibilities"] = ms_xdt["VISIBILITY_RESIDUAL"].values.copy()
+        out["model_visibilities"] = ms_xdt["VISIBILITY_CYCLE_MODEL"].values.copy()
+        out["residual_visibilities"] = ms_xdt["VISIBILITY_CYCLE_RESIDUAL"].values.copy()
     return out
 
 

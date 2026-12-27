@@ -81,8 +81,9 @@ def image_cube_mosaic(
     ps_xdt : xarray.DataTree
         Visibility data for this chunk, with the sub-datasets ``antenna_xds`` and
         ``observation_geometry_xds``. Changed in place: each Measurement Set gets the
-        data groups ``tangent_plane`` and, after a model update, ``model`` and
-        ``residual``. Weights that are not positive become NaN.
+        data groups ``tangent_plane`` and, after a model update, ``cycle_residual`` with
+        the residual visibilities of the last residual update. The model visibilities
+        are not kept. Weights that are not positive become NaN.
     img_xds : xarray.Dataset
         Empty image dataset for this chunk. Changed in place: it ends with the
         final residual image, sky model, PSF and primary beam (in the Stokes

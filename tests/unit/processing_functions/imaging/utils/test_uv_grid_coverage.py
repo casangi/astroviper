@@ -21,6 +21,7 @@ from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
     uv_grid_of_image,
     uv_grid_of_task,
     wavelengths_on_uv_grid,
+    weight_of_samples,
 )
 
 ARCSEC = np.pi / (180 * 3600)
@@ -219,3 +220,23 @@ def test_counts_of_a_node_task(totals):
         uv_grid["uv_max"], np.abs(uvw).max() * FREQUENCY[1] / SPEED_OF_LIGHT, rtol=1e-12
     )
     assert uv_grid_of_task(params, None, "direct_fourier_transform", totals) is None
+
+
+def test_weight_of_samples():
+    """The sum over the correlations of a sample, without the samples that have a flag or no
+    weight in one of them. The data are read in several blocks."""
+    rng = np.random.default_rng(1)
+    dims = ("time", "baseline_id", "frequency", "polarization")
+    weight = rng.choice([1.5, 2.0, 4.0, 0.0, -1.0, np.nan, np.inf], (4, 50_000, 2, 2))
+    weight, flag = weight.astype(np.float32), rng.random(weight.shape) < 0.1
+    ms_xds = xr.Dataset(
+        {"WEIGHT": (dims, weight), "FLAG": (dims, flag)},
+        attrs={"data_groups": {"base": {"weight": "WEIGHT", "flag": "FLAG"}}},
+    )
+    with np.errstate(invalid="ignore"):
+        is_used = ((weight > 0) & ~flag).all(axis=-1, keepdims=True)
+    expected = np.where(is_used & np.isfinite(weight), weight, 0.0)
+    result = weight_of_samples(ms_xds, "base")
+    assert result.dtype == np.float32 and result.shape == (4, 50_000, 2, 1)
+    np.testing.assert_array_equal(result, expected.sum(axis=-1, keepdims=True))
+    assert 0 < np.count_nonzero(result) < result.size

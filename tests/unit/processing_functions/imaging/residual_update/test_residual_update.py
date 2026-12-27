@@ -48,20 +48,20 @@ from tests.unit.processing_functions.imaging.degrid_test_datasets import (
     build_datasets as _build_degrid_datasets,
 )
 
-# Variables of the two conventional MSv4 groups (as written by the converter).
+# Variables of the three MSv4 groups of the converter, and of one with the name of a result.
 MS_DATA_GROUPS = {
-    "base": {
-        "correlated_data": "VISIBILITY",
+    name: {
+        "correlated_data": correlated_data,
         "flag": "FLAG",
         "weight": "WEIGHT",
         "uvw": "UVW",
-    },
-    "corrected": {
-        "correlated_data": "VISIBILITY_CORRECTED",
-        "flag": "FLAG",
-        "weight": "WEIGHT",
-        "uvw": "UVW",
-    },
+    }
+    for name, correlated_data in {
+        "base": "VISIBILITY",
+        "corrected": "VISIBILITY_CORRECTED",
+        "model": "VISIBILITY_MODEL",
+        "residual": "VISIBILITY_RESIDUAL",
+    }.items()
 }
 
 FREQUENCY = 1.4e9
@@ -158,7 +158,7 @@ def _add_point_source_model(img_xds, flux=1.0):
     return img_xds
 
 
-@pytest.mark.parametrize("data_group_name", ["base", "corrected"])
+@pytest.mark.parametrize("data_group_name", MS_DATA_GROUPS)
 def test_residual_update_with_model_uses_the_imaged_data_group(data_group_name):
     """A cycle with a sky model degrids against the imaged group, not ``base``.
 
@@ -206,19 +206,23 @@ def test_residual_update_with_model_uses_the_imaged_data_group(data_group_name):
     ms_xdt = ps_xdt["ms_0"]
     imaged_group = MS_DATA_GROUPS[data_group_name]
     ms_data_groups = ms_xdt.attrs["data_groups"]
-    # The model and residual groups inherit the imaged group's roles.
+    # The residual group inherits the imaged group's roles. The model visibilities
+    # do not stay in the memory.
     for role in ("flag", "weight", "uvw"):
-        assert ms_data_groups["model"][role] == imaged_group[role]
-        assert ms_data_groups["residual"][role] == imaged_group[role]
-    assert ms_data_groups["model"]["correlated_data"] == "VISIBILITY_MODEL"
-    assert ms_data_groups["residual"]["correlated_data"] == "VISIBILITY_RESIDUAL"
+        assert ms_data_groups["cycle_residual"][role] == imaged_group[role]
+    assert set(ms_data_groups) == {data_group_name, "cycle_residual"}
+    assert "VISIBILITY_CYCLE_MODEL" not in ms_xdt
+    observed = imaged_group["correlated_data"]
+    assert ms_data_groups[data_group_name]["correlated_data"] == observed
+    np.testing.assert_array_equal(
+        ms_xdt[observed],
+        _point_source_processing_set(data_group_name)["ms_0"][observed],
+    )
 
     # Degridding the true source predicts the observed visibilities, so the
     # residual visibilities and the residual image are (close to) zero.
-    observed = ms_xdt[imaged_group["correlated_data"]].values
-    np.testing.assert_allclose(
-        ms_xdt["VISIBILITY_MODEL"].values, observed, rtol=0, atol=1e-2
-    )
+    residual = ms_xdt.VISIBILITY_CYCLE_RESIDUAL.values
+    np.testing.assert_allclose(residual, 0.0, rtol=0, atol=1e-2)
     residual_peak = float(np.abs(img_xds["SKY_RESIDUAL"]).max())
     assert residual_peak < 1e-2 * dirty_peak
 
@@ -690,7 +694,7 @@ def test_residual_of_the_true_model_is_the_degrid_error(gridding_kernel_params, 
     ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=True, **common
     )
-    residual = ps_xdt["ms_0"]["VISIBILITY_RESIDUAL"].values[0, :, 0, 0]
+    residual = ps_xdt["ms_0"]["VISIBILITY_CYCLE_RESIDUAL"].values[0, :, 0, 0]
     kernel = make_gridding_kernel(gridding_kernel_params, 1.2)
     expected = _degrid_error(kernel, offset[0] / n_uv, offset[1] / n_uv)
     np.testing.assert_allclose(

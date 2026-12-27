@@ -144,7 +144,7 @@ def predict_sky_model_visibilities(
     ----------
     ps_xdt : xarray.DataTree or dict
         Measurement Sets ``{name: node}`` with ``antenna_xds``. Changed in place: each
-        gets ``VISIBILITY_MODEL``, in the data group ``"model"``.
+        gets ``VISIBILITY_CYCLE_MODEL``, in the data group ``"cycle_model"``.
     img_xds : xarray.Dataset
         Image in Stokes parameters with one time. Changed in place: the model is taken
         out of it, and it is turned to the correlations. The model becomes 0 where the
@@ -179,7 +179,7 @@ def predict_sky_model_visibilities(
         Correlation basis of the visibilities: ``"linear"`` or ``"circular"``.
     processing_function_threads : int, optional
     complex_dtype : numpy.dtype, optional
-        Type of ``VISIBILITY_MODEL``, ``complex64`` or ``complex128``. The direct sum has
+        Type of the visibilities, ``complex64`` or ``complex128``. The direct sum has
         double precision, except for ``complex64`` with ``vis=fast`` or ``vis=gpu``: there
         a source of 1 Jy has an error below 1e-6 Jy, within the limits that
         :func:`~astroviper.processing_functions.visibility_prediction.point_source_visibilities.add_point_source_visibilities`
@@ -298,7 +298,9 @@ def predict_sky_model_visibilities(
     start_sum = time.time()
     for ms_xdt in ps_xdt.values():
         # The visibilities of the last model are freed before the new ones are made.
-        ms_xdt.dataset = ms_xdt.dataset.drop_vars("VISIBILITY_MODEL", errors="ignore")
+        ms_xdt.dataset = ms_xdt.dataset.drop_vars(
+            "VISIBILITY_CYCLE_MODEL", errors="ignore"
+        )
     visibilities = {}
     for ms_name, of_ms in data.items():
         shape = [ps_xdt[ms_name].sizes[dim] for dim in VISIBILITY_DIMS]
@@ -323,21 +325,22 @@ def predict_sky_model_visibilities(
         measured, timing_of_degridder = degridder.add_pixels(visibilities, gridded)
         timing.update(timing_of_degridder)
         _record_error(setup_products, degridder, measured, sky_model, img_xds)
+        degridder.release()
 
     for ms_name, ms_xdt in ps_xdt.items():
         _, data_group_out = create_data_groups_in_and_out(
             ms_xdt,
             data_group_in_name=ms_data_group_in_name,
-            data_group_out_name="model",
-            data_group_out_modified={"correlated_data": "VISIBILITY_MODEL"},
+            data_group_out_name="cycle_model",
+            data_group_out_modified={"correlated_data": "VISIBILITY_CYCLE_MODEL"},
             overwrite=True,
         )
-        ms_xdt["VISIBILITY_MODEL"] = xr.DataArray(
+        ms_xdt["VISIBILITY_CYCLE_MODEL"] = xr.DataArray(
             visibilities[ms_name], dims=VISIBILITY_DIMS
         )
         modify_data_groups_xds(
             ms_xdt,
-            data_group_out_name="model",
+            data_group_out_name="cycle_model",
             data_group_out=data_group_out,
             description="Predicted the sky model through the beams of the antennas.",
         )

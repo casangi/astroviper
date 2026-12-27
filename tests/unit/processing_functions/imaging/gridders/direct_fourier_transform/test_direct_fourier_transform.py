@@ -219,8 +219,7 @@ def _image(
         )
         out["residual"] = img_xds["SKY_RESIDUAL"].values[0, 0].copy()
         ms_xdt = next(iter(ps_xdt.values()))
-        out["model_visibilities"] = ms_xdt["VISIBILITY_MODEL"].values.copy()
-        out["residual_visibilities"] = ms_xdt["VISIBILITY_RESIDUAL"].values.copy()
+        out["residual_visibilities"] = ms_xdt["VISIBILITY_CYCLE_RESIDUAL"].values.copy()
         out["visibilities"] = ms_xdt["VISIBILITY"].values.copy()
     out["img_xds"] = img_xds
     return out
@@ -312,7 +311,7 @@ def test_deterministic_across_runs_and_thread_counts(simulated):
         _image(store, "small_100GHz", DFT, pixel=pixel, threads=t) for t in (1, 1, 3, 0)
     ]
     for run in runs[1:]:
-        for name in ("dirty", "psf", "residual", "model_visibilities"):
+        for name in ("dirty", "psf", "residual", "residual_visibilities"):
             np.testing.assert_array_equal(run[name], runs[0][name])
 
 
@@ -323,8 +322,12 @@ def test_single_precision_image(simulated):
     assert single["dirty"].dtype == np.float32 and single["psf"].dtype == np.float32
     np.testing.assert_allclose(single["dirty"], double["dirty"], rtol=0, atol=1e-6)
     np.testing.assert_allclose(single["psf"], double["psf"], rtol=0, atol=1e-6)
-    # the model visibilities stay double precision
-    assert single["model_visibilities"].dtype == np.complex128
+    # The model visibilities stay in double precision: what they leave of the data is the
+    # rounding of the four fluxes, the same for all baselines.
+    left = np.abs(single["residual_visibilities"])
+    assert (
+        np.ptp(left, axis=(0, 1, 2)).max() < 1e-9 * np.abs(single["visibilities"]).max()
+    )
 
 
 def test_flagged_samples_and_the_normalization(simulated):
@@ -456,10 +459,10 @@ def test_the_prediction_into_an_existing_output_is_subtracted(model_group):
     make_visibility_model_single_field(
         ps_xdt, img_xds, None, gridder="direct_fourier_transform"
     )
-    calculate_residual_visibilities(ps_xdt, ms_data_group_in_observed="base")
+    calculate_residual_visibilities(ps_xdt, ms_data_group_in_model="model")
     # a model pixel at the phase centre predicts its flux on every baseline
     np.testing.assert_allclose(
-        ps_xdt["ms"]["VISIBILITY_RESIDUAL"].values, 0.75, rtol=0, atol=1e-15
+        ps_xdt["ms"]["VISIBILITY_CYCLE_RESIDUAL"].values, 0.75, rtol=0, atol=1e-15
     )
 
 

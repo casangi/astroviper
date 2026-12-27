@@ -556,17 +556,13 @@ def test_extended_emission_that_diverges_with_whole_changes(monkeypatch):
     assert of_dirty_image == first == 1.0 and len(later) == 4
     assert 0.4 < min(later) and max(later) < 0.75
 
-    # The images and the visibilities of the result are those of its sky model.
+    # The residual image and chi squared of the result are those of its sky model.
     (ps_xdt, _, *args), kwargs = calls[-1]
-    ms_xdt_of_the_run, img_xds = ps_xdt["ms_0"], images[-1]
-    found = [
-        img_xds.SKY_RESIDUAL.values.copy(),
-        ms_xdt_of_the_run.VISIBILITY_MODEL.values.copy(),
-    ]
+    img_xds = images[-1]
+    found = img_xds.SKY_RESIDUAL.values.copy(), img_xds.CHI_SQUARED.values.copy()
     residual_update(ps_xdt, img_xds, *args, **kwargs)
-    again = [img_xds.SKY_RESIDUAL.values, ms_xdt_of_the_run.VISIBILITY_MODEL.values]
-    for a, b in zip(found, again, strict=True):
-        np.testing.assert_allclose(a, b, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(img_xds.SKY_RESIDUAL, found[0], rtol=0, atol=1e-10)
+    np.testing.assert_allclose(img_xds.CHI_SQUARED, found[1], rtol=1e-9)
 
     # The estimate after a shortened change, and the sum in a run that ends there.
     _, _, record_of_2 = image(2)

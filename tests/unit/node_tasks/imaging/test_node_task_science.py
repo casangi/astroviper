@@ -22,6 +22,7 @@ import pytest
 import xarray as xr
 
 from tests.unit.node_tasks.imaging.cycle_test_utils import cyclic_garbage
+from tests.unit.processing_functions.imaging import exact_small_mosaic
 
 ARCSEC = np.pi / (180 * 3600)
 F0 = 100e9  # the visibility channel
@@ -39,6 +40,59 @@ KEEP = [
 ]
 
 
+def _capture_node_task(name, run_application):
+    """The keyword arguments of the one node task ``name`` that an application runs."""
+    import astroviper.node_tasks.imaging as node_tasks_imaging
+
+    captured = []
+    original = getattr(node_tasks_imaging, name)
+
+    # graphviper forwards only the keyword arguments the node task declares
+    @functools.wraps(original)
+    def capture(*args, **kwargs):
+        captured.append(copy.deepcopy(kwargs))
+        return original(*args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(node_tasks_imaging, name, capture)
+        with dask.config.set(scheduler="synchronous"):
+            run_application()
+    assert len(captured) == 1, f"{len(captured)} node tasks, expected one"
+    return captured[0]
+
+
+@pytest.fixture(scope="module")
+def mosaic_task_inputs(tmp_path_factory):
+    """As ``node_task_inputs``, for a mosaic with a PSF for each region, whose degridder
+    predicts all pixels of the sky model."""
+    from astroviper.distributed_applications.imaging import image_cube_mosaic
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        airy_disk_model,
+    )
+
+    folder = tmp_path_factory.mktemp("mosaic_node_task")
+    arguments = exact_small_mosaic.write_small_mosaic(folder)
+    # The beams of this mosaic depend on the elevation. A degridder needs one that does not.
+    arguments.update(
+        beam_models=[airy_disk_model("vla_nvss")],
+        beam_model_map=dict.fromkeys(arguments["beam_model_map"], 0),
+        cycle_control_params={**arguments["cycle_control_params"], "max_cycles": 2},
+    )
+    return _capture_node_task(
+        "image_cube_mosaic",
+        lambda: image_cube_mosaic(
+            **arguments,
+            image_store=str(folder / "mosaic.img.zarr"),
+            n_mapping_parallelism={"frequency": 1},
+            visibility_prediction_params={
+                "predict": "gridded",
+                "n_dft_pixels": 0,
+                "convolution_function_tolerance": 1e-2,
+            },
+        ),
+    )
+
+
 @pytest.fixture(scope="module")
 def node_task_inputs(tmp_path_factory):
     """Keyword arguments of the one node task the distributed application
@@ -47,7 +101,6 @@ def node_task_inputs(tmp_path_factory):
     from xradio.measurement_set import open_processing_set
 
     import astroviper.distributed_applications as distributed_applications
-    import astroviper.node_tasks.imaging as node_tasks_imaging
     from astroviper.distributed_applications.imaging import image_cube_single_field
     from astroviper.processing_functions.antenna_beams.beam_models import (
         airy_disk_model,
@@ -109,50 +162,39 @@ def node_task_inputs(tmp_path_factory):
     release_data_tree(ps_xdt)
     ps_xdt = None
 
-    captured = []
-    original = node_tasks_imaging.image_cube_single_field
-
-    # graphviper forwards only the keyword arguments the node task declares
-    @functools.wraps(original)
-    def capture(*args, **kwargs):
-        captured.append(copy.deepcopy(kwargs))
-        return original(*args, **kwargs)
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(node_tasks_imaging, "image_cube_single_field", capture)
-        with dask.config.set(scheduler="synchronous"):
-            image_cube_single_field(
-                ps_store=ps_store,
-                image_store=str(work_dir / "driver.img.zarr"),
-                image_params=image_params,
-                imaging_weights_params={"weighting": "natural"},
-                cycle_control_params={
-                    "max_iter": 40,
-                    "max_cycles": 2,
-                    "threshold": 0.0,
-                    "primary_beam_limit": 0.2,
-                    "gain": 0.1,
-                    "psf_sidelobe_factor": 1.5,
-                    "max_iter_per_cycle": 20,
-                    "min_psf_fraction": 0.05,
-                    "max_psf_fraction": 0.8,
-                },
-                instrument_polarization_basis="linear",
-                gridder="anti_alias",
-                deconvolver="hogbom",
-                scan_intents="OBSERVE_TARGET#ON_SOURCE",
-                image_data_variables_keep=KEEP,
-                processing_set_data_group_name="base",
-                single_precision_image=False,
-                processing_function_threads=1,
-                n_mapping_parallelism={"frequency": 1},
-                fft_backend="scipy",
-                restore=True,
-                restoration_output="both",
-                overwrite=True,
-            )
-    assert len(captured) == 1, f"{len(captured)} node tasks, expected one"
-    return captured[0]
+    return _capture_node_task(
+        "image_cube_single_field",
+        lambda: image_cube_single_field(
+            ps_store=ps_store,
+            image_store=str(work_dir / "driver.img.zarr"),
+            image_params=image_params,
+            imaging_weights_params={"weighting": "natural"},
+            cycle_control_params={
+                "max_iter": 40,
+                "max_cycles": 2,
+                "threshold": 0.0,
+                "primary_beam_limit": 0.2,
+                "gain": 0.1,
+                "psf_sidelobe_factor": 1.5,
+                "max_iter_per_cycle": 20,
+                "min_psf_fraction": 0.05,
+                "max_psf_fraction": 0.8,
+            },
+            instrument_polarization_basis="linear",
+            gridder="anti_alias",
+            deconvolver="hogbom",
+            scan_intents="OBSERVE_TARGET#ON_SOURCE",
+            image_data_variables_keep=KEEP,
+            processing_set_data_group_name="base",
+            single_precision_image=False,
+            processing_function_threads=1,
+            n_mapping_parallelism={"frequency": 1},
+            fft_backend="scipy",
+            restore=True,
+            restoration_output="both",
+            overwrite=True,
+        ),
+    )
 
 
 def _image(node_task_inputs, image_store, frequencies):
@@ -266,10 +308,8 @@ def test_channel_without_visibilities_next_to_a_mapped_channel(
     assert len(both_result["deconvolution"]) == 2 * len(alone_dict)
 
 
-@pytest.mark.parametrize("with_beam_models", [False, True])
-def test_node_task_releases_everything_by_reference_counting(
-    node_task_inputs, with_beam_models
-):
+@pytest.mark.parametrize("case", ["single_field", "beam_models", "mosaic"])
+def test_node_task_releases_everything_by_reference_counting(request, case):
     """With the garbage collector off, a node task (graph mode, as the
     distributed application runs it) leaves no object in a reference cycle,
     and no garbage collection runs inside it (a ``gc.collect()`` call
@@ -280,11 +320,18 @@ def test_node_task_releases_everything_by_reference_counting(
     from distributed.core import Status
     from distributed.deploy.spec import SpecCluster
 
-    from astroviper.node_tasks.imaging.image_cube_single_field import (
-        image_cube_single_field,
-    )
+    import astroviper.node_tasks.imaging as node_tasks_imaging
     from astroviper.processing_functions.antenna_beams.beam_models import (
         airy_disk_model,
+    )
+
+    is_mosaic = case == "mosaic"
+    node_task = getattr(
+        node_tasks_imaging,
+        "image_cube_mosaic" if is_mosaic else "image_cube_single_field",
+    )
+    node_task_inputs = request.getfixturevalue(
+        "mosaic_task_inputs" if is_mosaic else "node_task_inputs"
     )
 
     # A Dask cluster still running in this process (one an earlier test did
@@ -302,7 +349,7 @@ def test_node_task_releases_everything_by_reference_counting(
         "was handed running)"
     )
 
-    if with_beam_models:
+    if case == "beam_models":
         node_task_inputs = {
             **node_task_inputs,
             "image_params": {
@@ -321,7 +368,7 @@ def test_node_task_releases_everything_by_reference_counting(
             ],
         }
     # first use (imports, caches) outside the measured call
-    image_cube_single_field(**copy.deepcopy(node_task_inputs))
+    node_task(**copy.deepcopy(node_task_inputs))
     kwargs = copy.deepcopy(node_task_inputs)
     enable = gc.enable
     gc_was_enabled = gc.isenabled()
@@ -342,7 +389,7 @@ def test_node_task_releases_everything_by_reference_counting(
     try:
         gc.callbacks.append(on_collection)
         try:
-            result = image_cube_single_field(**kwargs)
+            result = node_task(**kwargs)
         finally:
             gc.callbacks.remove(on_collection)
         assert not collections_inside, (

@@ -9,6 +9,8 @@ they are complete, with the timing frames and imaging dicts combined."""
 from __future__ import annotations
 
 import copy
+import gc
+import weakref
 
 import numpy as np
 import pandas as pd
@@ -478,6 +480,7 @@ def write_spy(monkeypatch):
         call_index = len(spy["slices"])
         spy["slices"].append(task_coords["frequency"]["slice"])
         if spy["fail_on_call"] == call_index:
+            spy["failed_xds"] = weakref.ref(a[0])
             raise OSError("simulated Lustre write failure")
         original(
             io_engine, image_store, image_data_variables_keep, task_coords, *a, **k
@@ -537,15 +540,20 @@ def test_failed_chunk_write_is_skipped_and_logged(tmp_path, fake_science, write_
     store = _make_store(tmp_path, 3, [[0, 1, 2]], {"frequency": 1})
     write_spy["fail_on_call"] = 1  # the second chunk (channel 1) fails
     ps_xdt = _fake_processing_set({"ms_a": VIS_FREQUENCIES})
-    result = image_cube_single_field(
-        **_task_inputs(
-            tmp_path,
-            image_store=store,
-            graph_mode=True,
-            image_chunking={"frequency": 1},
-        ),
-        input_data=ps_xdt,
-    )
+    gc.disable()
+    try:
+        result = image_cube_single_field(
+            **_task_inputs(
+                tmp_path,
+                image_store=store,
+                graph_mode=True,
+                image_chunking={"frequency": 1},
+            ),
+            input_data=ps_xdt,
+        )
+        assert write_spy["failed_xds"]() is None, "the error keeps the images"
+    finally:
+        gc.enable()
     # All three chunks were attempted; the other two landed on disk.
     assert write_spy["slices"] == [slice(0, 1), slice(1, 2), slice(2, 3)]
     img = xr.open_zarr(store).load()

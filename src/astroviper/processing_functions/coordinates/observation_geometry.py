@@ -29,6 +29,7 @@ from astroviper.processing_functions.coordinates.observatories import (
     default_parallactic_angle_site,
     observatory_position,
 )
+from astroviper.utils.data_tree import move_into_tree
 from astroviper.utils.param_docs import shares_param_docs
 
 _POINTING_FRAMES = (*DIRECTION_FRAMES, "altaz")
@@ -475,7 +476,7 @@ def drop_times_outside_image(
         if "REACHES_IMAGE" not in geometry_xdt:
             geometry_xdt["REACHES_IMAGE"] = reaches
         if times.size < reaches.sizes["time"]:
-            ps_xdt[ms_name] = ps_xdt[ms_name].isel(time=times)
+            move_into_tree(ps_xdt, ms_name, ps_xdt[ms_name].isel(time=times))
     return n_dropped
 
 

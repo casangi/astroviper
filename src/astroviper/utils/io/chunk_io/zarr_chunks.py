@@ -1588,16 +1588,16 @@ def retry_transient_io(description, func):
     import toolviper.utils.logger as logger
 
     n_attempts = 1 + len(EIO_RETRY_BACKOFF_SECONDS)
-    last_exc = None
     for attempt, delay in enumerate((0.0,) + EIO_RETRY_BACKOFF_SECONDS):
         if delay:
             time.sleep(delay)
         try:
             result = func()
         except OSError as exc:
-            if exc.errno not in TRANSIENT_IO_ERRNOS:
+            # An error that is kept in a variable keeps this frame, and with it the data
+            # of ``func``, in memory until a full garbage collection.
+            if exc.errno not in TRANSIENT_IO_ERRNOS or attempt == n_attempts - 1:
                 raise
-            last_exc = exc
             logger.warning(
                 f"chunk I/O: transient "
                 f"{errno.errorcode.get(exc.errno, exc.errno)} on {description} "
@@ -1610,7 +1610,6 @@ def retry_transient_io(description, func):
                 f"{attempt + 1} after transient I/O error."
             )
         return result
-    raise last_exc
 
 
 def pwrite_with_retry(path, writes, created_by):

@@ -1285,6 +1285,31 @@ def test_pwrite_eio_retry_recovers(tmp_path, monkeypatch):
     assert calls["n"] > 2  # retried past the failures
 
 
+def test_a_repeated_write_does_not_keep_its_data(tmp_path, monkeypatch):
+    """The data go with the call, also without a garbage collection."""
+    import errno
+    import gc
+    import weakref
+
+    from astroviper.utils.io.chunk_io.zarr_chunks import pwrite_with_retry
+
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    shard = tmp_path / "c0"
+    shard.write_bytes(b"\0" * 64)
+    calls = _make_flaky_pwrite(monkeypatch, 2, errno.EIO)
+    payload = np.arange(8, dtype=np.uint8)
+    is_alive = weakref.ref(payload)
+    gc.disable()
+    try:
+        pwrite_with_retry(str(shard), [(0, payload)], "create")
+        del payload
+        assert is_alive() is None
+    finally:
+        gc.enable()
+    assert calls["n"] == 3
+    assert shard.read_bytes()[:8] == bytes(range(8))
+
+
 def test_pwrite_eio_retry_exhausts_and_raises(tmp_path, monkeypatch):
     """Persistent EIO raises after the retry schedule is exhausted."""
     import errno

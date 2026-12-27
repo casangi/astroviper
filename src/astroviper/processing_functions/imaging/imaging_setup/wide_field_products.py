@@ -42,6 +42,7 @@ from astroviper.processing_functions.visibility_prediction.data_effects import (
     measurement_effects,
 )
 from astroviper.utils.data_group_tools import create_data_groups_in_and_out
+from astroviper.utils.data_tree import release_data_tree
 
 
 def make_wide_field_products(
@@ -213,6 +214,8 @@ def make_wide_field_products(
             ms_name: ms_xdt["tangent_plane_geometry_xds"]
             for ms_name, ms_xdt in copies.items()
         }
+        for ms_xdt in copies.values():
+            release_data_tree(ms_xdt)
     weight_sums_xds = make_weight_sums(
         ps_xdt,
         img_xds,

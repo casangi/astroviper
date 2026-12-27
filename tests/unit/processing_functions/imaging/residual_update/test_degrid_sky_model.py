@@ -90,7 +90,7 @@ def predict(observation, tolerance=1e-3, **params):
             **params,
         },
     )
-    return ps_xdt["ms_0"].VISIBILITY_MODEL.values
+    return ps_xdt["ms_0"].VISIBILITY_CYCLE_MODEL.values
 
 
 def relative_error(found, exact, **selection):
@@ -168,7 +168,10 @@ def test_measurement_sets_share_the_ffts(observe, monkeypatch):
     ps_xdt["ms_1"] = ps_xdt["ms_0"].copy()
     responses = products["antenna_responses"]
     responses["ms_1"] = responses["ms_0"]
-    for found in (predict(observation), ps_xdt["ms_1"].VISIBILITY_MODEL.values):
+    for found in (
+        predict(observation),
+        ps_xdt["ms_1"].VISIBILITY_CYCLE_MODEL.values,
+    ):
         np.testing.assert_allclose(found, expected, rtol=1e-12)
     # The other calls measure the error with a small part of the data.
     assert names_of_sets[0] == ["ms_0", "ms_1"]

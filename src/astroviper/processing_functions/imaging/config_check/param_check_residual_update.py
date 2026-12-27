@@ -90,6 +90,16 @@ def check_residual_update(config, *, mode, require_complete=False):
 
         check_mosaic_params(config)
 
+    # --- Data group of the input ---
+    # Residual visibilities that a run has left can be imaged, but not cleaned.
+    group_name = config.get("processing_set_data_group_name")
+    max_cycles = (config.get("cycle_control_params") or {}).get("max_cycles")
+    if group_name in ("cycle_model", "cycle_residual") and max_cycles != 0:
+        raise ValueError(
+            f"The imaging cycles write their own visibilities into {group_name!r}. Give "
+            "the data group of the input another name, or image it with max_cycles=0."
+        )
+
     # --- FFT implementation ---
     # Fail before allocating grids if the requested transform is unavailable.
     if "fft_backend" in config:

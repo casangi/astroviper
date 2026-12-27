@@ -43,3 +43,22 @@ def release_data_tree(xdt) -> None:
     for node in list(xdt.subtree)[::-1]:
         clear_cached_accessors(node)
         node.children = {}
+
+
+def move_into_tree(parent, name, xdt) -> None:
+    """Put a tree that nobody else uses into another one, as ``parent[name] = xdt``.
+
+    xarray puts a shallow copy of the tree there. The tree itself would keep all arrays in
+    memory until a full garbage collection, so it is taken apart.
+
+    Parameters
+    ----------
+    parent : xarray.DataTree or dict
+        Changed in place. A dictionary gets ``xdt`` itself.
+    name : str
+    xdt : xarray.DataTree
+        Not usable afterwards, if ``parent`` is a tree.
+    """
+    parent[name] = xdt
+    if parent[name] is not xdt:
+        release_data_tree(xdt)

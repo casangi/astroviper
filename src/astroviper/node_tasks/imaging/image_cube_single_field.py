@@ -9,7 +9,9 @@ from astroviper.utils.task_records import (
 )
 
 
-def _log_task_io_failure(phase, exc, task_id, image_store, data_selection, task_coords):
+def _log_task_io_failure(
+    phase, error, task_id, image_store, data_selection, task_coords
+):
     """Log a NON-FATAL node-task I/O failure; return its timing-row marker columns.
 
     A chunk whose data cannot be read or whose result cannot be written (e.g. a
@@ -18,10 +20,12 @@ def _log_task_io_failure(phase, exc, task_id, image_store, data_selection, task_
     logs it here, marks the task's row in the timing frame with these columns
     (``task_failed_phase`` / ``task_error`` / ``failed_channel_start`` /
     ``failed_n_channels``), and the run continues with the failed channels left
-    at the image store's fill value. ``task_coords`` is the whole task's for a
-    load failure and one on-disk chunk's (see :func:`chunk_task_coords`) for a
-    write failure. Failures stay queryable per run from the saved node-task
-    frame.
+    at the image store's fill value. Failures stay queryable per run from the saved
+    node-task frame.
+
+    ``error`` is the ``repr`` of the exception: the exception itself would keep the
+    images of a chunk in memory. ``task_coords`` is the whole task's for a load failure
+    and one on-disk chunk's (see :func:`chunk_task_coords`) for a write failure.
     """
     import socket
 
@@ -34,14 +38,14 @@ def _log_task_io_failure(phase, exc, task_id, image_store, data_selection, task_
         f"node task {task_id} on {hostname}: {phase} FAILED for channels "
         f"[{chan_start}, {chan_start + n_channels}) of {image_store}; skipping "
         "them and continuing the run. Error: "
-        f"{exc!r}"
+        f"{error}"
     )
     return {
         "hostname": hostname,
         "task_id": task_id,
         "n_channels": n_channels,
         "task_failed_phase": phase,
-        "task_error": repr(exc)[:500],
+        "task_error": error[:500],
         "failed_channel_start": chan_start,
         "failed_n_channels": n_channels,
     }
@@ -167,7 +171,7 @@ def select_processing_set_channel(ps_xdt, frequency_maps, chan_index):
         a contiguous run, so the frequency selection is a basic slice), each
         with its own deep-copied ``attrs`` so the data groups and variables the
         processing functions register (``WEIGHT_IMAGING``,
-        ``VISIBILITY_MODEL``, ``VISIBILITY_RESIDUAL`` and their data groups)
+        ``VISIBILITY_CYCLE_RESIDUAL`` and their data groups)
         never leak between channels or back into the loaded chunk. Measurement
         sets without a visibility channel on this image channel are left out;
         ``None`` when none remain.
@@ -208,8 +212,8 @@ def whole_processing_set_channel(ps_xdt):
     Like :func:`select_processing_set_channel`, returns ``{ms_name:
     measurement-set node}`` of zero-copy views of the loaded arrays, each with
     its own deep-copied ``attrs``, so the variables and data groups the
-    processing functions register (``WEIGHT_IMAGING``, ``VISIBILITY_MODEL``,
-    ``VISIBILITY_RESIDUAL`` and their data groups) stay off the loaded chunk
+    processing functions register (``WEIGHT_IMAGING``,
+    ``VISIBILITY_CYCLE_RESIDUAL`` and their data groups) stay off the loaded chunk
     and die with the channel. Handing over the loaded chunk itself would
     register them on it, and the next channel's views would carry them into
     the science function's no-overwrite checks (``ValueError: Output data
@@ -2321,7 +2325,7 @@ def run_cube_imaging_task(
         import pandas as pd
 
         row = _log_task_io_failure(
-            "load", exc, task_id, image_store, data_selection, task_coords
+            "load", repr(exc), task_id, image_store, data_selection, task_coords
         )
         row.update(
             {
@@ -2343,8 +2347,13 @@ def run_cube_imaging_task(
         UV_GRID_COLUMNS,
         count_uv_grid_coverage,
         uv_grid_of_task,
+        weight_of_samples,
     )
-    from astroviper.utils.data_tree import clear_cached_accessors, release_data_tree
+    from astroviper.utils.data_tree import (
+        clear_cached_accessors,
+        move_into_tree,
+        release_data_tree,
+    )
 
     T_load = time.time() - start
     # An error here is one of the settings or of the data, not of a read: it stops the run.
@@ -2352,12 +2361,11 @@ def run_cube_imaging_task(
     if beam_models is not None:
         if input_data is not None:
             # Other tasks can hold the same data, and the next step changes them.
-            ps_xdt = xr.DataTree.from_dict(
-                {
-                    ms_name: ms_xdt.copy(deep=sky_components is not None)
-                    for ms_name, ms_xdt in ps_xdt.items()
-                }
-            )
+            of_all_tasks, ps_xdt = ps_xdt, xr.DataTree()
+            for ms_name, ms_xdt in of_all_tasks.items():
+                own_xdt = ms_xdt.copy(deep=sky_components is not None)
+                move_into_tree(ps_xdt, ms_name, own_xdt)
+            of_all_tasks = own_xdt = None
         beam_models, timing_wide_field = _prepare_wide_field(
             ps_xdt,
             img_xds,
@@ -2479,13 +2487,13 @@ def run_cube_imaging_task(
     imaging_dicts = []
     statistics_chunks = []
     sensitivities = []  # of the channels of the current chunk, for a report
-    write_failures = []  # (exception, chunk task_coords) per failed chunk write
+    write_failures = []  # (repr of the error, chunk task_coords) per failed write
     accumulator = None
     T_channel_bookkeeping = 0.0
     T_image_statistics = 0.0
     T_find_continuum_first_round = 0.0
     first_round_rows = []
-    first_round_failures = []  # (exception, chunk task_coords) per failed chunk
+    first_round_failures = []  # the same per chunk whose first round failed
     first_round_params = None
     if find_continuum_first_round_params is not None:
         import numpy as np
@@ -2547,15 +2555,18 @@ def run_cube_imaging_task(
                 img_xds, chan_index, min(chunk_channels, n_chan - chan_index)
             )
         weight_of_data = None
-        if beam_models is not None:
+        if beam_models is not None and uv_grid is not None and not use_whole_chunk:
             weight_of_data = {
-                ms_name: ms_chan[
-                    ms_chan.attrs["data_groups"][processing_set_data_group_name][
-                        "weight"
-                    ]
-                ]
+                ms_name: weight_of_samples(ms_chan, processing_set_data_group_name)
                 for ms_name, ms_chan in ps_chan.items()
             }
+        if chan_index == n_chan - 1:
+            # The science function replaces the weights, and a mosaic has left out some
+            # integrations: what the loaded chunk holds beside the views of this last
+            # channel is not needed any more. Severing its parent<->child links
+            # lets it die by reference counting here.
+            release_data_tree(ps_xdt)
+            ps_xdt = None
         T_channel_bookkeeping += time.time() - start
 
         timing_chan, imaging_dict_chan = image_channel(
@@ -2618,25 +2629,20 @@ def run_cube_imaging_task(
         accumulator.insert(img_chan, chan_index)
         # Drop this channel's objects right away: cached accessors, and the
         # links of a measurement set to its sub-datasets, would otherwise pin
-        # its arrays until a full garbage-collection pass.
+        # its arrays until a full garbage-collection pass. So after the last
+        # channel no visibility, weight, flag or uvw is left for the
+        # statistics and the write of the last chunk.
         clear_cached_accessors(img_chan)
         for ms_chan in ps_chan.values():
             clear_cached_accessors(ms_chan)
             release_data_tree(ms_chan)
         # The loop variable would otherwise keep this channel's last
-        # measurement set, with its model and residual visibilities and
-        # imaging weights, alive through the statistics and the write.
+        # measurement set, with its visibilities and imaging weights, alive
+        # through the statistics and the write.
         ms_chan = None
         weight_of_data = None
         img_chan = None
         ps_chan = None
-        if chan_index == n_chan - 1:
-            # Every channel is imaged: free the loaded chunk (visibilities,
-            # weights, flags, uvw) before the last chunk's statistics and
-            # write instead of after them. Severing its parent<->child links
-            # lets it die by reference counting here.
-            release_data_tree(ps_xdt)
-            ps_xdt = None
         if not accumulator.complete:
             T_channel_bookkeeping += time.time() - start
             continue
@@ -2680,7 +2686,7 @@ def run_cube_imaging_task(
             # marked in the timing row below -- instead of aborting the whole
             # run; its channels keep the image store's fill value, and the
             # task's other chunks are still written.
-            write_failures.append((exc, chunk_coords))
+            write_failures.append((repr(exc), chunk_coords))
             chunk_written = False
         T_write += time.time() - start
         # The first round describes only what is on disk. A chunk whose first
@@ -2698,7 +2704,7 @@ def run_cube_imaging_task(
                     )
                 )
             except Exception as exc:
-                first_round_failures.append((exc, chunk_coords))
+                first_round_failures.append((repr(exc), chunk_coords))
             T_find_continuum_first_round += time.time() - start
         clear_cached_accessors(chunk_xds)
         chunk_xds = None
@@ -2718,7 +2724,7 @@ def run_cube_imaging_task(
     # Two reference-cycle classes pin this task's gigabytes past `= None`
     # (each survives until a full garbage collection otherwise):
     # 1. DataTree parent<->child links (the loaded chunk's tree, released
-    #    after the last channel's science call; released here only when the
+    #    before the last channel's science call; released here only when the
     #    loop did not run), and
     # 2. the xarray cached-accessor cycle on the image dataset
     #    (_cache['xr_img'] <-> xradio ImageXds._xds, created by the
@@ -2764,9 +2770,9 @@ def run_cube_imaging_task(
         # the count, so failures stay queryable per run.
         markers = [
             _log_task_io_failure(
-                "write", exc, task_id, image_store, data_selection, chunk_coords
+                "write", error, task_id, image_store, data_selection, chunk_coords
             )
-            for exc, chunk_coords in write_failures
+            for error, chunk_coords in write_failures
         ]
         for key in (
             "task_failed_phase",
@@ -2776,10 +2782,10 @@ def run_cube_imaging_task(
         ):
             timing_df[key] = markers[0][key]
         timing_df["n_failed_chunks"] = len(write_failures)
-    for exc, chunk_coords in first_round_failures:
+    for error, chunk_coords in first_round_failures:
         _log_task_io_failure(
             "find_continuum first round",
-            exc,
+            error,
             task_id,
             image_store,
             data_selection,

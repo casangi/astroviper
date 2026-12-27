@@ -246,9 +246,9 @@ class ImagerContinuumSingleField(ImagerContinuum):
                 n_taylor_terms=n_taylor_terms,
                 reference_frequency=reference_frequency,
                 ms_data_group_in_name=ps_data_group_name,
-                ms_data_group_out_name="model",
+                ms_data_group_out_name="cycle_model",
                 ms_data_group_out_modified={
-                    "correlated_data": "VISIBILITY_MODEL",
+                    "correlated_data": "VISIBILITY_CYCLE_MODEL",
                 },
                 image_data_group_in_name=image_data_group_in_name,
                 processing_function_threads=processing_function_threads,

@@ -21,6 +21,8 @@ from astroviper.processing_functions.visibility_manipulation import (
     join_measurement_sets,
 )
 from astroviper.utils.data_group_tools import create_ps_xdt_data_groups_in_and_out
+from astroviper.utils.data_tree import release_data_tree
+from tests.utils.traced_memory import traced_memory
 
 FIELD_NAME = np.array(["a", "field 2", "b", "field 10"])
 FIELD_RA_DEC = np.array([(1.0, 0.7), (1.004, 0.7), (1.0, 0.703), (1.004, 0.703)])
@@ -224,6 +226,19 @@ def test_the_input_stays_as_it_is(whole):
     joined["ms_0"].VISIBILITY[:] = 0.0
     for name, part in parts.items():
         xr.testing.assert_identical(part, before[name])
+
+
+def test_the_result_is_the_only_copy_of_the_data(whole):
+    parts = in_parts(whole)
+    for part in parts.values():
+        data = np.ones((part.sizes["time"], 100_000))
+        part["DATA"] = xr.DataArray(data, dims=("time", "sample"))
+    size = len(FIELD_OF_TIME) * 800_000
+    peak, _ = traced_memory(lambda: join_measurement_sets(parts))
+    assert size < peak < 1.1 * size
+    # Nothing is left in a reference cycle after the caller takes the result apart.
+    _, held = traced_memory(lambda: release_data_tree(join_measurement_sets(parts)))
+    assert held < 0.1 * size
 
 
 def test_no_join_without_the_geometry(whole):

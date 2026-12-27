@@ -74,6 +74,7 @@ from astroviper.processing_functions.visibility_prediction.antenna_response impo
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     STOKES,
 )
+from astroviper.utils.data_tree import release_data_tree
 from astroviper.utils.polarization_labels import polarization_index
 
 # The error of the degridder is measured at this number of times, with baselines that hold
@@ -182,9 +183,12 @@ def make_degridder(
             fft_backend=fft_backend,
             kernels=kernels,
         )
-        return {
+        visibilities = {
             ms_name: part.VISIBILITY_MODEL.values for ms_name, part in parts.items()
         }
+        for part in parts.values():
+            release_data_tree(part)
+        return visibilities
 
     def direct_sum(visibility, data, sky_model):
         """Add the exact visibilities of all pixels of a sky model to ``visibility``."""
@@ -337,6 +341,8 @@ class Degridder:
         response = next(iter(data.values())).antenna_response
         self.mueller_selection = response["mueller_selection"]
         self.basis = "circular" if response["circular_receptors"] else "linear"
+        # The data trees that this object makes, for release().
+        self._trees = []
         self.ps_xdt = _with_geometry(
             ps_xdt,
             img_xds,
@@ -348,6 +354,28 @@ class Degridder:
             ms_name: used_sample_mask(ms_xdt, ms_data_group_in_name)
             for ms_name, ms_xdt in ps_xdt.items()
         }
+
+    def release(self):
+        """Take the data trees of this object apart, when it is not used any more. They would
+        keep the uvw coordinates of the data in memory until a full garbage collection."""
+        for ms_xdt in (*self.ps_xdt.values(), *self._trees):
+            release_data_tree(ms_xdt)
+
+    def _part_of_ms(self, ms_xdt, **numbers):
+        """A Measurement Set with some of its times, baselines and channels."""
+
+        def select(node):
+            return node.to_dataset(inherit=False).isel(numbers, missing_dims="ignore")
+
+        part = xr.DataTree(
+            select(ms_xdt),
+            children={
+                name: xr.DataTree(select(child))
+                for name, child in ms_xdt.children.items()
+            },
+        )
+        self._trees.append(part)
+        return part
 
     def plan_tables(self):
         """The frequencies (Hz) of the tables for each channel of the image with data, as a
@@ -443,7 +471,7 @@ class Degridder:
         ``{ms_name: numbers}``. A Measurement Set without a channel is left out."""
         channels = {ms_name: c for ms_name, c in channels.items() if c.size}
         parts = {
-            ms_name: _part_of_ms(self.ps_xdt[ms_name], frequency=c)
+            ms_name: self._part_of_ms(self.ps_xdt[ms_name], frequency=c)
             for ms_name, c in channels.items()
         }
         responses = {
@@ -509,7 +537,7 @@ class Degridder:
             ms_name, i_time, i_channel, baselines, is_used = sample
             number = channels[ms_name][i_channel]
             exact = self._direct_sum(lattice, ms_name, i_time, number, baselines)
-            part = _part_of_ms(
+            part = self._part_of_ms(
                 parts[ms_name],
                 time=[i_time],
                 baseline_id=baselines,
@@ -687,21 +715,8 @@ def _with_geometry(ps_xdt, img_xds, antenna_responses, ms_data_group_in_name):
                 for name in ("antenna_xds", "tangent_plane_geometry_xds")
             },
         )
+        release_data_tree(ms_xdt)
     return parts
-
-
-def _part_of_ms(ms_xdt, **numbers):
-    """A Measurement Set with some of its times, baselines and channels."""
-
-    def select(node):
-        return node.to_dataset(inherit=False).isel(numbers, missing_dims="ignore")
-
-    return xr.DataTree(
-        select(ms_xdt),
-        children={
-            name: xr.DataTree(select(child)) for name, child in ms_xdt.children.items()
-        },
-    )
 
 
 def _image(sky_model):

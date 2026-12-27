@@ -115,8 +115,8 @@ def predict_model_visibilities_single_field(
 
     Makes the array of the model that the gridder degrids, in the correlation
     basis, turns the image dataset to that basis and degrids the array
-    (:func:`make_visibility_model_single_field`) into the ``model`` data group
-    of every measurement set.
+    (:func:`make_visibility_model_single_field`) into the ``cycle_model`` data
+    group of every measurement set.
 
     The model is taken out of the dataset before that turn and returned as it
     is: the round trip to the correlations and back rounds with Q, U or V in it.
@@ -124,8 +124,8 @@ def predict_model_visibilities_single_field(
     Parameters
     ----------
     ps_xdt : xarray.DataTree
-        Processing set; ``VISIBILITY_MODEL`` is written into each measurement
-        set in place.
+        Processing set; ``VISIBILITY_CYCLE_MODEL`` is written into each
+        measurement set in place.
     img_xds : xarray.Dataset
         Image dataset in the Stokes basis holding the model, modified in place.
         Changed in place: it is turned to the correlation basis and the model
@@ -221,9 +221,9 @@ def predict_model_visibilities_single_field(
         model_xds,
         gcf_xds,
         ms_data_group_in_name=ms_data_group_in_name,
-        ms_data_group_out_name="model",
+        ms_data_group_out_name="cycle_model",
         ms_data_group_out_modified={
-            "correlated_data": "VISIBILITY_MODEL",
+            "correlated_data": "VISIBILITY_CYCLE_MODEL",
         },
         image_data_group_in_name=image_data_group_in_name,
         processing_function_threads=processing_function_threads,

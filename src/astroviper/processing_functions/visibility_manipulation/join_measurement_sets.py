@@ -5,6 +5,8 @@ import copy
 import numpy as np
 import xarray as xr
 
+from astroviper.utils.data_tree import move_into_tree
+
 # What the imaging reads from the attributes of the channels: the observer of their
 # frequencies, their width, and the image channel that each one belongs to.
 _CHANNEL_ATTRIBUTES = ("observer", "channel_width", "image_frequency_boundaries")
@@ -56,12 +58,12 @@ def join_measurement_sets(ps_xdt: xr.DataTree | dict[str, xr.DataTree]) -> xr.Da
                 break
         else:
             groups.append((ms_name, [ms_xdt]))
-    joined = xr.DataTree.from_dict(
-        {
-            ms_name: _join(parts) if len(parts) > 1 else parts[0]
-            for ms_name, parts in groups
-        }
-    )
+    joined = xr.DataTree()
+    for ms_name, parts in groups:
+        if len(parts) > 1:
+            move_into_tree(joined, ms_name, _join(parts))
+        else:
+            joined[ms_name] = parts[0]
     if isinstance(ps_xdt, xr.DataTree):
         joined.attrs = copy.deepcopy(ps_xdt.attrs)
     for ms_xdt in joined.values():
@@ -128,22 +130,25 @@ def _data_groups(ms_xdt):
 def _join(parts):
     """One Measurement Set of parts that differ only in their times."""
     time = np.concatenate([ms_xdt.time.values for ms_xdt in parts])
-    order = np.argsort(time, kind="stable")
+    # The place of each time of the parts, one after the other, in the result.
+    place = np.empty(time.size, int)
+    place[np.argsort(time, kind="stable")] = np.arange(time.size)
+    first_of_part = np.cumsum([ms_xdt.sizes["time"] for ms_xdt in parts])[:-1]
+    places = [_as_slice(of_part) for of_part in np.split(place, first_of_part)]
 
     def join(nodes):
         # What has no axis of the time comes from the first part, without a comparison:
         # _differ_only_in_time has made it. The geometry has no coordinate of the time of
         # its own, so both datasets are sorted by the same numbers.
-        xds = xr.concat(
-            [node.to_dataset(inherit=False) for node in nodes],
-            dim="time",
-            data_vars="minimal",
-            coords="minimal",
-            compat="override",
-            join="override",
-            combine_attrs="override",
-        )
-        return xr.DataTree(xds.isel(time=order))
+        datasets = [node.to_dataset(inherit=False) for node in nodes]
+        first = datasets[0]
+        joined = {
+            name: _join_variable([xds.variables[name] for xds in datasets], places)
+            for name, variable in first.variables.items()
+            if "time" in variable.dims
+        }
+        coords = {name: joined.pop(name) for name in first.coords if name in joined}
+        return xr.DataTree(first.drop_dims("time").assign(joined).assign_coords(coords))
 
     ms_xdt = join(parts)
     ms_xdt["antenna_xds"] = xr.DataTree(
@@ -153,3 +158,24 @@ def _join(parts):
         [part["observation_geometry_xds"] for part in parts]
     )
     return ms_xdt
+
+
+def _as_slice(places):
+    """Ascending places without a gap as a slice, which is copied faster."""
+    is_run = places.size > 0 and np.array_equal(
+        places, places[0] + np.arange(places.size)
+    )
+    return slice(places[0], places[-1] + 1) if is_run else places
+
+
+def _join_variable(of_parts, places):
+    """One variable of all parts, whose times go to ``places``. Each part is written into the
+    result, which is the only new array."""
+    first = of_parts[0]
+    axis = first.dims.index("time")
+    shape = list(first.shape)
+    shape[axis] = sum(variable.shape[axis] for variable in of_parts)
+    values = np.empty(shape, np.result_type(*(variable.dtype for variable in of_parts)))
+    for variable, of_part in zip(of_parts, places, strict=True):
+        values[(slice(None),) * axis + (of_part,)] = variable.values
+    return xr.Variable(first.dims, values, first.attrs)

@@ -31,7 +31,11 @@ The distributed application creates the stores.
   the signature with its defaults and hands over all its arguments.
 - Release a large object as soon as it is not necessary. `utils/data_tree.py`
   helps with trees that hold references to themselves: that is each Measurement
-  Set with sub-datasets, also one that `isel` made.
+  Set with sub-datasets, also one that `isel` made. `tree[name] = other_tree` and
+  `DataTree.from_dict` put a copy into the tree, and `other_tree` stays:
+  `move_into_tree` takes it apart.
+- Keep the `repr` of an exception, not the exception: it holds the variables of all
+  functions that it went through.
 
 ## Return value
 

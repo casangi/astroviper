@@ -59,7 +59,10 @@ def image_cube_single_field(
     Parameters
     ----------
     ps_xdt : xarray.DataTree
-        Visibility data for this chunk.
+        Visibility data for this chunk. Changed in place: the data group gets the
+        imaging weights and, after a model update, each Measurement Set the residual
+        visibilities of the last residual update, in the data group ``cycle_residual``.
+        The model visibilities are not kept.
     img_xds : xarray.Dataset
         Empty image dataset for this chunk. Changed in place: it ends with the
         final residual image, sky model, PSF and primary beam (in the Stokes

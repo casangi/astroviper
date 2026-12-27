@@ -42,6 +42,7 @@ from astroviper.processing_functions.visibility_prediction.image_point_sources i
 from astroviper.processing_functions.visibility_prediction.point_source_visibilities import (
     add_point_source_visibilities,
 )
+from astroviper.utils.data_tree import release_data_tree
 from astroviper.utils.polarization_labels import polarization_index
 
 # The window of a PSF is this many regions wide. The components that a model update keeps
@@ -345,10 +346,11 @@ def make_region_point_spread_functions(
                     n_center + first - place, n_center + last - place, strict=True
                 )
             )
+            of_channel = _one_channel(
+                ps_xdt, visibilities, frequency_maps, channel, ms_data_group_in_name
+            )
             psf[(0, channel, region, *window)] = _image_of_source(
-                _one_channel(
-                    ps_xdt, visibilities, frequency_maps, channel, ms_data_group_in_name
-                ),
+                of_channel,
                 img_xds,
                 channel,
                 place,
@@ -363,11 +365,13 @@ def make_region_point_spread_functions(
                 gridder,
                 kernels=kernels,
             )
+            _release(of_channel)
             side_lobe[0, channel, region] = _largest_side_lobe(
                 psf[0, channel, region],
                 [axis[1] - axis[0] for axis in axes],
                 psf_fitting_method,
             )
+    _release(ps_xdt)
 
     return xr.Dataset(
         {
@@ -400,6 +404,14 @@ def _parallel_hands(ms_xdt):
     index = polarization_index(ms_xdt.polarization.values)
     first, last = np.flatnonzero((index == 0) | (index == 3))
     return ms_xdt.isel(polarization=slice(first, last + 1, last - first))
+
+
+def _release(ps_xdt):
+    """Free the Measurement Sets that this module has made. The data trees would keep the
+    visibilities, the weights and the flags of the task in memory until a full garbage
+    collection."""
+    for ms_xdt in ps_xdt.values():
+        release_data_tree(ms_xdt)
 
 
 def _source_pixels(primary_beam, squares, primary_beam_limit):

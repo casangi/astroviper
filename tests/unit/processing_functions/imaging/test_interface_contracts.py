@@ -955,7 +955,7 @@ def _mosaic_residual_update(stages):
             for name in ("ms_data_group_in_name", "ms_data_group_in_observed")
             if name in call
         ]
-        assert groups == ["tangent_plane", "tangent_plane", "residual", "residual"]
+        assert groups == ["tangent_plane"] * 2 + ["cycle_residual"] * 2
 
     # A mosaic always has beam models.
     return case._replace(check=check, forwarded=())

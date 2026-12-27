@@ -139,7 +139,7 @@ def test_measurement_sets_share_the_search_for_the_pixels(monkeypatch):
         response = data.exact_responses(mosaic, tangent_point, lm[:n_seen])
         exact = np.einsum("...sd,ds", response, stokes[:n_seen])
         np.testing.assert_allclose(
-            mosaic.ms_xdt.VISIBILITY_MODEL, exact, rtol=0.0, atol=1e-11
+            mosaic.ms_xdt.VISIBILITY_CYCLE_MODEL, exact, rtol=0.0, atol=1e-11
         )
 
 

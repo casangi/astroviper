@@ -56,7 +56,7 @@ def imaging_cycle(
     shortened before the stop test
     (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`).
     If this was the last change, one more residual update follows. So the
-    residual image and the model visibilities always belong to the sky model.
+    residual image and the residual visibilities always belong to the sky model.
 
     Operates on the full ``(time, frequency, polarization, l, m)`` cube it is
     given: every plane is controlled independently, unless
@@ -71,7 +71,10 @@ def imaging_cycle(
         whose methods run the stages: ``"cube_single_field"`` or
         ``"cube_mosaic"``, for several pointings in one image.
     ps_xdt : xarray.DataTree
-        Visibility data for this chunk.
+        Visibility data for this chunk. Changed in place: the data group gets the
+        imaging weights and, after a model update, each Measurement Set the residual
+        visibilities of the last residual update, in the data group ``cycle_residual``.
+        The model visibilities are not kept.
     img_xds : xarray.Dataset
         Empty image dataset for this chunk. Changed in place: it ends with the
         final residual image, sky model, PSF and primary beam (in the Stokes
@@ -1241,6 +1244,9 @@ def imaging_cycle(
     import pandas as pd
     import toolviper.utils.logger as logger
 
+    from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
+        drop_visibilities,
+    )
     from astroviper.processing_functions.imaging.residual_update.chi_squared import (
         chi_squared_excess,
         record_best_model,
@@ -1548,6 +1554,7 @@ def imaging_cycle(
                 )
             ):
                 timing["T_stop_test"] += time.time() - start
+                drop_visibilities(ps_xdt, "cycle_residual")
                 continue
         stopcode, stopdesc = check_convergence(
             cycle_control_state, residual_imaging_dict
@@ -1565,6 +1572,8 @@ def imaging_cycle(
         model_phase_start = time.time()
         if stopcode.imaging == 0:
             logger.debug("Doing model update")
+            # The next residual update makes new ones. The last ones stay in the data.
+            drop_visibilities(ps_xdt, "cycle_residual")
             # Size the per-plane state to this cube so cycle
             # control (max_iter and threshold) is tracked independently for every
             # (time, frequency, polarization) plane before the deconvolver runs.

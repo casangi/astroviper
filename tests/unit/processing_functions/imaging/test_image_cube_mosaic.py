@@ -260,7 +260,7 @@ def test_an_image_of_the_residual_visibilities():
     residual = img_xds.SKY_RESIDUAL.values.copy()
     after_the_run = ps_xdt["ms_0"]
     after_the_run.dataset = after_the_run.dataset.drop_vars("WEIGHT_IMAGING")
-    options["processing_set_data_group_name"] = "residual"
+    options["processing_set_data_group_name"] = "cycle_residual"
     again_xds = field.empty_image(
         ms_xdt.polarization.values, center, image_size=mosaic.IMAGE_SIZE
     )
@@ -268,6 +268,10 @@ def test_an_image_of_the_residual_visibilities():
     image_cube_mosaic(ps_xdt, again_xds, *parameters, controls, **options)
     assert np.abs(residual).max() > 0.1
     np.testing.assert_allclose(again_xds.SKY_RESIDUAL, residual, rtol=0, atol=1e-10)
+    # The cycles of a second run would write into their own input.
+    controls["max_cycles"] = 1
+    with pytest.raises(ValueError, match="'cycle_residual'.*another name"):
+        image_cube_mosaic(ps_xdt, again_xds, *parameters, controls, **options)
 
 
 def test_the_functions_that_prepare_the_data():

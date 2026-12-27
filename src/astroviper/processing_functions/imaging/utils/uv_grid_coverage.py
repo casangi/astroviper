@@ -34,6 +34,7 @@ __all__ = [
     "uv_grid_of_image",
     "uv_grid_of_task",
     "wavelengths_on_uv_grid",
+    "weight_of_samples",
 ]
 
 
@@ -313,6 +314,35 @@ def uv_grid_of_task(image_params, gridding_kernel_params, gridder, totals):
     }
 
 
+def weight_of_samples(ms_xdt, data_group_name):
+    """The weight of each sample of a Measurement Set over its correlations, for
+    :func:`count_uv_grid_coverage`.
+
+    Parameters
+    ----------
+    ms_xdt : xarray.DataTree
+        With a weight, not an imaging weight, and a flag in the data group.
+    data_group_name : str
+
+    Returns
+    -------
+    numpy.ndarray, [n_time, n_baseline, n_frequency, 1]
+        The sum of the weights. 0 for a sample with a flag, or without a weight, in one of
+        its correlations: the imagers with beam models use none of them then.
+    """
+    group = ms_xdt.attrs["data_groups"][data_group_name]
+    weight, flag = (ms_xdt[group[role]].values for role in ("weight", "flag"))
+    total = np.empty((*weight.shape[:-1], 1), weight.dtype)
+    block = max(1, _BLOCK_ELEMENTS // max(1, weight[:1].size))
+    for start in range(0, len(weight), block):
+        times = slice(start, start + block)
+        w = weight[times]
+        is_used = np.all((w > 0) & (flag[times] == 0), axis=-1, keepdims=True)
+        counted = np.where(is_used & np.isfinite(w), w, 0.0)
+        counted.sum(axis=-1, keepdims=True, out=total[times])
+    return total
+
+
 def count_uv_grid_coverage(uv_grid, ps_xdt, data_group_name, weight_of_data=None):
     """Add the samples of some visibilities beyond the uv grid to the counts of
     :func:`uv_grid_of_task`.
@@ -328,9 +358,9 @@ def count_uv_grid_coverage(uv_grid, ps_xdt, data_group_name, weight_of_data=None
         ``{ms_name: node}``, with imaging weights in the data group.
     data_group_name : str
     weight_of_data : dict, optional
-        ``{ms_name: xarray.DataArray}``, the weights before the imager took away those of
-        the samples beyond the grid, as it does with beam models. By default the imaging
-        weights of the data group.
+        ``{ms_name: weights}`` from :func:`weight_of_samples`, before the imager took away
+        those of the samples beyond the grid, as it does with beam models. By default the
+        imaging weights of the data group.
     """
     for ms_name, ms_xdt in ps_xdt.items():
         group = ms_xdt.attrs["data_groups"][data_group_name]
@@ -338,10 +368,7 @@ def count_uv_grid_coverage(uv_grid, ps_xdt, data_group_name, weight_of_data=None
         if weight_of_data is None:
             weight = ms_xdt[group.get("weight_imaging") or group["weight"]].values
         else:
-            # A sample with a flag in one correlation has no weight in all of them.
             weight = weight_of_data[ms_name]
-            is_used = (weight > 0) & (ms_xdt[group["flag"]] == 0)
-            weight = weight.where(is_used.all("polarization")).values
         # The channels of a task share the loaded uvw: its extremes once.
         key = (ms_name, uvw.__array_interface__["data"][0], uvw.shape)
         if key not in uv_grid["extremes"]:

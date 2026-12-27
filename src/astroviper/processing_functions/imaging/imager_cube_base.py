@@ -122,8 +122,9 @@ class ImagerCube(Imager):
         Parameters
         ----------
         ps_xdt : xarray.DataTree
-            Visibility data for this chunk.  Model and residual visibilities are
-            written into it in place on every non-first cycle.
+            Visibility data for this chunk. On every non-first cycle it gets the
+            residual visibilities, in the data group ``cycle_residual``. The model
+            visibilities are not kept.
         img_xds : xarray.Dataset
             Image dataset holding the sky model (input) and residual image (output).
             Changed in place: the residual image is updated (Stokes basis);

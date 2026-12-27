@@ -17,6 +17,9 @@ from astroviper.processing_functions.image_analysis.plane_statistics import (
     calculate_plane_statistics,
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
+from astroviper.processing_functions.imaging.image_cube_single_field import (
+    image_cube_single_field,
+)
 from astroviper.processing_functions.imaging.imaging_conclude import (
     polarization_to_north,
 )
@@ -1225,6 +1228,31 @@ def test_options_lead_to_the_same_sky(options):
     assert {fields["clean_mask_pixels_left_out"] for fields in record.values()} == {
         np.count_nonzero(no_beam[0, 0, 0] & options["clean_mask"])
     }
+
+
+@pytest.mark.parametrize("name", ["model", "residual"])
+def test_a_data_group_with_the_name_of_a_result(name):
+    """The converter calls the visibilities of a calibration model "model". They are imaged
+    as any others, and the imaging cycles leave them in the data."""
+    options = {"gridder": "w_projection", "cycle_controls": {"max_cycles": 3}}
+    of_base = _observation("circular")
+    expected, _, _ = field.image([of_base], **options)
+
+    ms_xdt, variable = of_base.copy(), f"VISIBILITY_{name.upper()}"
+    ms_xdt.dataset = ms_xdt.dataset.rename(VISIBILITY=variable)
+    group = {**ms_xdt.attrs["data_groups"]["base"], "correlated_data": variable}
+    ms_xdt.attrs["data_groups"] = {name: group}
+    arguments, options = field.image_arguments(
+        [ms_xdt], processing_set_data_group_name=name, **options
+    )
+    timing_df, _ = image_cube_single_field(*arguments, **options)
+    ps_xdt, img_xds = arguments[:2]
+    assert timing_df.n_cycles.item() == 3
+    for image in ("SKY_MODEL", "SKY_RESIDUAL", "SKY_RESTORED"):
+        np.testing.assert_array_equal(img_xds[image], expected[image])
+    data_groups = ps_xdt["ms_0"].attrs["data_groups"]
+    assert data_groups[name]["correlated_data"] == variable
+    np.testing.assert_array_equal(ps_xdt["ms_0"][variable], of_base.VISIBILITY)
 
 
 def _image_with(ms_xdt, data_effects, **options):

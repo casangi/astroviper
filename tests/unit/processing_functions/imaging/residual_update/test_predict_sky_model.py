@@ -92,7 +92,7 @@ def test_the_prediction_is_that_of_the_exact_interferometer(
 ):
     ms_xdt, img_xds, products = (part.copy() for part in observation)
     # The prediction of the last cycle.
-    ms_xdt["VISIBILITY_MODEL"] = xr.full_like(ms_xdt.VISIBILITY, np.nan)
+    ms_xdt["VISIBILITY_CYCLE_MODEL"] = xr.full_like(ms_xdt.VISIBILITY, np.nan)
     before = img_xds.SKY_MODEL.copy(deep=True)
     model, timing = predict_sky_model_visibilities(
         {"ms_0": ms_xdt},
@@ -102,13 +102,14 @@ def test_the_prediction_is_that_of_the_exact_interferometer(
         instrument_polarization_basis="linear",
         complex_dtype=complex_dtype,
     )
-    predicted = ms_xdt.VISIBILITY_MODEL
+    predicted = ms_xdt.VISIBILITY_CYCLE_MODEL
     assert predicted.dtype == complex_dtype and predicted.dims == field.DIMS
     np.testing.assert_allclose(
         predicted, ms_xdt.VISIBILITY, rtol=0.0, atol=tolerance * 1.2
     )
-    group = ms_xdt.attrs["data_groups"]["model"]
-    assert group["correlated_data"] == "VISIBILITY_MODEL" and group["uvw"] == "UVW"
+    group = ms_xdt.attrs["data_groups"]["cycle_model"]
+    assert group["correlated_data"] == "VISIBILITY_CYCLE_MODEL"
+    assert group["uvw"] == "UVW"
     # The model waits outside of the image, which is ready for the gridder.
     assert model.identical(before) and "SKY_MODEL" not in img_xds
     assert img_xds.polarization.values.tolist() == field.CORRELATIONS["linear"]
@@ -146,12 +147,12 @@ def test_the_phases_of_a_mosaic_are_those_about_the_phase_centre_of_each_time():
     )
     response = data.exact_responses(mosaic, tangent_point, lm)
     exact = np.einsum("...sd,ds", response, stokes)
-    predicted = mosaic.ms_xdt.VISIBILITY_MODEL
+    predicted = mosaic.ms_xdt.VISIBILITY_CYCLE_MODEL
     # Each phase centre has a source in the main lobe of the beams.
     assert np.abs(exact[..., 0]).min() > 0.1
     np.testing.assert_allclose(predicted, exact, rtol=0.0, atol=1e-11)
     # The gridder of the residual visibilities needs the other baselines.
-    group = mosaic.ms_xdt.attrs["data_groups"]["model"]
+    group = mosaic.ms_xdt.attrs["data_groups"]["cycle_model"]
     assert group["uvw"] == "UVW_TANGENT_PLANE" and group["uvw_phase_center"] == "UVW"
 
 
@@ -199,7 +200,7 @@ def predict_from_tangent_plane(ps_xdt, img_xds, products, basis):
         instrument_polarization_basis=basis,
         complex_dtype=np.complex128,
     )
-    return ps_xdt["ms_0"].VISIBILITY_MODEL.values
+    return ps_xdt["ms_0"].VISIBILITY_CYCLE_MODEL.values
 
 
 @pytest.mark.parametrize("basis", ["circular", "linear"])
@@ -240,7 +241,8 @@ def test_listed_point_sources_are_those_of_the_exact_interferometer(basis):
     before = not_finite.copy(deep=True)
     with pytest.raises(ValueError, match="listed point source is not finite"):
         predict_from_tangent_plane(ps_xdt, not_finite, products, basis)
-    assert not_finite.identical(before) and "VISIBILITY_MODEL" not in ps_xdt["ms_0"]
+    assert not_finite.identical(before)
+    assert "VISIBILITY_CYCLE_MODEL" not in ps_xdt["ms_0"]
 
     list_before = img_xds[["POINT_SOURCE_FLUX", "POINT_SOURCE_RA_DEC"]].copy(deep=True)
     found = predict_from_tangent_plane(ps_xdt, img_xds, products, basis)
@@ -344,7 +346,7 @@ def test_flux_where_no_antenna_sees_the_sky(observation, monkeypatch):
         model, _ = predict_sky_model_visibilities(
             {"ms_0": ms_xdt}, image, products, "base", complex_dtype=np.complex128
         )
-        return model, ms_xdt.VISIBILITY_MODEL.values
+        return model, ms_xdt.VISIBILITY_CYCLE_MODEL.values
 
     (i_l, i_m), _ = field.SOURCES[0]
     img_xds["PRIMARY_BEAM"] = img_xds.PRIMARY_BEAM.copy(deep=True)
@@ -427,7 +429,7 @@ def predict(observation, products, **params):
         complex_dtype=np.complex128,
         visibility_prediction_params=params,
     )
-    return [ms_xdt.VISIBILITY_MODEL.values for ms_xdt in ps_xdt.values()]
+    return [ms_xdt.VISIBILITY_CYCLE_MODEL.values for ms_xdt in ps_xdt.values()]
 
 
 def relative_error(found, exact, axis=(0, 1, 2)):

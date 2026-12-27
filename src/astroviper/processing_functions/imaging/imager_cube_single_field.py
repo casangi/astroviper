@@ -259,13 +259,10 @@ class ImagerCubeSingleField(ImagerCube):
 
             start = time.time()
             calculate_residual_visibilities(
-                ps_xdt,
-                ms_data_group_out_residual="residual",
-                ms_data_group_in_model="model",
-                ms_data_group_in_observed=ps_data_group_name,
+                ps_xdt, ms_data_group_in_observed=ps_data_group_name, keep_model=False
             )
             T_residual_vis = time.time() - start
-            ps_data_group_name = "residual"
+            ps_data_group_name = "cycle_residual"
         else:
             # imaging_setup returns the dataset in the Stokes basis; the residual
             # is gridded in the correlation (instrument) basis.
