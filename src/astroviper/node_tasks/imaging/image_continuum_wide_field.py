@@ -1819,7 +1819,12 @@ def taylor_region_functions_node(
             fft_backend=fft_backend,
             kernels=kernels,
         )
-        side_lobe = largest_side_lobe_of_terms(functions, factor, cell)
+        side_lobe = largest_side_lobe_of_terms(
+            functions,
+            factor,
+            cell,
+            processing_function_threads=processing_function_threads,
+        )
         records.append((region, len(factor), side_lobe))
         _add_seconds(timing, "T_region_functions", start)
         start = time.time()
