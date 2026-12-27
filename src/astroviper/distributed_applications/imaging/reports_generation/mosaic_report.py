@@ -3,7 +3,8 @@ and the noise at each place of the image.
 
 They read the images, and what the application records as ``return_dict["phase_centers"]``:
 an ``xarray.Dataset`` with an entry of the dimension ``phase_center`` for each phase centre
-of each Measurement Set, whose name is the coordinate ``measurement_set``:
+of each Measurement Set that the image uses. The name of the Measurement Set is the coordinate
+``measurement_set``:
 
 - ``PHASE_CENTER_RA_DEC`` and ``POINTING_RA_DEC`` ``[phase_center, sky_dir_label]``, rad, with
   the attribute ``frame``: the phase centre, and the mean direction in which the antennas
@@ -11,7 +12,10 @@ of each Measurement Set, whose name is the coordinate ``measurement_set``:
 - ``FIRST_TIME`` and ``LAST_TIME`` ``[phase_center]``, UTC in seconds from 1970 on;
 - ``N_TIME_USED[phase_center, frequency]``, the number of integrations that a channel of the
   image uses, and ``N_TIME_OUTSIDE_IMAGE[phase_center]``, that of the integrations whose
-  beams reach the image in no channel.
+  beams reach the image in no channel;
+- the attributes ``n_phase_center_outside_image``, the number of the other phase centres, and
+  ``n_time_outside_image``, that of all integrations whose beams reach the image in no
+  channel.
 """
 
 from __future__ import annotations
@@ -70,6 +74,10 @@ class PhaseCenters(NamedTuple):
         a row of ``places``; ``epoch``, from 1 on; ``first`` and ``last``, the times of its
         integrations (s); ``outside``, the number of integrations that do not reach the
         image; and ``distance``, that of the mean pointing from the phase centre (rad).
+    n_outside_image : int
+        The number of the other phase centres, whose beams do not reach the image.
+    n_time_outside_image : int
+        The number of all integrations whose beams do not reach the image.
     epoch_gap : float
         The gap that starts a new epoch, in seconds.
     n_time_used : numpy.ndarray, [n_entry, n_frequency]
@@ -80,6 +88,8 @@ class PhaseCenters(NamedTuple):
 
     places: np.ndarray
     entries: pd.DataFrame
+    n_outside_image: int
+    n_time_outside_image: int
     epoch_gap: float
     n_time_used: np.ndarray
     has_channels: bool
@@ -141,7 +151,13 @@ def phase_centers_in_image(phase_centers, images):
     )
     n_time_used = phase_centers["N_TIME_USED"].transpose("phase_center", "frequency")
     return PhaseCenters(
-        places, entries, epoch_gap, n_time_used.values, images.axis == "frequency"
+        places,
+        entries,
+        phase_centers.attrs["n_phase_center_outside_image"],
+        phase_centers.attrs["n_time_outside_image"],
+        epoch_gap,
+        n_time_used.values,
+        images.axis == "frequency",
     )
 
 
@@ -221,9 +237,10 @@ def phase_center_rows(images):
     text = f"{len(centers.places):,}"
     if centers.n_epochs > 1:
         text += f", observed in {centers.n_epochs} epochs"
-    n_reached = centers.entries["place"][centers.n_time_used.any(axis=1)].nunique()
-    if n_reached < len(centers.places):
-        text += f"; the image uses {n_reached:,}"
+    if centers.n_outside_image:
+        text += (
+            f"; the beams of {centers.n_outside_image:,} more do not reach the image"
+        )
     n_used = centers.n_time_used.sum(axis=0)
     fewest, most = (f"{int(number):,}" for number in (n_used.min(), n_used.max()))
     integrations = f"{span_text(fewest, most)} used"
@@ -231,7 +248,7 @@ def phase_center_rows(images):
         integrations += " in a channel"
     n_sets = centers.entries["measurement_set"].nunique()
     integrations += f", of {count_text(n_sets, 'Measurement Sets')}"
-    n_outside = int(centers.entries["outside"].sum())
+    n_outside = centers.n_time_outside_image
     if n_outside:
         integrations += f"; {n_outside:,} left out, whose beams do not reach the image"
     return [("Phase centres", text), ("Integrations", integrations)]
@@ -355,7 +372,10 @@ def _add_map_of_phase_centers(document, images, channel):
     from astroviper.distributed_applications.imaging.reports_generation.imaging_report import (
         subtitle_of,
     )
-    from astroviper.distributed_applications.reports.figure_style import number_text
+    from astroviper.distributed_applications.reports.figure_style import (
+        count_text,
+        number_text,
+    )
     from astroviper.distributed_applications.reports.report_plots import (
         end_of_scale,
         plot_phase_centers,
@@ -416,12 +436,15 @@ def _add_map_of_phase_centers(document, images, channel):
         )
     if has_numbers:
         explanation.append("Numbers: the order in which they were observed.")
-    if n_drawn < len(centers.places):
-        n_left = len(centers.places) - n_drawn
-        explanation.append(
-            f"{n_left} phase centre{'s' if n_left > 1 else ''} without an integration "
-            f"that the image uses {'are' if n_left > 1 else 'is'} not drawn."
-        )
+    for n_left, why in (
+        (len(centers.places) - n_drawn, "that only other channels use"),
+        (centers.n_outside_image, "whose beams do not reach the image"),
+    ):
+        if n_left:
+            explanation.append(
+                f"{count_text(n_left, 'phase centres')} {why} "
+                f"{'are' if n_left > 1 else 'is'} not drawn."
+            )
     if 1 < centers.n_epochs <= _MAX_DATES:
         days = [
             f"{epoch}: {_day(times.min())}"

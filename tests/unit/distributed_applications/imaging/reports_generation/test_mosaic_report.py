@@ -68,7 +68,11 @@ def _directions(places):
 def _phase_centers(rows, frequency=FREQUENCY, pointing_error=5.0 * ARCSEC):
     """The record of a run. ``rows`` holds for each phase centre of each Measurement Set
     its name, place ``(l, m)``, first and last time in days after START, the number of
-    integrations of each channel, and that of those that do not reach the image."""
+    integrations of each channel, and that of those that do not reach the image. The record
+    has those that the image uses, and the number of the others."""
+    n_time_outside = sum(row[5] for row in rows)
+    n_center = len(rows)
+    rows = [row for row in rows if any(row[4])]
     names, places, first, last, used, outside = zip(*rows, strict=True)
     ra_dec = ("phase_center", "sky_dir_label")
     attrs = {"type": "sky_coord", "units": "rad", "frame": "icrs"}
@@ -90,6 +94,10 @@ def _phase_centers(rows, frequency=FREQUENCY, pointing_error=5.0 * ARCSEC):
             "measurement_set": ("phase_center", np.array(names)),
             "frequency": frequency,
             "sky_dir_label": ["ra", "dec"],
+        },
+        attrs={
+            "n_phase_center_outside_image": n_center - len(rows),
+            "n_time_outside_image": n_time_outside,
         },
     )
 
@@ -226,16 +234,16 @@ def test_places_epochs_and_integrations():
     """Another epoch of a place and another Measurement Set of it are the same place."""
     run = _run(_phase_centers(_two_epochs()))
     centers = run.images.phase_centers
-    expected = [*PLACES, (9.0 * ARCMIN, 0.0)]
-    np.testing.assert_allclose(centers.places, expected, atol=1e-12)
+    np.testing.assert_allclose(centers.places, PLACES, atol=1e-12)
     entries = centers.entries
-    assert entries["place"].tolist() == [0, 1, 2, 3, 4, 5, 0, 1, 2, 6]
-    assert entries["epoch"].tolist() == [1] * 6 + [2] * 4
+    assert entries["place"].tolist() == [0, 1, 2, 3, 4, 5, 0, 1, 2]
+    assert entries["epoch"].tolist() == [1] * 6 + [2] * 3
     assert centers.n_epochs == 2
+    assert centers.n_outside_image == 1 and centers.n_time_outside_image == 8
     # A tenth of the time of the observation starts a new epoch.
-    assert centers.epoch_gap == pytest.approx(0.1 * 100.06 * DAY)
+    assert centers.epoch_gap == pytest.approx(0.1 * 100.022 * DAY)
     np.testing.assert_allclose(entries["distance"], 5.0 * ARCSEC, rtol=1e-3)
-    assert centers.used(0).tolist() == [4] * 6 + [2] * 3 + [0]
+    assert centers.used(0).tolist() == [4] * 6 + [2] * 3
     epochs_of_places = mosaic_report._epochs_of_places
     assert epochs_of_places(centers, 0) == {(1, 2): [0, 1, 2], (1,): [3, 4, 5]}
     assert epochs_of_places(centers, 1) == {(1,): [0, 1, 2, 3, 4, 5]}
@@ -250,16 +258,16 @@ def test_phase_centres_in_another_order_and_frame():
     )
     record["PHASE_CENTER_RA_DEC"].attrs["frame"] = "fk5"
     centers = _run(record.isel(phase_center=slice(None, None, -1))).images.phase_centers
-    np.testing.assert_allclose(centers.places[:6], PLACES, atol=1e-10)
-    assert centers.entries["epoch"].tolist() == [2] * 4 + [1] * 6
-    assert centers.entries["place"].tolist() == [6, 2, 1, 0, 5, 4, 3, 2, 1, 0]
+    np.testing.assert_allclose(centers.places, PLACES, atol=1e-10)
+    assert centers.entries["epoch"].tolist() == [2] * 3 + [1] * 6
+    assert centers.entries["place"].tolist() == [2, 1, 0, 5, 4, 3, 2, 1, 0]
 
 
 def test_map_and_table_of_the_phase_centres():
     figures, tables, texts = _sections(_run(_phase_centers(_two_epochs())))
     figure = figures["phase_centres"]
     marks = _marks(figure)
-    # The mark with the most epochs first; the place without an integration is not drawn.
+    # The mark with the most epochs first.
     np.testing.assert_allclose(marks["o"], PLACES[:3] / ARCMIN, atol=1e-6)
     np.testing.assert_allclose(marks["s"], PLACES[3:] / ARCMIN, atol=1e-6)
     # The image ends at the limit of the primary beam, 0.1, and with it its contours.
@@ -280,22 +288,22 @@ def test_map_and_table_of_the_phase_centres():
     )
     assert "The run images the sky down to 0.1." in explanation
     assert "First day of epoch 1: 2017-07-14 and 2: 2017-10-22." in explanation
-    assert "1 phase centre without an integration" in explanation
+    outside = "1 phase centre whose beams do not reach the image is not drawn."
+    assert outside in explanation and "only other channels" not in explanation
     epochs, places = tables
     assert epochs["Measurement Sets"].tolist() == [2, 1]
-    assert epochs["phase centres"].tolist() == [6, 4]
+    assert epochs["phase centres"].tolist() == [6, 3]
     assert epochs["integrations used"].tolist() == [24, 6]
-    assert epochs["of each phase centre"].tolist() == ["4", "0 to 2"]
-    assert epochs["integrations left out"].tolist() == [0, 8]
+    assert epochs["of each phase centre"].tolist() == ["4", "2"]
+    assert epochs["integrations left out"].tolist() == [0, 3]
     assert epochs["observed"].iloc[0] == ("2017-07-14 02:40 to 03:54 UTC, 1.25 hours")
-    assert places["epochs"].tolist() == ["1, 2"] * 3 + ["1"] * 3 + ["2"]
-    assert places["integrations used"].tolist() == [6] * 3 + [4] * 3 + [0]
+    assert places["epochs"].tolist() == ["1, 2"] * 3 + ["1"] * 3
+    assert places["integrations used"].tolist() == [6] * 3 + [4] * 3
     level = _primary_beam(PLACES, 1.0)
     pixel = SIZE[0] // 2 + 30, SIZE[1] // 2 - 15  # the first place
     assert float(places["primary beam"].iloc[0]) == pytest.approx(
         level[pixel], abs=5e-4
     )
-    assert places["primary beam"].iloc[-1] == "outside of the image"
     direction = SkyCoord(places.iloc[1, 0].split(" (")[0], unit=("hourangle", "deg"))
     np.testing.assert_allclose(
         [direction.ra.rad, direction.dec.rad],
@@ -306,6 +314,11 @@ def test_map_and_table_of_the_phase_centres():
         "The mean direction of the antennas in the integrations of a phase centre is at "
         "most 5 arcsec from it."
     )
+    # Data of the first channel only.
+    rows = [*_two_epochs()[:5], ("row1", PLACES[5], 0.05, 0.06, (4, 0), 0)]
+    figures, _, _ = _sections(_run(_phase_centers(rows)), channel=1)
+    explanation = figure_texts(figures["phase_centres"])[2]
+    assert "1 phase centre that only other channels use is not drawn." in explanation
 
 
 def test_noise_and_area_of_the_mosaic():
@@ -391,7 +404,10 @@ def test_noise_map_of_a_run_with_a_restoring_beam(is_kept):
 def test_rows_of_the_summary():
     run = _run(_phase_centers(_two_epochs()))
     assert mosaic_report.phase_center_rows(run.images) == [
-        ("Phase centres", "7, observed in 2 epochs; the image uses 6"),
+        (
+            "Phase centres",
+            "6, observed in 2 epochs; the beams of 1 more do not reach the image",
+        ),
         (
             "Integrations",
             "18 to 30 used in a channel, of 3 Measurement Sets; 8 left out, whose beams "

@@ -129,14 +129,15 @@ def test_the_answer_tells_how_the_image_was_made(run):
     assert record["n_psf_region"] == 16
 
     centers = result["phase_centers"]
-    of_set = centers[["N_TIME_USED", "N_TIME_OUTSIDE_IMAGE"]]
-    of_set = of_set.groupby("measurement_set").sum()
-    assert of_set.measurement_set.values.tolist() == ["first", "second", "third"]
+    of_set = centers.N_TIME_USED.groupby("measurement_set").sum()
+    assert of_set.measurement_set.values.tolist() == ["first", "second"]
     # In each of the two channels.
-    np.testing.assert_array_equal(of_set.N_TIME_USED, [[18, 18], [18, 18], [0, 0]])
-    np.testing.assert_array_equal(of_set.N_TIME_OUTSIDE_IMAGE, [2, 0, 3])
+    np.testing.assert_array_equal(of_set, [[18, 18], [18, 18]])
+    # The same one in two Measurement Sets.
+    assert centers.n_phase_center_outside_image == 1
+    assert centers.n_time_outside_image == record["n_time_outside_image"]
     np.testing.assert_allclose(
-        np.unique(centers.PHASE_CENTER_RA_DEC.values, axis=0)[:9],
+        np.unique(centers.PHASE_CENTER_RA_DEC.values, axis=0),
         np.unique(mosaic.phase_centers(field.VLA_CENTER), axis=0),
         atol=1e-12,
     )

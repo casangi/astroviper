@@ -387,17 +387,22 @@ def test_the_phase_centers_of_a_mosaic_that_scans():
     reaches_image["early"][[0, 1, 4, 7]] = False
     reaches_image["early"][[2, 5, 8], 1] = False
     centers = describe_phase_centers(ps_xdt, reaches_image)
-    assert centers.measurement_set.values.tolist() == ["early"] * 3 + ["late"] * 3
-    np.testing.assert_array_equal(centers.FIRST_TIME, [0, 1, 2, 100, 101, 102])
-    np.testing.assert_array_equal(centers.LAST_TIME, [6, 7, 8, 106, 107, 108])
+    assert centers.measurement_set.values.tolist() == ["early"] * 2 + ["late"] * 3
+    # The other set uses the phase centre that this one does not use.
+    assert centers.n_phase_center_outside_image == 0
+    assert centers.n_time_outside_image == 4
+    of_early = describe_phase_centers({"early": ps_xdt["early"]}, reaches_image)
+    assert of_early.n_phase_center_outside_image == 1
+    np.testing.assert_array_equal(centers.FIRST_TIME, [0, 2, 100, 101, 102])
+    np.testing.assert_array_equal(centers.LAST_TIME, [6, 8, 106, 107, 108])
     assert centers.FIRST_TIME.attrs["units"] == "s"
     np.testing.assert_array_equal(centers.frequency, [1e9, 2e9])
     np.testing.assert_array_equal(
-        centers.N_TIME_USED.T, [[2, 0, 3, 3, 3, 3], [2, 0, 0, 3, 3, 3]]
+        centers.N_TIME_USED.T, [[2, 3, 3, 3, 3], [2, 0, 3, 3, 3]]
     )
-    np.testing.assert_array_equal(centers.N_TIME_OUTSIDE_IMAGE, [1, 3, 0, 0, 0, 0])
-    mean_of_scan = np.array([scan[1:].mean(axis=0)] + [scan.mean(axis=0)] * 5)
-    for i, row in enumerate(np.concatenate([places, places])):
+    np.testing.assert_array_equal(centers.N_TIME_OUTSIDE_IMAGE, [1, 0, 0, 0, 0])
+    mean_of_scan = np.array([scan[1:].mean(axis=0)] + [scan.mean(axis=0)] * 4)
+    for i, row in enumerate(np.concatenate([places[[0, 2]], places])):
         center = data.to_ra_dec([data.direction_at(TANGENT_POINT, row)])[0]
         np.testing.assert_allclose(centers.PHASE_CENTER_RA_DEC[i], center, atol=1e-15)
         np.testing.assert_allclose(

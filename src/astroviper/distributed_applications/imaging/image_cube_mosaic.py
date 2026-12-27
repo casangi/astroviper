@@ -1286,9 +1286,9 @@ def image_cube_mosaic(
         with ``"measurement_equation"`` and without ``"find_continuum_first_round"``. A
         mosaic also has
 
-        * ``"phase_centers"``: an :class:`xarray.Dataset` with the phase centres and the
-          mean pointings of the data, their first and last times, and how many of their
-          integrations each image channel uses, from
+        * ``"phase_centers"``: an :class:`xarray.Dataset` with the phase centres that the
+          image uses, their mean pointings, their first and last times, and how many of
+          their integrations each image channel uses, from
           :func:`~astroviper.processing_functions.imaging.config_check.mosaic.describe_phase_centers`.
 
     Raises

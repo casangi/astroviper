@@ -324,15 +324,15 @@ def describe_phase_centers(ps_xdt, reaches_image):
     Returns
     -------
     xarray.Dataset
-        One ``phase_center`` for each phase centre of each Measurement Set, sorted by its
-        first time. The coordinate ``measurement_set`` has the name of the Measurement Set,
-        and ``frequency`` (Hz) has the channels of the image.
+        One ``phase_center`` for each phase centre of each Measurement Set that the image
+        uses, sorted by its first time. The coordinate ``measurement_set`` has the name of
+        the Measurement Set, and ``frequency`` (Hz) has the channels of the image.
 
         - ``PHASE_CENTER_RA_DEC[phase_center, sky_dir_label]``, rad,
         - ``POINTING_RA_DEC[phase_center, sky_dir_label]``, rad: where the antennas point,
           their median in each integration, and the mean over the integrations that a
-          channel uses (over all, if none is used). The pointings of an observation that
-          scans change with each integration. NaN if no direction is known.
+          channel uses. The pointings of an observation that scans change with each
+          integration.
         - ``FIRST_TIME[phase_center]`` and ``LAST_TIME[phase_center]``, as the ``time`` of
           the data,
         - ``N_TIME_USED[phase_center, frequency]``, the number of the integrations whose
@@ -340,19 +340,35 @@ def describe_phase_centers(ps_xdt, reaches_image):
           Measurement Set,
         - ``N_TIME_OUTSIDE_IMAGE[phase_center]``, the number of those whose beams reach it
           in no channel.
+
+        A survey can have thousands of other phase centres. The attribute
+        ``n_phase_center_outside_image`` is the number of those that no Measurement Set
+        uses, and ``n_time_outside_image`` that of all integrations whose beams reach the
+        image in no channel.
     """
-    rows = []
+    rows, different_centers, used_centers, n_time_outside = [], [], [], 0
     for ms_name, ms_xdt in ps_xdt.items():
         geometry_xds = ms_xdt["observation_geometry_xds"].dataset
         time = ms_xdt.time.values
         antennas = np.unique(baseline_antennas(ms_xdt))
         pointing = geometry_xds.POINTING_RA_DEC.values[:, antennas]
-        phase_center = geometry_xds.PHASE_CENTER_RA_DEC.values
         reaches = reaches_image[ms_name].values
-        for center in np.unique(phase_center, axis=0):
-            of_center = (phase_center == center).all(axis=1)
-            used = of_center & reaches.any(axis=1)
-            of_pointings = pointing[used if used.any() else of_center]
+        is_used = reaches.any(axis=1)
+        centers, number, n_time = np.unique(
+            geometry_xds.PHASE_CENTER_RA_DEC.values,
+            axis=0,
+            return_inverse=True,
+            return_counts=True,
+        )
+        # The times of a phase centre follow each other in this order.
+        times = np.split(np.argsort(number, kind="stable"), np.cumsum(n_time)[:-1])
+        in_image = np.unique(number[is_used])
+        different_centers.append(centers)
+        used_centers.append(centers[in_image])
+        n_time_outside += np.count_nonzero(~is_used)
+        for center, of_center in ((centers[i], times[i]) for i in in_image):
+            used = of_center[is_used[of_center]]
+            of_pointings = pointing[used]
             has_direction = np.isfinite(of_pointings).all(axis=-1).any(axis=1)
             offset = direction_offset(center, of_pointings[has_direction])[..., :2]
             # One antenna that looks elsewhere does not move the median.
@@ -369,9 +385,13 @@ def describe_phase_centers(ps_xdt, reaches_image):
                     time[of_center].min(),
                     time[of_center].max(),
                     np.count_nonzero(reaches[of_center], axis=0),
-                    np.count_nonzero(of_center & ~used),
+                    of_center.size - used.size,
                 )
             )
+    n_center, n_used_center = (
+        len(np.unique(np.concatenate(of_sets), axis=0))
+        for of_sets in (different_centers, used_centers)
+    )
     rows.sort(key=lambda row: row[3])
     names, center, pointing, first, last, n_used, n_outside = (
         np.array(column) for column in zip(*rows, strict=True)
@@ -392,5 +412,9 @@ def describe_phase_centers(ps_xdt, reaches_image):
             "measurement_set": ("phase_center", names),
             "frequency": next(iter(reaches_image.values())).image_frequency.values,
             "sky_dir_label": geometry_xds.sky_dir_label.values,
+        },
+        attrs={
+            "n_phase_center_outside_image": n_center - n_used_center,
+            "n_time_outside_image": n_time_outside,
         },
     )
