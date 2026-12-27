@@ -356,10 +356,12 @@ def test_an_image_with_only_one_of_q_and_u(plane):
 
 
 def test_the_threads(monkeypatch):
-    """Each subtracts the sources from ten rows at a time."""
-    monkeypatch.setattr(module, "_N_ROW", 10)
+    """One subtracts the sources from the whole image, and four from ten rows and 23 columns
+    at a time."""
     images = []
-    for n_thread in (1, 4):
+    for n_thread, n_row, n_column in ((1, 1000, 1000), (4, 10, 23)):
+        monkeypatch.setattr(module, "_N_ROW", n_row)
+        monkeypatch.setattr(module, "_N_COLUMN", n_column)
         images.append(_image(_missing().astype(np.float32), BEFORE))
         _fit(images[-1], n_thread=n_thread)
     xr.testing.assert_equal(*images)

@@ -64,6 +64,10 @@ DIRECT_STAGE_IMPORTS = {
         "astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_bytes",
     ): "the memory of the deconvolver, for the memory estimate of a task",
     (
+        "distributed_applications/imaging/task_memory.py",
+        "astroviper.processing_functions.imaging.model_update.fit_point_sources_bytes",
+    ): "the memory of the fit of the point sources, for the memory estimate of a task",
+    (
         "node_tasks/imaging/image_continuum_single_field.py",
         "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights",
     ): "the graph nodes of the continuum's global imaging weights",

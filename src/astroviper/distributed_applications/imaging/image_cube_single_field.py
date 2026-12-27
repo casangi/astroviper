@@ -3386,9 +3386,9 @@ def calculate_mapping_parallelism_for_cube_imaging(
         (:func:`~astroviper.distributed_applications.imaging.task_memory.memory_beside_images`).
         ``None`` (default): not counted.
     deconvolver_bytes : int, optional
-        What its model update needs at most, once, with an automatic mask, which is made
-        before the deconvolver starts. The size of the clean mask sets the true value.
-        Default 0.
+        What its model update needs at most, once, with an automatic mask and the fit of the
+        point sources, which are ready before the deconvolver starts. The size of the clean
+        mask sets the true value. Default 0.
     degridder_bytes : int, optional
         What the degridder for the faint pixels of a sky model needs at most, once. It is
         used only if the sky model gets many pixels. Default 0. The deconvolver and the

@@ -78,6 +78,18 @@ class TestPeakAbsSigned:
 
 
 class TestAbsMaxAndSum:
+    def test_extrema(self, plane, mask):
+        assert imgstats.plane_extrema(plane) == (-9.0, 8.5)
+        assert imgstats.plane_extrema(plane + 10.0) == (1.0, 18.5)
+        selected = np.where(mask, plane, 0.0)
+        assert imgstats.plane_extrema(plane, mask) == (selected.min(), selected.max())
+        # With a mask 0 counts, too.
+        assert imgstats.plane_extrema(plane + 10.0, mask)[0] == 0.0
+        assert imgstats.plane_extrema(plane - 10.0, mask)[1] == 0.0
+        plane[2099, 599] = np.nan
+        mask[2099, 599] = True
+        assert np.isnan(imgstats.plane_extrema(plane, mask)).all()
+
     def test_abs_max(self, plane):
         assert imgstats.plane_abs_max(plane) == np.abs(plane).max()
         plane[3, 3] = np.nan

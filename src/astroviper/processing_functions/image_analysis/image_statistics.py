@@ -314,6 +314,39 @@ def plane_peak_abs_signed(plane, mask=None):
     return float(plane[best_index])
 
 
+def plane_extrema(plane, mask=None):
+    """
+    Smallest and largest value of a plane, without a copy of the plane.
+
+    Not a number propagates, as with ``plane.min()``. With a mask the results are
+    those of ``np.where(mask, plane, 0)``: a selected pixel that is not a number
+    gives NaN, and a plane with no selected pixel gives 0.
+
+    Parameters
+    ----------
+    plane : numpy.ndarray
+        2-D image plane.
+    mask : numpy.ndarray, optional
+        Array of the same shape; only pixels where ``mask`` is nonzero count.
+
+    Returns
+    -------
+    smallest, largest : float
+        Computed block by block.
+    """
+    # Half a block: the system gives memory for larger arrays page by page, each time anew.
+    rows = max(1, _rows_per_block(plane) // 2)
+    extrema = [] if mask is None else [0.0]
+    for start in range(0, plane.shape[0], rows):
+        block = plane[start : start + rows]
+        if mask is not None:
+            block = block[mask[start : start + rows] != 0]
+            if not block.size:
+                continue
+        extrema += [block.min(), block.max()]
+    return float(np.min(extrema)), float(np.max(extrema))
+
+
 def plane_abs_max(plane, mask=None):
     """
     Largest absolute value of a plane, without a copy of the plane.
@@ -335,21 +368,8 @@ def plane_abs_max(plane, mask=None):
         ``np.abs(plane).max()``, or ``np.where(mask, np.abs(plane), 0).max()``
         with a mask, computed block by block.
     """
-    # Half a block: the system gives memory for larger arrays page by page, each time anew.
-    rows = max(1, _rows_per_block(plane) // 2)
-    best = np.float64(-np.inf if mask is None else 0.0)
-    for start in range(0, plane.shape[0], rows):
-        block = plane[start : start + rows]
-        if mask is None:
-            block = np.abs(block)
-        else:
-            is_outside = mask[start : start + rows] == 0
-            if is_outside.all():
-                continue
-            block = np.abs(block)
-            block[is_outside] = 0.0
-        best = np.maximum(best, block.max())
-    return float(best)
+    smallest, largest = plane_extrema(plane, mask)
+    return max(abs(smallest), abs(largest))
 
 
 def plane_abs_sum(plane):

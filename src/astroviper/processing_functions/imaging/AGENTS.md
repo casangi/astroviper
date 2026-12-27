@@ -159,8 +159,8 @@ and parallactic angle.
   it, so no flux is counted twice.
 - Where the PSF of a source is not that of the fit, the fit leaves false peaks all over the
   image. The deconvolver must not clean them, because false components beside a source hold
-  up its fit. So the fit returns the level for the deconvolver, which can be above
-  `threshold_per_cycle` of cycle control.
+  up its fit. So the fit returns the level for the deconvolver, also for the regions of a
+  mosaic, which can be above `threshold_per_cycle` of cycle control.
 - A test about components on pixels needs `max_point_sources: 0`: with the default the
   sources of the tests are in the list, also those on pixels.
 - The residual, the model and the apparent restored image are the sky times
@@ -380,9 +380,10 @@ FFTs and the factor of the layer.
   (`distributed_applications/imaging/task_memory.py`). `aw_projection_sizes` gives the
   size of the uv grid, for `gridder_bytes`, and that of the tables; `degridder_bytes`
   all that the degridder needs. `region_psf_bytes` and `model_update_by_regions_bytes`
-  are for the regions of a mosaic, `deconvolver_bytes` for another model update, and
-  `auto_mask_bytes` for an automatic mask. When one of these steps gets a new array,
-  count it there, too: the tests compare the numbers with measured peaks.
+  are for the regions of a mosaic, `deconvolver_bytes` for another model update,
+  `fit_point_sources_bytes` for the fit of the point sources, and `auto_mask_bytes` for an
+  automatic mask. When one of these steps gets a new array, count it there, too: the tests
+  compare the numbers with measured peaks.
 - `aw_projection_grid` and `aw_projection_degrid` call the kernel `aw` of `kernels`:
   the C++ reference, or its fast version, which is 3 to 7 times as fast.
   `aw_projection_grid_numpy` and `aw_projection_degrid_numpy` are the oracle of the C++ one:

@@ -28,6 +28,9 @@ from astroviper.processing_functions.imaging.gridders.gridder_bytes import gridd
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_bytes import (
     deconvolver_bytes,
 )
+from astroviper.processing_functions.imaging.model_update.fit_point_sources_bytes import (
+    fit_point_sources_bytes,
+)
 from astroviper.processing_functions.imaging.model_update.model_update_by_regions_bytes import (
     model_update_by_regions_bytes,
 )
@@ -255,6 +258,26 @@ def test_the_automatic_mask_with_beam_models():
         )
         needs = memory_beside_images(ps_xdt, img_xds, arguments, CUBE_SINGLE_FIELD)
         assert needs["deconvolver_bytes"] == of_mask + kept
+
+
+def test_the_fit_of_the_point_sources():
+    """It ends before the deconvolver starts: the larger one counts. With a clean box it has
+    a mask, one byte for each pixel."""
+    ps_xdt, img_xds = {"ms_0": measurement_set([2e9], 1, 1, "c8")}, image(n_per_cell=20)
+    shape = (2000, 2400)
+    of_fits = [fit_point_sources_bytes(shape, n, np.float32, 2) for n in (100, 1000)]
+    cleaning, box = of_deconvolver("hogbom"), 4 * 2000 * 2400
+    assert of_fits[0] < cleaning < of_fits[1]
+    kept = 2 * 4 * 1000 * 12  # two sky models: 8 + 4 bytes for a pixel in four planes
+    for n_source, clean_box, expected in (
+        (100, None, cleaning),
+        (1000, None, of_fits[1]),
+        (1000, (10, 60, 20, 70), of_fits[1] + box),
+    ):
+        controls = {**CLEANED, "max_point_sources": n_source, "clean_box": clean_box}
+        arguments = config(deconvolver="hogbom", cycle_control_params=controls)
+        needs = memory_beside_images(ps_xdt, img_xds, arguments, CUBE_SINGLE_FIELD)
+        assert needs["deconvolver_bytes"] == expected + kept
 
 
 def test_the_start_of_the_graphics_card_counts_once():

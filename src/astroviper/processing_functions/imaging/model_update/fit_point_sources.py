@@ -31,7 +31,6 @@ sources: with the right PSF the last model update has left nothing to correct in
 and in their places.
 """
 
-from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from typing import NamedTuple
 
@@ -43,6 +42,7 @@ from astroviper.processing_functions.coordinates.coordinate_transforms import (
 )
 from astroviper.processing_functions.image_analysis.image_statistics import (
     SCAN_BLOCK_ELEMENTS,
+    plane_extrema,
 )
 from astroviper.processing_functions.image_analysis.image_values_at import (
     image_derivatives_at,
@@ -54,6 +54,10 @@ from astroviper.processing_functions.imaging.model_update.model_update_levels im
     make_ring,
     pixels_to_widths,
 )
+from astroviper.processing_functions.imaging.model_update.subtract_response import (
+    slices,
+)
+from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     STOKES,
     image_reference_direction,
@@ -86,8 +90,6 @@ _FARTHEST_NEIGHBOUR = 1.5
 # components of point sources between the pixels have up to 0.2, those of a source as wide as
 # the clean beam 0.3 and more.
 _LARGEST_NEIGHBOURS = 0.2
-# So many components are looked at together.
-_N_COMPONENT = 1024
 # Of two listed sources that came closer to each other than this, the fainter one leaves the
 # list: the residual image hardly tells them apart.
 _SMALLEST_DISTANCE_OF_LISTED = 0.5
@@ -107,8 +109,8 @@ _SMALLEST_FLUX = 0.5
 # A change of a source is subtracted from the residual image where the sidelobes of its PSF
 # make more of it than this part of threshold_per_cycle.
 _LEFT_OUT = 0.03
-# A thread subtracts the sources from so many rows of the image at a time.
-_N_ROW = 128
+# A thread subtracts a source from so many rows and columns of the image at a time.
+_N_ROW, _N_COLUMN = 128, 1024
 # The second ring around a source, in widths of the clean beam: outside of a source that is
 # narrower than the beam. The even emission in the first ring (make_ring) may exceed that in
 # the second one by these parts of the fitted flux and of threshold_per_cycle.
@@ -473,11 +475,24 @@ def _fit_channel(
         np.minimum(np.abs(at_listed), correction),
         _STEEPEST_SLOPE * step * flux[:n_before, 0],
     ).max(initial=0.0)
-    false_peak = min(error, _LARGEST_FALSE_PEAK * _depth(residual[0], mask))
-    if is_active[0] and false_peak > levels[0] > 0.0:
-        # As cycle control does, the other planes follow Stokes I.
-        levels = levels * (false_peak / levels[0])
+    if is_active[0]:
+        levels = _levels_above_false_peaks(residual[0], mask, error, levels)
     return _Sources(now.place[is_there], flux[is_there]), n_changed, levels
+
+
+def _levels_above_false_peaks(residual, mask, error, levels):
+    """The levels of the deconvolver, ``[n_plane]``: ``levels``, or higher ones if the fit has
+    left false peaks above that of Stokes I.
+
+    ``residual`` is Stokes I, and ``error`` the largest one that the fit has corrected in a
+    listed source, in Jy per beam: no false peak is higher.
+    """
+    if not error > levels[0] > 0.0:
+        return levels
+    smallest, _ = plane_extrema(residual, mask)
+    false_peak = min(error, -_LARGEST_FALSE_PEAK * smallest)
+    # As cycle control does, the other planes follow Stokes I.
+    return levels * max(1.0, false_peak / levels[0])
 
 
 def _fit_intensity(residual, lacks, place_before, smallest, level, channel):
@@ -521,33 +536,16 @@ def _fit_place(residual, lacks, place_before, smallest, level, channel):
     last = np.array(residual.shape) - 1
     is_there = np.isfinite(smallest) & _are_apart(place, flux, channel.to_widths)
     for _ in range(_N_ROUND):
-        here, n, pixels = place[is_there], np.count_nonzero(is_there), nearest[is_there]
-        if not n:
+        here = place[is_there]
+        if not len(here):
             break
-        found = image_derivatives_at(residual, here, 1, pixels)
-        response = _responses(here, pixels, lacks.place, nearest, channel, 1)
-        found += np.einsum("ijab,j->iab", response, lacks.flux[:, 0])
-        psf = _responses(here, pixels, here, pixels, channel, 2)
-        found -= np.einsum("ijab,j->iab", psf[..., :2, :2], flux[is_there])
-        value, slope_l, slope_m = psf[..., 0, 0], psf[..., 1, 0], psf[..., 0, 1]
-        # The rows are the image and its slopes along l and m; the columns the change of the
-        # flux and its moments along l and m. A step to larger l lowers the image at the old
-        # place by the slope there.
-        matrix = np.block(
-            [
-                [value, -slope_l, -slope_m],
-                [slope_l, -psf[..., 2, 0], -psf[..., 1, 1]],
-                [slope_m, -psf[..., 1, 1], -psf[..., 0, 2]],
-            ]
+        change, moment = _change_and_moment(
+            residual, lacks, here, flux[is_there], nearest, is_there, channel
         )
-        right = np.concatenate([found[:, 0, 0], found[:, 1, 0], found[:, 0, 1]])
-        with _LINEAR_ALGEBRA_LOCK:
-            solution = np.linalg.solve(matrix, right)
-        change, moment = np.split(solution, [n])
         new_flux = flux[is_there] + change
         has_flux = new_flux > smallest[is_there]
         step = here - place_before[is_there]
-        step[has_flux] += moment.reshape(2, n).T[has_flux] / new_flux[has_flux, None]
+        step[has_flux] += moment[has_flux] / new_flux[has_flux, None]
         length = np.linalg.norm(step, axis=1)
         step *= np.minimum(1.0, _LARGEST_STEP / np.maximum(length, _LARGEST_STEP))[
             :, None
@@ -567,6 +565,37 @@ def _fit_place(residual, lacks, place_before, smallest, level, channel):
         [residual], lacks, place, is_there, place_before, channel
     )[:, 0]
     return place, flux
+
+
+def _change_and_moment(residual, lacks, here, flux, nearest, is_there, channel):
+    """The unknowns of the sources that are there, for the places ``here [n_there, 2]`` and
+    the ``flux [n_there]``: the change of the flux, ``[n_there]``, and its moments along ``l``
+    and ``m``, ``[n_there, 2]``."""
+    pixels = nearest[is_there]
+    found = image_derivatives_at(residual, here, 1, pixels)
+    found += np.einsum(
+        "ijab,j->iab",
+        _responses(here, pixels, lacks.place, nearest, channel, 1),
+        lacks.flux[:, 0],
+    )
+    psf = _responses(here, pixels, here, pixels, channel, 2)
+    found -= np.einsum("ijab,j->iab", psf[..., :2, :2], flux)
+    value, slope_l, slope_m = psf[..., 0, 0], psf[..., 1, 0], psf[..., 0, 1]
+    # The rows are the image and its slopes along l and m; the columns the change of the flux
+    # and its moments along l and m. A step to larger l lowers the image at the old place by
+    # the slope there.
+    matrix = np.block(
+        [
+            [value, -slope_l, -slope_m],
+            [slope_l, -psf[..., 2, 0], -psf[..., 1, 1]],
+            [slope_m, -psf[..., 1, 1], -psf[..., 0, 2]],
+        ]
+    )
+    right = np.concatenate([found[:, 0, 0], found[:, 1, 0], found[:, 0, 1]])
+    with _LINEAR_ALGEBRA_LOCK:
+        solution = np.linalg.solve(matrix, right)
+    change, of_l, of_m = np.split(solution, 3)
+    return change, np.stack([of_l, of_m], axis=1)
 
 
 def _are_apart(place, flux, to_widths):
@@ -626,20 +655,20 @@ def _responses(places, pixels, sources, nearest, channel, n_derivative):
     numpy.ndarray, [n_place, n_source, n_derivative + 1, n_derivative + 1]
     """
     middle = np.array(channel.psfs.shape[1:]) // 2
-    offset = places[:, None] - sources + middle
-    window = pixels[:, None] - nearest + middle
-    found = np.zeros((*offset.shape[:2], n_derivative + 1, n_derivative + 1))
+    found = np.zeros((len(places), len(sources), n_derivative + 1, n_derivative + 1))
     region = _regions_of(nearest, channel)
     for number in np.unique(region):
         of_region = region == number
+        offset = places[:, None] - sources[of_region] + middle
+        window = pixels[:, None] - nearest[of_region] + middle
         values = image_derivatives_at(
             channel.psfs[number],
-            offset[:, of_region].reshape(-1, 2),
+            offset.reshape(-1, 2),
             n_derivative,
-            window[:, of_region].reshape(-1, 2),
+            window.reshape(-1, 2),
             is_zero_outside=True,
         )
-        found[:, of_region] = values.reshape(found[:, of_region].shape)
+        found[:, of_region] = values.reshape(*offset.shape[:2], *found.shape[2:])
     return found
 
 
@@ -704,54 +733,51 @@ def _exchange(residual, old, new, place_before, levels, channel):
         last = nearest[source] + np.minimum(half + 1, shape_of_psf - middle + reach)
         windows.append((np.maximum(first, 0), np.minimum(last, residual[0].shape)))
 
-    def exchange_rows(first_row):
-        """The change of ``_N_ROW`` rows of the image."""
+    def exchange(source, first, last):
+        """The change of the pixels from ``first`` to ``last`` by one source."""
+        # The same pixels in the PSF, and those that the convolution needs around them.
+        start, stop = (edge - nearest[source] + middle for edge in (first, last))
+        wide_start = np.maximum(start - reach, -reach)
+        wide = _cut_out(
+            channel.psfs[region[source]],
+            wide_start,
+            np.minimum(stop + reach, shape_of_psf + reach),
+        )
+        responses = []
+        for of_list, of_axes in zip((old, new), weights, strict=True):
+            response = wide
+            if np.any(of_list.place[source] != nearest[source]):
+                for axis, of_axis in enumerate(of_axes):
+                    response = convolve1d(
+                        response, of_axis[source], axis=axis, mode="constant"
+                    )
+            responses.append(response[slices(start - wide_start, stop - wide_start)])
+        before, after = responses
+        for plane, image in enumerate(residual):
+            gain, loss = old.flux[source, plane], new.flux[source, plane]
+            if gain or loss:
+                image[slices(first, last)] += float(gain) * before - float(loss) * after
+
+    def exchange_rows(rows):
         for source, (first, last) in zip(changed, windows, strict=True):
-            first = np.maximum(first, [first_row, 0])
-            last = np.minimum(last, [first_row + _N_ROW, last[1]])
-            if first[0] >= last[0]:
-                continue
-            # The same pixels in the PSF, and those that the convolution needs around them.
-            start, stop = (edge - nearest[source] + middle for edge in (first, last))
-            wide_start = np.maximum(start - reach, -reach)
-            wide = _cut_out(
-                channel.psfs[region[source]],
-                wide_start,
-                np.minimum(stop + reach, shape_of_psf + reach),
-            )
-            responses = []
-            for of_list, of_axes in zip((old, new), weights, strict=True):
-                response = wide
-                if np.any(of_list.place[source] != nearest[source]):
-                    for axis, of_axis in enumerate(of_axes):
-                        response = convolve1d(
-                            response, of_axis[source], axis=axis, mode="constant"
-                        )
-                responses.append(
-                    response[_slices(start - wide_start, stop - wide_start)]
-                )
-            before, after = responses
-            for plane, image in enumerate(residual):
-                gain, loss = old.flux[source, plane], new.flux[source, plane]
-                if gain or loss:
-                    image[_slices(first, last)] += (
-                        float(gain) * before - float(loss) * after
+            row, end = max(first[0], rows.start), min(last[0], rows.stop)
+            if row < end:
+                for column in range(first[1], last[1], _N_COLUMN):
+                    exchange(
+                        source,
+                        np.array([row, column]),
+                        np.array([end, min(column + _N_COLUMN, last[1])]),
                     )
 
-    # Each thread has its own rows. The result does not depend on their number.
-    with ThreadPoolExecutor(channel.n_thread) as pool:
-        for _ in pool.map(exchange_rows, range(0, len(residual[0]), _N_ROW)):
-            pass
-
-
-def _slices(first, last):
-    return tuple(slice(*edges) for edges in zip(first, last, strict=True))
+    # The result does not depend on the number of threads.
+    shape = residual[0].shape
+    for_row_blocks(exchange_rows, shape, channel.n_thread, _N_ROW * shape[1])
 
 
 def _cut_out(image, first, last):
     """The pixels of an image from ``first`` to ``last``, with zeros beyond its ends."""
     inside = np.maximum(first, 0), np.minimum(last, image.shape)
-    cut = image[_slices(*inside)]
+    cut = image[slices(*inside)]
     beyond = np.stack([inside[0] - first, last - inside[1]], axis=1)
     return np.pad(cut, beyond) if beyond.any() else cut
 
@@ -818,17 +844,18 @@ def _new_places(residual, model, mask, known, levels, is_active, n_free, channel
         distance = _in_widths(others - place, channel.to_widths)
         return np.any(distance < _SMALLEST_DISTANCE)
 
-    level = max(levels[0], _SMALLEST_PEAK * _depth(residual[0], mask))
+    smallest, largest = plane_extrema(residual[0], mask)
+    level = max(levels[0], -_SMALLEST_PEAK * smallest)
+    candidates = [_lone_components(model[0], mask, level, n_free, channel)]
+    if largest > level:
+        candidates.append(_peaks(residual[0], mask, level))
+    pixels = np.unique(np.concatenate(candidates))
     of_residual, of_model = residual[0].reshape(-1), model[0].reshape(-1)
-    pixels = np.union1d(
-        _peaks(residual[0], mask, level),
-        _lone_components(model[0], mask, level, n_free, channel),
-    )
     brightness = of_residual[pixels] + of_model[pixels]
     for pixel in pixels[np.argsort(-brightness, kind="stable")]:
         at = np.array(np.divmod(pixel, shape[1]))
         first, last = np.maximum(at - reach, 0), np.minimum(at + reach + 1, shape)
-        window = _slices(first, last)
+        window = slices(first, last)
         psf = channel.psfs[_regions_of(at[None], channel)[0]]
         has_component = np.any([model[plane][window] != 0 for plane in active], axis=0)
         components = np.argwhere(has_component) + first
@@ -839,7 +866,7 @@ def _new_places(residual, model, mask, known, levels, is_active, n_free, channel
         )
         # A component beside the peak can be brighter than what is left there.
         corner = np.maximum(at - first - 2, 0)
-        beside = whole[_slices(corner, at - first + 3)]
+        beside = whole[slices(corner, at - first + 3)]
         top = corner + np.unravel_index(beside.argmax(), beside.shape)
         if not whole[tuple(top)] > level:
             continue
@@ -868,14 +895,6 @@ def _new_places(residual, model, mask, known, levels, is_active, n_free, channel
         if len(places) == n_free:
             break
     return np.array(places).reshape(-1, 2)
-
-
-def _depth(residual, mask):
-    """The size of the most negative residual in the clean mask. It tells how large the
-    sidelobes of what the fit cannot describe are: they have both signs, and a source is
-    positive."""
-    in_mask = True if mask is None else mask != 0
-    return -float(residual.min(where=in_mask, initial=0.0))
 
 
 def _on_pixels(components, flux, psf, first, last):
@@ -936,8 +955,9 @@ def _lone_components(model, mask, level, n_most, channel):
     # taken or left out for this reason does no harm: the tests of a new source follow.
     steps = channel.around[:, 0] * model.shape[1] + channel.around[:, 1]
     lone = peaks[:0]
-    for first in range(0, len(peaks), _N_COMPONENT):
-        some = peaks[first : first + _N_COMPONENT]
+    n_together = max(1, SCAN_BLOCK_ELEMENTS // len(steps))
+    for first in range(0, len(peaks), n_together):
+        some = peaks[first : first + n_together]
         flux = of_model.take(some[:, None] + steps, mode="clip")
         neighbours = np.abs(flux[:, is_far]).sum(axis=1)
         is_lone = neighbours <= _LARGEST_NEIGHBOURS * flux[:, ~is_far].sum(axis=1)
@@ -947,25 +967,25 @@ def _lone_components(model, mask, level, n_most, channel):
     return lone[:n_most]
 
 
-def _peaks(residual, mask, level):
+def _peaks(image, mask, level):
     """The pixels of the mask above the level that none of their neighbours exceeds, as
     indices into the flat plane, the brightest first."""
-    n_l, n_m = residual.shape
+    n_l, n_m = image.shape
     n_row = max(1, SCAN_BLOCK_ELEMENTS // n_m)
-    above = []
+    peaks = []
     for first in range(0, n_l, n_row):
         rows = slice(first, first + n_row)
-        is_above = residual[rows] > level
+        is_above = image[rows] > level
         if mask is not None:
             is_above &= mask[rows] != 0
-        above.append(first * n_m + np.flatnonzero(is_above))
-    above = np.concatenate(above)
-    size = residual.reshape(-1)[above]
-    l, m = np.divmod(above, n_m)  # noqa: E741
-    is_peak = np.ones(len(above), dtype=bool)
-    for step_l, step_m in np.ndindex(3, 3):
-        beside_l = np.clip(l + step_l - 1, 0, n_l - 1)
-        beside_m = np.clip(m + step_m - 1, 0, n_m - 1)
-        is_peak &= size >= residual[beside_l, beside_m]
-    peaks = above[is_peak]
-    return peaks[np.argsort(-size[is_peak], kind="stable")]
+        l, m = np.nonzero(is_above)  # noqa: E741
+        l += first  # noqa: E741
+        size = image[l, m]
+        is_peak = np.ones(len(size), dtype=bool)
+        for step_l, step_m in np.ndindex(3, 3):
+            beside_l = np.clip(l + step_l - 1, 0, n_l - 1)
+            beside_m = np.clip(m + step_m - 1, 0, n_m - 1)
+            is_peak &= size >= image[beside_l, beside_m]
+        peaks.append(l[is_peak] * n_m + m[is_peak])
+    peaks = np.concatenate(peaks)
+    return peaks[np.argsort(-image.reshape(-1)[peaks], kind="stable")]

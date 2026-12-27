@@ -112,10 +112,15 @@ def _model_update_bytes(img_xds, config, of_regions):
     from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_bytes import (
         deconvolver_bytes,
     )
+    from astroviper.processing_functions.imaging.model_update.fit_point_sources_bytes import (
+        fit_point_sources_bytes,
+    )
 
     shape = _residual_shape(img_xds)
     dtype = _image_dtype(config)
     controls = config["cycle_control_params"]
+    # One byte for each pixel.
+    of_box = int(np.prod(shape)) if controls.get("clean_box") is not None else 0
     n_bytes = of_regions
     if of_regions is None:
         n_bytes = deconvolver_bytes(
@@ -130,8 +135,16 @@ def _model_update_bytes(img_xds, config, of_regions):
     if controls.get("refinement_fraction") is not None:
         # One byte for each pixel: where a step of a model update may place a component.
         # One more for the mask inside a clean box.
-        has_box = controls.get("clean_box") is not None
-        n_bytes += (1 + has_box) * int(np.prod(shape))
+        n_bytes += int(np.prod(shape)) + of_box
+    if controls.get("max_point_sources"):
+        # The fit of the point sources ends before the deconvolver starts.
+        of_fit = fit_point_sources_bytes(
+            shape[-2:],
+            controls["max_point_sources"],
+            dtype,
+            config["processing_function_threads"],
+        )
+        n_bytes = max(n_bytes, of_fit + of_box)
     mask_params = config["auto_mask_params"]
     if mask_params is not None:
         if config["beam_models"] is not None:
