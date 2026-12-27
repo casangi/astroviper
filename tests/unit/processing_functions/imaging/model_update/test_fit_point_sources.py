@@ -6,6 +6,7 @@ the exact interferometer."""
 import numpy as np
 import pytest
 import xarray as xr
+from scipy.ndimage import gaussian_filter
 
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     sin_project,
@@ -172,6 +173,29 @@ def _missing(sources=(*KNOWN, *NEW), before=BEFORE):
     return _planes(sources) - _planes(before)
 
 
+def _two_regions(*psfs):
+    """The images of these point spread functions in two regions that meet between the rows 27
+    and 28."""
+    of_regions = np.stack([psf(X - 24, Y - 32) for psf in psfs])
+    return xr.Dataset(
+        {
+            "POINT_SPREAD_FUNCTION": (
+                ("time", "frequency", "region", "l", "m"),
+                of_regions[None, None],
+            ),
+            "SQUARE_PIXELS": (
+                ("square", "l_m_limit"),
+                np.array([[0, 28, 0, 64], [28, 48, 0, 30], [28, 48, 30, 64]]),
+            ),
+            "REGION_OF_SQUARE": (("frequency", "square"), np.array([[0, 1, 1]])),
+        }
+    )
+
+
+def _wider_psf(x, y):
+    return _psf(x, y, 0.12, (6.0, 4.8, 0.3))
+
+
 def test_known_and_new_sources():
     """All are fitted together, flux and place. The step of the second one is 0.36 pixels."""
     img_xds = _image(_missing(), BEFORE)
@@ -186,35 +210,62 @@ def test_known_and_new_sources():
 
 
 def test_the_point_spread_functions_of_the_regions():
-    """Of two regions that meet between the rows 27 and 28. A source has the one of its
-    pixel, also for its sidelobes beyond the border."""
-
-    def wider(x, y):
-        return _psf(x, y, 0.12, (6.0, 4.8, 0.3))
-
+    """A source has the one of its pixel, also for its sidelobes beyond the border."""
     sources = [*KNOWN, *NEW, ((27.6, 12.3), (0.7, 0.1, 0.0, 0.0))]
     in_first = [source for source in sources if round(source[0][0]) < 28]
     in_second = [source for source in sources if round(source[0][0]) >= 28]
     assert len(in_first) == 4 and in_second[-1] == sources[-1]
-    residual = _planes(in_first) + _planes(in_second, wider)
-    psfs = np.stack([psf(X - 24, Y - 32) for psf in (wider, _psf)])
-    region_psf_xds = xr.Dataset(
-        {
-            "POINT_SPREAD_FUNCTION": (
-                ("time", "frequency", "region", "l", "m"),
-                psfs[None, None],
-            ),
-            "SQUARE_PIXELS": (
-                ("square", "l_m_limit"),
-                np.array([[0, 28, 0, 64], [28, 48, 0, 30], [28, 48, 30, 64]]),
-            ),
-            "REGION_OF_SQUARE": (("frequency", "square"), np.array([[1, 0, 0]])),
-        }
-    )
+    residual = _planes(in_first) + _planes(in_second, _wider_psf)
     img_xds = _image(residual)
-    _fit(img_xds, region_psf_xds=region_psf_xds)
+    _fit(img_xds, region_psf_xds=_two_regions(_psf, _wider_psf))
     _assert_listed(img_xds, sources)
     assert np.abs(img_xds.SKY_RESIDUAL).max() < LEVEL
+
+
+def test_the_quick_test_of_all_candidates(monkeypatch):
+    """Wide emission with noise has many peaks. The quick test rules out nearly all of them,
+    and none that the test of a single one takes: the list and both images have the same bits
+    as without it. The sources lie in two regions and at the end of the image, and three have
+    components on the pixels beside them already."""
+    rng = np.random.default_rng(7)
+    noise = gaussian_filter(rng.normal(size=(4, *X.shape)), (0, 1.5, 1.5))
+    residual = 0.03 * noise / noise.std()
+    residual[0] += 0.6 * np.exp(-((X - 22) ** 2 + (Y - 30) ** 2) / 600.0)
+    model = np.zeros_like(residual)
+    places = [(10.3, 12.4), (27.6, 12.3), (36.1, 45.7), (0.6, 62.7), (46.8, 30.2)]
+    for number, (x, y) in enumerate(places):
+        psf = _wider_psf if round(x) >= 28 else _psf
+        flux = 1.0 + 0.5 * number
+        if number < 3:
+            pixel = round(x) + 1, round(y)
+            model[0][pixel] = 0.6 * flux
+            residual[0] -= model[0][pixel] * psf(X - pixel[0], Y - pixel[1])
+        residual[0] += flux * psf(X - x, Y - y)
+    look_for_point_sources = module.look_for_point_sources
+
+    def fitted():
+        tested = []
+
+        def look(*args):
+            tested.append(args)
+            return look_for_point_sources(*args)
+
+        monkeypatch.setattr(module, "look_for_point_sources", look)
+        img_xds = _image(residual.astype(np.float32))
+        img_xds["SKY_MODEL"] = DIMS, model[None, None].astype(np.float32)
+        _fit(img_xds, region_psf_xds=_two_regions(_psf, _wider_psf))
+        return img_xds, len(tested)
+
+    found, n_tested = fitted()
+    monkeypatch.setattr(
+        module, "_can_be_new", lambda _, __, pixels, *_____: pixels >= 0
+    )
+    expected, n_candidates = fitted()
+    xr.testing.assert_equal(found, expected)
+    listed = np.array([place for place, _ in _listed(found)])
+    nearest = np.linalg.norm(listed[:, None] - np.array(places), axis=2).min(axis=0)
+    assert len(listed) == len(places) and nearest.max() < 0.2
+    assert n_candidates > 40 and n_tested < 15
 
 
 def test_the_residual_image_lacks_the_listed_sources():

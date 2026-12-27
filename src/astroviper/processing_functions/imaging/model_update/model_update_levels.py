@@ -179,6 +179,18 @@ def _point_sources(residual, model, pixels, ring):
     return pixels[is_at_centre], squared[is_at_centre]
 
 
+def smallest_fall(ring):
+    """The least that the residual falls off from the pixel of a point source to its ring, as
+    a part of the value at the pixel (:func:`point_source_pixels`).
+
+    Parameters
+    ----------
+    ring : tuple
+        From :func:`make_ring`.
+    """
+    return _SMALLEST_MEASURE * (1.0 - ring[1])
+
+
 def look_for_point_sources(residual, model, pixels, ring):
     """Where the residual looks like a point source, and where this source lies.
 
@@ -200,7 +212,7 @@ def look_for_point_sources(residual, model, pixels, ring):
         Distance of the source from the centre of the pixel along ``l`` and ``m``, in pixels.
         Infinite if the component and the residual together have no flux.
     """
-    steps, mean_of_point_source, offset_of_difference = ring
+    steps, _, offset_of_difference = ring
     n_term, n_l, n_m = residual.shape
     residual, model = residual.reshape(n_term, -1), model.reshape(n_term, -1)
 
@@ -215,7 +227,7 @@ def look_for_point_sources(residual, model, pixels, ring):
     around = residual[:, np.where(is_inside, ring_l * n_m + ring_m, pixels)]
     around = np.einsum("tsn,sn->tn", around, weight) / np.maximum(weight.sum(axis=0), 1)
     fall = squared - np.einsum("tn,tn->n", value, around)
-    is_point = fall >= _SMALLEST_MEASURE * (1.0 - mean_of_point_source) * squared
+    is_point = fall >= smallest_fall(ring) * squared
 
     pixels, l, m, squared = (of_all[is_point] for of_all in (pixels, l, m, squared))
     flux = value[:, is_point] + model[:, pixels]

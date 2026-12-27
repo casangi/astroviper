@@ -53,6 +53,7 @@ from astroviper.processing_functions.imaging.model_update.model_update_levels im
     look_for_point_sources,
     make_ring,
     pixels_to_widths,
+    smallest_fall,
 )
 from astroviper.processing_functions.imaging.model_update.subtract_response import (
     slices,
@@ -117,6 +118,11 @@ _N_ROW, _N_COLUMN = 128, 1024
 _WIDE_RING = (0.9, 1.5)
 _LARGEST_EXTENT = 0.05
 _LARGEST_EXTENT_OF_LEVEL = 0.15
+# A candidate for a new source is brighter than all pixels up to so many beside it.
+_BESIDE = 2
+# The quick test of all candidates is weaker by this part than that of one, more than the
+# rounding.
+_WEAKER = 1e-6
 # The list has made progress in a plane if a source changed by more than this part of
 # threshold_per_cycle.
 _SMALLEST_PROGRESS = 0.01
@@ -852,49 +858,132 @@ def _new_places(residual, model, mask, known, levels, is_active, n_free, channel
     pixels = np.unique(np.concatenate(candidates))
     of_residual, of_model = residual[0].reshape(-1), model[0].reshape(-1)
     brightness = of_residual[pixels] + of_model[pixels]
-    for pixel in pixels[np.argsort(-brightness, kind="stable")]:
-        at = np.array(np.divmod(pixel, shape[1]))
-        first, last = np.maximum(at - reach, 0), np.minimum(at + reach + 1, shape)
-        window = slices(first, last)
-        psf = channel.psfs[_regions_of(at[None], channel)[0]]
-        has_component = np.any([model[plane][window] != 0 for plane in active], axis=0)
-        components = np.argwhere(has_component) + first
-        distance = _in_widths(components - at, channel.to_widths)
-        components = components[distance <= _SMALLEST_DISTANCE]
-        whole = residual[0][window] + _on_pixels(
-            components, model[0][tuple(components.T)], psf, first, last
-        )
-        # A component beside the peak can be brighter than what is left there.
-        corner = np.maximum(at - first - 2, 0)
-        beside = whole[slices(corner, at - first + 3)]
-        top = corner + np.unravel_index(beside.argmax(), beside.shape)
-        if not whole[tuple(top)] > level:
-            continue
-        found, _, offset = look_for_point_sources(
-            whole[None],
-            np.zeros((1, *whole.shape)),
-            np.ravel_multi_index(top[:, None], whole.shape),
-            channel.ring,
-        )
-        if not len(found):
-            continue
-        place = top + np.clip(offset[:, 0], -1.0, 1.0)
-        if is_known(first + place) or _is_extended(
-            whole, place, psf, levels[0], channel
-        ):
-            continue
-        places.append(first + place)
-        if len(components):
-            flux = np.stack([model[plane][tuple(components.T)] for plane in active], 1)
-            taken = _Sources(components.astype(float), flux.astype(float))
-            nothing = _Sources(taken.place, np.zeros(flux.shape))
-            planes = [residual[plane] for plane in active]
-            _exchange(planes, taken, nothing, taken.place, levels[active], channel)
-            for plane in active:
-                model[plane][tuple(components.T)] = 0.0
-        if len(places) == n_free:
-            break
+    left = pixels[np.argsort(-brightness, kind="stable")]
+    n_together = max(1, SCAN_BLOCK_ELEMENTS // len(channel.around))
+    while len(left) and len(places) < n_free:
+        some, left = left[:n_together], left[n_together:]
+        can_be = _can_be_new(residual[0], model[0], some, level, channel)
+        for number in np.flatnonzero(can_be):
+            at = np.array(np.divmod(some[number], shape[1]))
+            first, last = np.maximum(at - reach, 0), np.minimum(at + reach + 1, shape)
+            window = slices(first, last)
+            psf = channel.psfs[_regions_of(at[None], channel)[0]]
+            has_component = np.any(
+                [model[plane][window] != 0 for plane in active], axis=0
+            )
+            components = np.argwhere(has_component) + first
+            distance = _in_widths(components - at, channel.to_widths)
+            components = components[distance <= _SMALLEST_DISTANCE]
+            whole = residual[0][window] + _on_pixels(
+                components, model[0][tuple(components.T)], psf, first, last
+            )
+            # A component beside the peak can be brighter than what is left there.
+            corner = np.maximum(at - first - _BESIDE, 0)
+            beside = whole[slices(corner, at - first + _BESIDE + 1)]
+            top = corner + np.unravel_index(beside.argmax(), beside.shape)
+            if not whole[tuple(top)] > level:
+                continue
+            found, _, offset = look_for_point_sources(
+                whole[None],
+                np.zeros((1, *whole.shape)),
+                np.ravel_multi_index(top[:, None], whole.shape),
+                channel.ring,
+            )
+            if not len(found):
+                continue
+            place = top + np.clip(offset[:, 0], -1.0, 1.0)
+            if is_known(first + place) or _is_extended(
+                whole, place, psf, levels[0], channel
+            ):
+                continue
+            places.append(first + place)
+            if len(components):
+                flux = np.stack(
+                    [model[plane][tuple(components.T)] for plane in active], 1
+                )
+                taken = _Sources(components.astype(float), flux.astype(float))
+                nothing = _Sources(taken.place, np.zeros(flux.shape))
+                planes = [residual[plane] for plane in active]
+                _exchange(planes, taken, nothing, taken.place, levels[active], channel)
+                for plane in active:
+                    model[plane][tuple(components.T)] = 0.0
+                # Both images have changed, so the quick test of the others is made again.
+                left = np.concatenate([some[number + 1 :], left])
+                break
+            if len(places) == n_free:
+                break
     return np.array(places).reshape(-1, 2)
+
+
+def _can_be_new(residual, model, pixels, level, channel):
+    """Which of the candidates of :func:`_new_places` can be a new source: a quick test of
+    all of them at once.
+
+    It is the part of the test there that rules most of them out. The image with the
+    components near a candidate has a peak above the level beside it, from which it falls off
+    like a point source. The sums run in another order here, so what fails by no more than
+    the rounding passes.
+
+    Parameters
+    ----------
+    residual, model : numpy.ndarray, [l, m]
+        Stokes I.
+    pixels : numpy.ndarray of int, [n]
+        Indices into the flat plane.
+    level : float
+    channel : _Channel
+
+    Returns
+    -------
+    numpy.ndarray of bool, [n]
+    """
+    at = np.stack(np.divmod(pixels, residual.shape[1]), axis=1)
+    is_near = _in_widths(channel.around, channel.to_widths) <= _SMALLEST_DISTANCE
+    near = channel.around[is_near]
+    components, _ = _values_around(model, at, near)
+    region = _regions_of(at, channel)
+    middle = np.array(channel.psfs.shape[1:]) // 2
+
+    def with_components(some, steps):
+        """The image with the components at these ``steps [n_step, 2]`` from ``some``
+        candidates, ``[n_some, n_step]``, and which of these pixels it has."""
+        image, is_inside = _values_around(residual, at[some], steps)
+        has_component = components[some].any(axis=1)
+        for number in np.unique(region[some][has_component]):
+            of_region = has_component & (region[some] == number)
+            psf, _ = _values_around(channel.psfs[number], middle - near, steps)
+            image[of_region] += np.einsum("nk,ks->ns", components[some][of_region], psf)
+        return image, is_inside
+
+    beside = np.mgrid[-_BESIDE : _BESIDE + 1, -_BESIDE : _BESIDE + 1].reshape(2, -1).T
+    image, is_inside = with_components(slice(None), beside)
+    image[~is_inside] = -np.inf
+    top, value = image.argmax(axis=1), image.max(axis=1)
+    can_be = value > (1.0 - _WEAKER) * level
+    # Of two pixels with the same value the test of one candidate may take the other one.
+    has_two = np.sum(image >= (1.0 - _WEAKER) * value[:, None], axis=1) > 1
+    ring = channel.ring[0]
+    for number in np.unique(top[can_be]):
+        some = np.flatnonzero(can_be & ~has_two & (top == number))
+        around, is_inside = with_components(some, beside[number] + ring)
+        # As in look_for_point_sources: a pixel whose opposite one lies outside of the image
+        # counts twice.
+        weight = is_inside * (2.0 - is_inside[:, ::-1])
+        mean = np.sum(around * weight, axis=1) / np.maximum(weight.sum(axis=1), 1)
+        fall = 1.0 - mean / value[some]
+        can_be[some] = fall >= (1.0 - _WEAKER) * smallest_fall(channel.ring)
+    return can_be
+
+
+def _values_around(image, places, steps):
+    """The values of an image at the ``steps [n_step, 2]`` from each of the ``places [n, 2]``
+    in pixels, ``[n, n_step]``, with 0 outside of the image, and which of these pixels it
+    has."""
+    pixels = places[:, None] + steps
+    is_inside = np.all((pixels >= 0) & (pixels < image.shape), axis=2)
+    pixels = np.where(is_inside[..., None], pixels, 0)
+    values = image[pixels[..., 0], pixels[..., 1]].astype(float)
+    return np.where(is_inside, values, 0.0), is_inside
 
 
 def _on_pixels(components, flux, psf, first, last):
