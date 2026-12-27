@@ -3,11 +3,14 @@
 Run in a fresh process with the fast extension installed:
     python tests/benchmark/kernels/benchmark_aspclean_snapshot_rss.py
 
+Pass ``--one-worker`` to run only the single-thread comparison used in CI.
+
 The difference of the minimum peaks from two runs per setting is checked against
 the original 10% RSS tolerance. Thread scheduling and allocator variation can
 move the whole-process peak even when the snapshot allocations are identical.
 """
 
+import argparse
 import ctypes
 from pathlib import Path
 
@@ -30,6 +33,9 @@ def reset_peak():
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--one-worker", action="store_true")
+    args = parser.parse_args()
     if not Path("/proc/self/clear_refs").is_file() or not hasattr(
         ctypes.CDLL(None), "mallopt"
     ):
@@ -87,13 +93,16 @@ def main():
         )
         return (status_kib("VmHWM") - rss) * 1024, stats
 
-    for threads in (1, 6):
+    for threads in (1,) if args.one_worker else (1, 6):
         call(threads, 1)
         call(threads, -1)
 
     snapshot_bytes = 2 * cube["residual"][0, 0, 0].nbytes
     failures = []
-    for threads, workers in ((1, 1), (3, 3), (6, 3), (0, 1), (-1, 1)):
+    settings = (
+        ((1, 1),) if args.one_worker else ((1, 1), (3, 3), (6, 3), (0, 1), (-1, 1))
+    )
+    for threads, workers in settings:
         rows = [call(threads, divergence) for divergence in (1, -1, 1, -1)]
         on = [peak for peak, stats in rows[::2]]
         off = [peak for peak, stats in rows[1::2]]
@@ -103,7 +112,10 @@ def main():
         )
         assert all(stats["snapshots"] == 0 for _, stats in rows[1::2])
         extra = min(on) - min(off)
-        print(f"{threads=} {on=} {off=} extra={extra} bytes")
+        print(
+            f"{threads=} {on=} {off=} extra={extra} bytes "
+            f"({extra / 2**20:.2f} MiB; one snapshot = {snapshot_bytes / 2**20:g} MiB)"
+        )
         if not 0.9 * snapshot_bytes <= extra <= 1.1 * workers * snapshot_bytes:
             failures.append(threads)
     if failures:

@@ -33,10 +33,12 @@ pass. The outputs stay the reference's bits at every thread count.
 
 Every whole call runs through ``_with_force`` (the counts) at each thread count,
 and through ``impl("asp", entry, "fast", isa=<--kernels-isa>, _force=...)`` at
-the first: the same bits. T12u checks snapshot storage directly on three 128^2 planes.
+the first: the same bits. T12u checks snapshot storage on three 128^2 planes
+and measures the one-worker peak RSS difference on Linux/glibc.
 """
 
 import json
+import platform
 import re
 import shutil
 import subprocess
@@ -960,6 +962,18 @@ def test_the_floating_point_control_bits_are_the_device_routes():
 
 
 # ---------------------------------------------------------------- T12u
+@pytest.mark.skipif(
+    platform.libc_ver()[0] != "glibc" or not Path("/proc/self/clear_refs").is_file(),
+    reason="peak RSS requires Linux /proc and glibc",
+)
+def test_one_worker_snapshot_peak_rss(run_python):
+    """The process peak increases by one residual/model snapshot (16 MiB ±10%)."""
+    benchmark = REPO / "tests/benchmark/kernels/benchmark_aspclean_snapshot_rss.py"
+    result = run_python(str(benchmark), "--one-worker", check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    print(result.stdout, end="")
+
+
 @pytest.mark.parametrize("workers", [1, 2])
 @pytest.mark.parametrize("divergence", [1, -1], ids=["snapshots_on", "snapshots_off"])
 def test_the_snapshots_are_one_per_plane_cleaned_at_once(workers, divergence):
