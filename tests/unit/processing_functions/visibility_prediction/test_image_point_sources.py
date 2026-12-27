@@ -278,6 +278,25 @@ def test_brightest_pixels():
         brightest_pixels(planes, 1)
 
 
+@pytest.mark.parametrize("pixels_at_once", [1, 1000, 10**9])
+def test_the_brightest_pixels_are_found_in_parts_of_the_rows(
+    pixels_at_once, monkeypatch
+):
+    """With many equal values, against a sort of all pixels that keeps the order of equal
+    ones."""
+    monkeypatch.setattr(module, "_CHECKED_PIXELS", pixels_at_once)
+    rng = np.random.default_rng(12)
+    planes = rng.integers(-9, 10, (3, 90, 70)).astype(np.float32)
+    planes *= rng.random((90, 70)) < 0.4
+    order = np.argsort(-np.abs(planes).max(axis=0).ravel(), kind="stable")
+    n_with_flux = np.count_nonzero(planes.any(axis=0))
+    for n_pixels in (0, 1, 700, 1500, n_with_flux, 90 * 70):
+        selected = brightest_pixels(planes, n_pixels)
+        expected = np.zeros(90 * 70, dtype=bool)
+        expected[order[: min(n_pixels, n_with_flux)]] = True
+        np.testing.assert_array_equal(selected.ravel(), expected)
+
+
 def test_pixels_with_flux():
     """In one of the given channels, inside of the selection."""
     planes = np.zeros((3, 2, 3, 4))

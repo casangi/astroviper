@@ -148,22 +148,43 @@ def brightest_pixels(planes: np.ndarray, n_pixels: int) -> np.ndarray:
     """
     if n_pixels < 0:
         raise ValueError(f"n_pixels must be at least 0, got {n_pixels}.")
-    peak = np.zeros(planes.shape[1:], dtype=planes.dtype)
-    for plane in planes:
-        np.maximum(peak, np.abs(plane), out=peak)
-    not_finite = np.count_nonzero(~np.isfinite(peak))
+    _, n_l, n_m = planes.shape
+    n_rows = max(1, _CHECKED_PIXELS // max(n_m, 1))
+    parts = [slice(first, first + n_rows) for first in range(0, n_l, n_rows)]
+
+    def peak(rows):
+        largest = np.abs(planes[0, rows])
+        for plane in planes[1:]:
+            np.maximum(largest, np.abs(plane[rows]), out=largest)
+        return largest
+
+    # The memory of a new array is only that of the values that are written to it.
+    values, n_values, not_finite = np.empty(n_l * n_m, dtype=planes.dtype), 0, 0
+    for rows in parts:
+        of_rows = peak(rows)
+        not_finite += np.count_nonzero(~np.isfinite(of_rows))
+        of_rows = of_rows[of_rows > 0]
+        values[n_values : n_values + of_rows.size] = of_rows
+        n_values += of_rows.size
     if not_finite:
         raise ValueError(f"planes is not finite at {not_finite} pixels.")
-    selected = peak > 0
-    with_flux = peak[selected]
-    if with_flux.size > n_pixels:
+    values = values[:n_values]
+    limit = 0.0
+    if values.size > n_pixels:
         # The largest value that is not taken. To sort all pixels takes ten times as long.
-        place = with_flux.size - n_pixels - 1
-        with_flux.partition(place)
-        selected = peak > with_flux[place]
-        equal = np.flatnonzero(peak == with_flux[place])
-        n_missing = n_pixels - np.count_nonzero(selected)
-        selected.reshape(-1)[equal[:n_missing]] = True
+        place = values.size - n_pixels - 1
+        values.partition(place)
+        limit = values[place]
+    n_missing = max(0, n_pixels - np.count_nonzero(values > limit)) if limit else 0
+    del values
+    selected = np.empty((n_l, n_m), dtype=bool)
+    for rows in parts:
+        of_rows = peak(rows)
+        np.greater(of_rows, limit, out=selected[rows])
+        if n_missing:
+            equal = np.flatnonzero(of_rows == limit)[:n_missing]
+            selected[rows].reshape(-1)[equal] = True
+            n_missing -= equal.size
     return selected
 
 
