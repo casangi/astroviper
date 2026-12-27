@@ -305,6 +305,7 @@ class GridderAntiAlias(Gridder):
         fft_backend,
         complex_dtype,
         *,
+        to_stokes=False,
         kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.uv_to_image` by :func:`~astroviper.processing_functions.imaging.normalization.normalize_image.ifft_norm_img_xds`."""
@@ -324,6 +325,7 @@ class GridderAntiAlias(Gridder):
             fft_backend=fft_backend,
             complex_dtype=complex_dtype,
             gcf_xds=gcf_xds,
+            to_stokes=to_stokes,
             kernels=kernels,
         )
 

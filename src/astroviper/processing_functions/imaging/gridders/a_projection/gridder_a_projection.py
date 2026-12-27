@@ -345,6 +345,7 @@ class GridderAProjection(LayeredGridder):
         fft_backend,
         complex_dtype,
         *,
+        to_stokes=False,
         kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.uv_to_image`: it divides the images by their normalization in place.
@@ -354,6 +355,8 @@ class GridderAProjection(LayeredGridder):
         (:func:`~astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform.normalize_dft_image`),
         in ``processing_function_threads``. The other parameters are not used.
         """
+        if to_stokes:
+            raise ValueError("to_stokes: a_projection has no uv grid.")
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
             normalize_dft_image,
         )

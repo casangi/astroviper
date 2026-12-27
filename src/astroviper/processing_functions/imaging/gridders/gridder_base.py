@@ -464,6 +464,7 @@ class Gridder(metaclass=Interface):
         fft_backend,
         complex_dtype,
         *,
+        to_stokes=False,
         kernels: str | dict | None = None,
     ):
         """Turn the accumulated arrays of ``img_xds`` into normalized images.
@@ -542,6 +543,12 @@ class Gridder(metaclass=Interface):
         complex_dtype : numpy.dtype
             Complex precision of the image (``numpy.complex64`` or
             ``numpy.complex128``).
+        to_stokes : bool, optional
+            Whether the sky gets the planes I, Q, U and V in place of the four complex
+            images of the correlations, which are then not in memory together. The
+            polarization labels of ``img_xds`` do not change. Only for a gridder with a uv
+            grid (``"visibility"`` in :attr:`grid_roles`); the others raise a
+            ``ValueError``. Default: ``False``.
         kernels : str, dict or None, optional
             Implementations of the compute kernels: the DFT prediction (``dft``),
             the DFT imaging (``dft_image``), the Hogbom and Asp model updates

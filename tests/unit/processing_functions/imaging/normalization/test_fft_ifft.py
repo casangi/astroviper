@@ -1,6 +1,7 @@
 # run using eg
 # python -m pytest ../astroviper/tests/domain/imaging/test_fft_ifft.py
 
+import tracemalloc
 import unittest
 
 import matplotlib.pyplot as plt
@@ -9,6 +10,9 @@ import pytest
 import scipy.fft
 import xarray as xr
 
+from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
+    transform_polarization_basis,
+)
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     CASA_GRIDDING_KERNEL_PARAMS,
     correction_1D,
@@ -22,6 +26,7 @@ from astroviper.processing_functions.imaging.normalization.normalize_image impor
     fft_norm_img_xds,
     ifft_norm_img_xds,
 )
+from astroviper.processing_functions.imaging.utils import row_blocks
 
 
 class FFTTest(unittest.TestCase):
@@ -197,6 +202,115 @@ class FourCorrelationSkyTest(unittest.TestCase):
             two["POINT_SPREAD_FUNCTION"].values,
             four["POINT_SPREAD_FUNCTION"].values[:, :, :2],
         )
+
+
+def _sky_from_uv_grid(correlations, grid, threads=1, **options):
+    """The image dataset with the sky of a uv grid ``[4, n_u, n_v]``. It has a sky of the
+    same precision before."""
+    dims = ("time", "frequency", "polarization")
+    shape = (1, 1, len(correlations))
+    n = grid.shape[-1] - 4
+    img_xds = xr.Dataset(
+        {
+            "GRID": ((*dims, "u", "v"), grid[None, None].copy()),
+            "NORM": (dims, np.arange(4.0)[: shape[2]].reshape(shape)),
+            "SKY": ((*dims, "l", "m"), np.ones((*shape, n, n), grid.real.dtype)),
+        },
+        coords={"polarization": correlations},
+        attrs={
+            "type": "image_dataset",
+            "data_groups": {
+                "residual": {"visibility": "GRID", "visibility_normalization": "NORM"}
+            },
+        },
+    )
+    ifft_norm_img_xds(
+        img_xds,
+        {"image_size": [n, n]},
+        "residual",
+        "residual",
+        {"sky": "SKY"},
+        processing_function_threads=threads,
+        complex_dtype=grid.dtype,
+        gcf_xds=make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS),
+        **options,
+    )
+    return img_xds
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize(
+    "correlations", [["RR", "RL", "LR", "LL"], ["YY", "XX", "YX", "XY"]]
+)
+def test_the_correlations_go_into_their_stokes_planes_one_by_one(
+    correlations, dtype, threads, monkeypatch
+):
+    """The same bits as with the complex images of all correlations in memory. The first
+    correlation has no weight."""
+    monkeypatch.setattr(row_blocks, "_BLOCK_PIXELS", 3 * 16)
+    rng = np.random.default_rng(3)
+    grid = (rng.normal(size=(4, 20, 20)) + 1j * rng.normal(size=(4, 20, 20))).astype(
+        dtype
+    )
+    together = _sky_from_uv_grid(correlations, grid, threads)
+    assert together.SKY.dtype == dtype
+    transform_polarization_basis(together, "stokes")
+    one_by_one = _sky_from_uv_grid(correlations, grid, threads, to_stokes=True)
+    assert one_by_one.SKY.dtype == grid.real.dtype
+    np.testing.assert_array_equal(one_by_one.SKY, together.SKY)
+    assert one_by_one.polarization.values.tolist() == correlations
+
+
+def test_the_stokes_planes_are_all_that_is_added_to_the_uv_grid():
+    """Four planes of 4 bytes, and rows of an image. The complex images take 32 bytes."""
+    n = 1004
+    grid = np.ones((4, n, n), np.complex64)
+    correlations = ["XX", "XY", "YX", "YY"]
+    _sky_from_uv_grid(correlations, grid[:, :20, :20], to_stokes=True)  # the imports
+    tracemalloc.start()
+    try:
+        img_xds = _sky_from_uv_grid(correlations, grid, to_stokes=True)
+        added = tracemalloc.get_traced_memory()[1] / n**2 - 32
+    finally:
+        tracemalloc.stop()
+    assert img_xds.SKY.nbytes == 16 * 1000**2
+    assert added < 16 + 4
+
+
+def test_the_uv_planes_of_a_sky_model_are_made_in_their_own_memory():
+    """To assign a result to the plane whose memory it has would take one more plane."""
+    n = 1000
+    dims = ("time", "frequency", "polarization", "l", "m")
+    img_xds = xr.Dataset(
+        {"SKY": (dims, np.ones((1, 1, 4, n, n), np.float32))},
+        coords={"polarization": ["I", "Q", "U", "V"]},
+        attrs={"type": "image_dataset", "data_groups": {"model": {"sky": "SKY"}}},
+    )
+    tracemalloc.start()
+    try:
+        fft_norm_img_xds(
+            img_xds,
+            {"image_size": [n, n], "fft_padding": 1.0},
+            "model",
+            "model",
+            {"visibility": "GRID"},
+            complex_dtype=np.complex64,
+            gcf_xds=make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS),
+            new_polarization_basis="linear",
+        )
+        added = tracemalloc.get_traced_memory()[1] / n**2
+    finally:
+        tracemalloc.stop()
+    assert img_xds.GRID.nbytes == 4 * 8 * n**2
+    assert added < 32 + 4
+
+
+def test_two_correlations_are_not_made_stokes_planes_here():
+    with pytest.raises(
+        ValueError, match="four correlations; the image has .'XX', 'YY'"
+    ):
+        _sky_from_uv_grid(["XX", "YY"], np.ones((2, 20, 20), complex), to_stokes=True)
 
 
 def _shift_transform(x, axes, inverse, complex_dtype):

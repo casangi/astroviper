@@ -307,6 +307,7 @@ class GridderDirectFourierTransform(Gridder):
         fft_backend,
         complex_dtype,
         *,
+        to_stokes=False,
         kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.uv_to_image` by :func:`~astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform.normalize_dft_image`.
@@ -319,6 +320,8 @@ class GridderDirectFourierTransform(Gridder):
         ``image_data_variables_keep``, ``processing_function_threads``,
         ``fft_backend``, ``complex_dtype`` and ``kernels``.
         """
+        if to_stokes:
+            raise ValueError("to_stokes: direct_fourier_transform has no uv grid.")
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
             normalize_dft_image,
         )

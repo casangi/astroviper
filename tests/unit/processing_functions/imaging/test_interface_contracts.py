@@ -91,7 +91,7 @@ GRIDDER = {
         "(img_xds, image_params, gcf_xds, image_data_group_in_name,"
         " image_data_group_out_name, image_data_group_out_modified, overwrite,"
         " image_data_variables_keep, processing_function_threads, fft_backend,"
-        " complex_dtype, *, kernels=None)"
+        " complex_dtype, *, to_stokes=False, kernels=None)"
     ),
     "image_to_uv": (
         "(img_xds, image_params, gcf_xds, plane_dim, image_data_group_in_name,"
@@ -768,8 +768,10 @@ def _cube_imaging_setup(stages):
 
 def _cube_residual_update(stages, beam_models=False):
     """A later cycle: the operations of the stage, in the order of the method."""
+    stokes = {"polarization": ["I"]}
     img_xds = xr.Dataset(
         {"SKY_RESIDUAL": (TAYLOR_DIMS, np.zeros((1, 1, 1, 2, 2)))},
+        coords=stokes,
         attrs={
             "type": "image_dataset",
             "data_groups": {
@@ -778,7 +780,7 @@ def _cube_residual_update(stages, beam_models=False):
         },
     )
     dims = ("time", "frequency", "polarization", "l", "m")
-    model = xr.DataArray([[[[[0.0, 1.0], [2.0, 0.0]]]]], dims=dims, name="SKY_MODEL")
+    model = xr.DataArray([[[[[0.0, 1.0], [2.0, 0.0]]]]], stokes, dims, name="SKY_MODEL")
     grid_df = pd.DataFrame({"T_vis_grid": [0.5]})
 
     def make_residual_image(image):
@@ -790,6 +792,7 @@ def _cube_residual_update(stages, beam_models=False):
         group["sky"] = "SKY_RESIDUAL"
 
     class RecordingGridder:
+        grid_roles = GRIDDERS["anti_alias"].grid_roles
         make_gcf_xds = stages.recorder(Gridder.make_gcf_xds, _Token("gcf_xds"))
         uv_to_image = stages.recorder(Gridder.uv_to_image, make_residual_image)
 

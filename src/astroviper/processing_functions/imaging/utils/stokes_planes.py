@@ -37,8 +37,9 @@ class StokesPlanes:
         self._dtype = np.dtype(complex_dtype)
         self.shape = image.shape
 
-    def correlation(self, plane, normalization):
-        """What a gridder takes for the image of a correlation, see :func:`images_of_planes`."""
+    def correlation(self, plane, normalization=None):
+        """What a gridder takes for the image of a correlation, see :func:`images_of_planes`.
+        Without ``normalization`` the added values are divided by the sum of weights already."""
         *time_and_frequency, correlation = plane
         return _Correlation(
             self._image[tuple(time_and_frequency)],
@@ -60,12 +61,13 @@ class _Correlation:
         """Add ``values`` of some rows, over the sum of weights, to the Stokes planes."""
         # In the order and the precision of an image in memory.
         values = values.astype(self.dtype, copy=False)
-        weight = self._normalization[0]
-        values = np.divide(
-            values,
-            weight if weight != 0 else np.float64(1),
-            out=np.empty(values.shape, self.dtype),
-        )
+        if self._normalization is not None:
+            weight = self._normalization[0]
+            values = np.divide(
+                values,
+                weight if weight != 0 else np.float64(1),
+                out=np.empty(values.shape, self.dtype),
+            )
         for plane, factor in zip(self._stokes, self._factors, strict=True):
             if factor.real:
                 np.add(plane[rows], factor.real * values.real, out=plane[rows])

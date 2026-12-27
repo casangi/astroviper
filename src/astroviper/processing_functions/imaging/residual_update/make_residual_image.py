@@ -98,12 +98,17 @@ def make_residual_image(
 
     if complex_dtype is None:
         complex_dtype = np.complex128
-    # An image is not complete if Measurement Sets with other correlations follow.
-    to_stokes = (
-        issubclass(GRIDDERS[gridder], LayeredGridder)
-        and is_four_correlation_basis(img_xds.polarization.values)
+    # The images of four correlations are complex. They go into their Stokes planes one by
+    # one, so that they are not in memory together: with layers in w while the visibilities
+    # are gridded, but not if Measurement Sets with other correlations follow, because an
+    # image is not complete then; from a uv grid after its transform.
+    has_four = is_four_correlation_basis(img_xds.polarization.values)
+    from_layers = (
+        has_four
+        and issubclass(GRIDDERS[gridder], LayeredGridder)
         and len({tuple(ms_xds.polarization.values) for ms_xds in ps_xdt.values()}) == 1
     )
+    from_uv_grid = has_four and "visibility" in GRIDDERS[gridder].grid_roles
 
     # Only the visibility grid, no grid of the weights.
     start = time.time()
@@ -118,13 +123,13 @@ def make_residual_image(
         fft_backend=fft_backend,
         complex_dtype=complex_dtype,
         gridder=gridder,
-        to_stokes=to_stokes,
+        to_stokes=from_layers,
         kernels=kernels,
     )
     timing = {"T_grid": time.time() - start}
 
     start = time.time()
-    if not to_stokes:
+    if not from_layers:
         GRIDDERS[gridder].uv_to_image(
             img_xds,
             image_params=image_params,
@@ -137,12 +142,14 @@ def make_residual_image(
             fft_backend=fft_backend,
             complex_dtype=complex_dtype,
             gcf_xds=gcf_xds,
+            to_stokes=from_uv_grid,
             kernels=kernels,
         )
     timing["T_fft_grid"] = time.time() - start
 
     start = time.time()
     residual_name = img_xds.attrs["data_groups"][image_data_group_out_name]["sky"]
+    to_stokes = from_layers or from_uv_grid
     if to_stokes:
         # Only the labels and the other variables change their basis.
         residual = img_xds[residual_name].variable

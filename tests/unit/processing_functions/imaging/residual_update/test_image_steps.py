@@ -79,20 +79,24 @@ def test_the_gridders_normalize_in_their_threads(monkeypatch, gridder):
     monkeypatch.setattr(
         dft, "normalize_dft_image", lambda *args, **kwargs: calls.append(kwargs)
     )
-    GRIDDERS[gridder].uv_to_image(
-        None,
-        image_params={},
-        gcf_xds=None,
-        image_data_group_in_name="residual",
-        image_data_group_out_name="residual",
-        image_data_group_out_modified={"sky": "SKY_RESIDUAL"},
-        overwrite=True,
-        image_data_variables_keep=[],
-        processing_function_threads=3,
-        fft_backend="scipy",
-        complex_dtype=np.complex64,
-    )
+    arguments = {
+        "image_params": {},
+        "gcf_xds": None,
+        "image_data_group_in_name": "residual",
+        "image_data_group_out_name": "residual",
+        "image_data_group_out_modified": {"sky": "SKY_RESIDUAL"},
+        "overwrite": True,
+        "image_data_variables_keep": [],
+        "processing_function_threads": 3,
+        "fft_backend": "scipy",
+        "complex_dtype": np.complex64,
+    }
+    GRIDDERS[gridder].uv_to_image(None, **arguments)
     assert calls == [{"uv_sampling": False, "processing_function_threads": 3}]
+    # The Stokes planes are made while the visibilities are gridded, or not at all.
+    for name in (gridder, "direct_fourier_transform"):
+        with pytest.raises(ValueError, match=f"to_stokes: {name} has no uv grid"):
+            GRIDDERS[name].uv_to_image(None, **arguments, to_stokes=True)
 
 
 def test_measurement_sets_share_the_search_for_the_pixels(monkeypatch):

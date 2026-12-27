@@ -32,6 +32,38 @@ def _require_gridding_kernel(gridding_kernel, function_name):
         )
 
 
+def _write_image(plane, kernel_l, kernel_m, scale, image, processing_function_threads):
+    """Write a transformed plane over the correction of the kernel, times ``scale``.
+
+    ``image`` is an array, or what :meth:`~astroviper.processing_functions.imaging.utils.stokes_planes.StokesPlanes.correlation`
+    returns. Of a real image only the real part is calculated: NumPy divides a complex number
+    by a real one k as a multiplication by 1 / k, so the real part is multiplied by the
+    reciprocals.
+    """
+    from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
+
+    is_array = isinstance(image, np.ndarray)
+    kernel_l = kernel_l[:, None]
+    inverse_l, inverse_m = 1.0 / kernel_l, 1.0 / kernel_m
+
+    def write(rows):
+        pixels = plane[rows]
+        out = image[rows] if is_array else np.empty(pixels.shape, image.dtype)
+        # In-place ops below keep the precision of the image (the float64 kernel and scale
+        # are broadcast without upcasting it).
+        if image.dtype.kind == "c":
+            np.divide(pixels, kernel_l[rows], out=out)
+            out /= kernel_m
+        else:
+            np.multiply(pixels.real, inverse_l[rows], out=out)
+            out *= inverse_m
+        out *= scale
+        if not is_array:
+            image.add(rows, out)
+
+    for_row_blocks(write, plane.shape, processing_function_threads)
+
+
 # @profile(precision=1)
 def ifft_norm_img_xds(
     img_xds,
@@ -46,6 +78,7 @@ def ifft_norm_img_xds(
     complex_dtype=np.complex128,
     gcf_xds=None,
     *,
+    to_stokes=False,
     kernels: str | dict | None = None,
 ):
     """Normalize and inverse-Fourier-transform gridded UV data to sky images.
@@ -75,7 +108,7 @@ def ifft_norm_img_xds(
         new data variables with dimensions ``(time, plane, polarization, l,
         m)``, preserving the input plane dimension. They are real, except the
         sky in a four-correlation basis (``XX, XY, YX, YY`` or ``RR, RL, LR,
-        LL``), which is complex until it is transformed to Stokes.
+        LL``), which is complex without ``to_stokes``.
         Grid arrays must have dimensions
         ``(time, plane, polarization, u, v)``, where the plane dimension can
         be ``frequency`` or a continuum Taylor axis. Normalisation scalars
@@ -139,6 +172,10 @@ def ifft_norm_img_xds(
         or
         :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.as_gridding_kernel`
         for a bare kernel table). Required: there is no default kernel.
+    to_stokes : bool, optional
+        Whether the sky gets the planes I, Q, U and V in place of the four complex
+        images of the correlations, which are then not in memory together. The
+        polarization labels of ``img_xds`` do not change. Default ``False``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -150,7 +187,8 @@ def ifft_norm_img_xds(
     Raises
     ------
     ValueError
-        If ``gcf_xds`` is not given (before ``img_xds`` is changed).
+        If ``gcf_xds`` is not given, or ``to_stokes`` without the four correlations
+        (before ``img_xds`` is changed).
 
     Notes
     -----
@@ -166,7 +204,20 @@ def ifft_norm_img_xds(
         ifft_uv_to_lm,
         remove_padding,
     )
+    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
+        is_four_correlation_basis,
+    )
+    from astroviper.processing_functions.imaging.utils.stokes_planes import StokesPlanes
 
+    # The sky in a four-correlation basis is complex: a cross hand is not conjugate
+    # symmetric on its own, and its real and imaginary parts carry two Stokes parameters.
+    # They are separated here, or later by transform_polarization_basis.
+    correlations = img_xds.polarization.values.tolist()
+    complex_sky = is_four_correlation_basis(correlations)
+    if to_stokes and not complex_sky:
+        raise ValueError(
+            f"to_stokes needs four correlations; the image has {correlations}"
+        )
     uv_to_lm = ifft_uv_to_lm
     if kernels is not None:
         from astroviper._kernels import resolve
@@ -196,15 +247,6 @@ def ifft_norm_img_xds(
 
     kernel_image_1D_l = correction_1D(gcf_xds, img_xds.sizes["u"])
     kernel_image_1D_m = correction_1D(gcf_xds, img_xds.sizes["v"])
-
-    # The sky in a four-correlation basis is kept complex: a cross hand is not
-    # conjugate symmetric on its own, and its real and imaginary parts carry two
-    # Stokes parameters that transform_polarization_basis separates.
-    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
-        is_four_correlation_basis,
-    )
-
-    complex_sky = is_four_correlation_basis(img_xds.polarization.values)
 
     for data_variable in image_data_group_out_modified:
         data_variable_out = fft_pair[
@@ -260,7 +302,8 @@ def ifft_norm_img_xds(
         float_out_dtype = (
             np.float32 if np.dtype(complex_dtype) == np.complex64 else np.float64
         )
-        keep_complex = complex_sky and data_variable == "sky"
+        is_mixed = to_stokes and data_variable == "sky"
+        keep_complex = complex_sky and data_variable == "sky" and not is_mixed
         out_dtype = np.dtype(complex_dtype) if keep_complex else float_out_dtype
         out_name = data_group_out[ifft_pair[data_variable_out]]
         output_dims = (
@@ -288,12 +331,17 @@ def ifft_norm_img_xds(
                 dim: img_xds.coords[dim] for dim in output_dims if dim in img_xds.coords
             }
             img_xds[out_name] = xr.DataArray(
-                np.empty(output_shape, dtype=out_dtype),
+                np.zeros(output_shape, dtype=out_dtype),
                 dims=output_dims,
                 coords=output_coords,
             )
+        elif is_mixed:
+            img_xds[out_name].values[...] = 0
 
         out_arr = img_xds[out_name].values
+        stokes = None
+        if is_mixed:
+            stokes = StokesPlanes(out_arr, correlations, complex_dtype)
         img_xds[out_name].attrs["type"] = data_variable
 
         # Each grid plane is read exactly once and the grid variable is
@@ -302,48 +350,29 @@ def ifft_norm_img_xds(
         # (≈ 1.5 GB per plane at 13 500² complex64).
         grid_discarded = data_variable_out not in image_data_variables_keep
 
-        # Only the unpadded centre of each plane is kept, so the kernel
-        # correction and the flux scale are applied there alone, and for a
-        # real sky to the real part alone, written straight into the output:
-        # the same values, bit for bit, for a fraction of the work on the
-        # padded complex plane. NumPy divides a complex number by a real one
-        # k as a multiplication by 1 / k, so the real part is multiplied by
-        # the reciprocals.
+        # Only the unpadded centre of each plane is kept.
         crop_l, crop_m = _centre_slices(padded_image_shape, image_size)
-        kernel_crop_l = kernel_image_1D_l[crop_l, None]
-        kernel_crop_m = kernel_image_1D_m[None, crop_m]
-        inverse_kernel_crop_l = 1.0 / kernel_crop_l
-        inverse_kernel_crop_m = 1.0 / kernel_crop_m
-        for t in range(n_time):
-            for plane_index in range(n_planes):
-                for p in range(n_pol):
-                    plane = uv_to_lm(
-                        np.asarray(
-                            raw_grid[t, plane_index, p],
-                            dtype=complex_dtype,
-                        ),
-                        processing_function_threads=processing_function_threads,
-                        fft_backend=fft_backend,
-                        overwrite_input=grid_discarded,
-                    )
-                    centre = remove_padding(plane, image_size)
-                    out_plane = out_arr[t, plane_index, p]
-                    # In-place ops below keep the output's precision (the
-                    # float64 kernel / normalization are broadcast without
-                    # upcasting it).
-                    if keep_complex:
-                        np.divide(centre, kernel_crop_l, out=out_plane)
-                        out_plane /= kernel_crop_m
-                    else:
-                        np.multiply(centre.real, inverse_kernel_crop_l, out=out_plane)
-                        out_plane *= inverse_kernel_crop_m
-                    out_plane *= flux_scale / normalization[t, plane_index, p]
+        for index in np.ndindex(n_time, n_planes, n_pol):
+            plane = uv_to_lm(
+                np.asarray(raw_grid[index], dtype=complex_dtype),
+                processing_function_threads=processing_function_threads,
+                fft_backend=fft_backend,
+                overwrite_input=grid_discarded,
+            )
+            _write_image(
+                remove_padding(plane, image_size),
+                kernel_image_1D_l[crop_l],
+                kernel_image_1D_m[crop_m],
+                flux_scale / normalization[index],
+                out_arr[index] if stokes is None else stokes.correlation(index),
+                processing_function_threads,
+            )
 
         if data_variable_out not in image_data_variables_keep:
-            # Release the large grid from the dataset so it can be freed as soon
-            # as `del raw_grid` is called after the loop.
+            # Release the large grid from the dataset and from the names here, which
+            # show parts of it.
             img_xds.xr_img.delete_data_variables(variables=[grid_var_name])
-            del raw_grid  # free ≈ 9 GB as early as possible
+            grid_da = raw_grid = plane = None
 
         modify_data_groups_xds(
             img_xds,
@@ -628,13 +657,17 @@ def fft_norm_img_xds(
                     centre = plane[crop_l, crop_m]
                     centre /= kernel_crop_l
                     centre /= kernel_crop_m
-                    plane[...] = lm_to_uv(
+                    transformed = lm_to_uv(
                         plane,
                         processing_function_threads=processing_function_threads,
                         fft_backend=fft_backend,
                         complex_dtype=complex_dtype,
                         overwrite_input=True,
                     )
+                    # The result is in the memory of the plane where the library can do
+                    # it. To assign it to itself takes one more plane, and time.
+                    if not np.may_share_memory(transformed, plane):
+                        plane[...] = transformed
 
         if data_variable not in image_data_variables_keep:
             img_xds.xr_img.delete_data_variables(variables=[image_var_name])

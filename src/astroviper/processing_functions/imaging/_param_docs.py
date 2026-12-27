@@ -1970,6 +1970,13 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "Image data group of the accumulated arrays; not read by a gridder\n"
         "that accumulates into the images."
     ),
+    "uv_to_image.to_stokes": (
+        "Whether the sky gets the planes I, Q, U and V in place of the four complex\n"
+        "images of the correlations, which are then not in memory together. The\n"
+        "polarization labels of ``img_xds`` do not change. Only for a gridder with a uv\n"
+        'grid (``"visibility"`` in :attr:`grid_roles`); the others raise a\n'
+        "``ValueError``. Default: ``False``."
+    ),
     "image_to_uv.image_data_group_in_name": "Image data group of the model images.",
     "uv_to_image.image_data_variables_keep": (
         "Roles of the uv grids kept in ``img_xds`` after the transform\n"
