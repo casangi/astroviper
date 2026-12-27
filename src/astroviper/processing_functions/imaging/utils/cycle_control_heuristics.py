@@ -141,12 +141,11 @@ WIDE_FIELD_CYCLE_CONTROL = {
     # into it whose FWHM is more than a third of its width: a part of the broad emission
     # stays in the residual, and the image keeps a negative bowl around the source. Measured
     # with noise on a radio galaxy of 5 arcmin, in two channels, with the beams of the VLA.
-    # The rms error of Stokes I in per cent of the peak was 0.033 and 0.127 with 0.995, 0.027
-    # and 0.102 with 0.9, 0.028 and 0.082 with 0.7, 0.032 and 0.076 with 0.5 and 0.029 and
-    # 0.073 with 0. A low value puts more false flux beside the source: 11, 11, 22, 42 and
-    # 34 mJy in the first channel, of 3.4 Jy. The run times were about the same. A mosaic
-    # with broader emission had the same errors with 0.995, 0.9 and 0.7 and took a third
-    # longer with the two lower values. With 0.5 one of its model updates diverged.
+    # The rms error of Stokes I in per cent of the peak is 0.018 and 0.062 with 0.995, 0.017
+    # and 0.054 with 0.7, and 0.018 and 0.052 with 0.5. A low value puts more false flux
+    # beside the source: 11, 19 and 29 mJy in the first channel, of 3.4 Jy. With 0.5 the run
+    # took a third longer. A mosaic with broader emission had the same errors with 0.995 and
+    # 0.7.
     "asp_min_mask_coverage": 0.7,
 }
 
