@@ -1146,6 +1146,8 @@ class KnownSkyComparison(RunImages):
     def fluxes(self):
         """The fluxes of the brightest extended source, if there is one, and of the whole
         image in the ``brightest`` channel, a list of :class:`RegionFluxes`."""
+        # The sources are sought before the images of all planes are in memory.
+        self.known_sources(self.brightest)
         return self._fluxes_of(self.brightest, self.compare(self.brightest))
 
     def _fluxes_of(self, channel, planes):
