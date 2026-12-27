@@ -627,6 +627,7 @@ def w_projection_image(
         sample_sets, img_xds, gcf_xds, n_uv, processing_function_threads, fft_backend
     )
     layers = _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign=-1)
+    screen = np.empty(layers.step.shape, layers.step.dtype)
     padded = np.empty(n_uv, dtype=np.complex128)
     image_sum = np.empty(
         images[0].shape, dtype=np.result_type(images[0].dtype, np.float64)
@@ -638,8 +639,8 @@ def w_projection_image(
             continue
         plane_normalization = np.zeros((1, 1, 1))
         image_sum[...] = 0
-        for screen, blocks in _layers_with_samples(
-            parts, layers, processing_function_threads, weighted=True
+        for blocks in _layers_with_samples(
+            parts, layers, screen, processing_function_threads, weighted=True
         ):
             clear_planes(padded, processing_function_threads)
             for part, index, uvw_rows, along_w, phase in blocks:
@@ -723,12 +724,13 @@ def w_projection_predict(
         sample_sets, img_xds, gcf_xds, n_uv, processing_function_threads, fft_backend
     )
     layers = _make_layers(sample_sets, img_xds, gcf_xds, fft_padding, n_uv, sign=1)
+    screen = np.empty(layers.step.shape, layers.step.dtype)
     padded = np.empty(n_uv, dtype=np.complex128)
 
     for plane, image in enumerate(images):
         parts = _samples_of_plane(sample_sets, plane, correlation[plane])
-        for screen, blocks in _layers_with_samples(
-            parts, layers, processing_function_threads
+        for blocks in _layers_with_samples(
+            parts, layers, screen, processing_function_threads
         ):
             clear_planes(padded, processing_function_threads)
             _set_image_of_layer(
@@ -1201,7 +1203,9 @@ def _table_along_w(gcf_xds):
     return kernel.values / sums[np.minimum(entry, oversampling - entry)]
 
 
-def _layers_with_samples(parts, layers, processing_function_threads, weighted=False):
+def _layers_with_samples(
+    parts, layers, screen, processing_function_threads, weighted=False
+):
     """Yield the layers that samples of a plane reach.
 
     Parameters
@@ -1210,6 +1214,9 @@ def _layers_with_samples(parts, layers, processing_function_threads, weighted=Fa
         The samples of the plane.
     layers : _Layers
         The layers of the image.
+    screen : numpy.ndarray
+        Changed in place: one quadrant of the factor of the pixels for the layer whose
+        samples were yielded last.
     processing_function_threads : int
         Threads of the factor of the pixels.
     weighted : bool, optional
@@ -1217,8 +1224,6 @@ def _layers_with_samples(parts, layers, processing_function_threads, weighted=Fa
 
     Yields
     ------
-    screen : numpy.ndarray
-        One quadrant of the factor of the pixels. The next layer overwrites it.
     blocks : generator
         The samples of the layer (:func:`_samples_of_layer`).
     """
@@ -1233,11 +1238,11 @@ def _layers_with_samples(parts, layers, processing_function_threads, weighted=Fa
     reach = range(-layers.half_support, layers.half_support + 1)
     numbers = sorted({number + step for number in nearest for step in reach})
     logger.debug(f"w_projection: {len(numbers)} layers in w for an image plane")
-    screen, previous = np.empty(layers.step.shape, layers.step.dtype), None
+    previous = None
     for number in numbers:
         _write_screen(screen, layers, number, previous, processing_function_threads)
         previous = number
-        yield screen, _samples_of_layer(parts, layers, number)
+        yield _samples_of_layer(parts, layers, number)
 
 
 def _write_screen(screen, layers, number, previous, processing_function_threads):

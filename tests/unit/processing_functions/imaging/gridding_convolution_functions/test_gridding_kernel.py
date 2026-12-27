@@ -3,6 +3,7 @@ gridders read."""
 
 import hashlib
 import pathlib
+import tracemalloc
 
 import numpy as np
 import pytest
@@ -376,6 +377,25 @@ class TestLookup:
                 rtol=1e-6,
                 atol=1e-8,
             )
+
+    def test_table_transform_takes_the_points_in_blocks(self):
+        """The bits of a sum over the table for all points at once, without its three arrays
+        of the points times the entries (100 MB)."""
+        table, oversampling = np.exp(-np.linspace(0.0, 9.0, 1500)), 300
+        x = np.random.default_rng(5).uniform(-0.5, 0.5, 2789)
+        tracemalloc.start()
+        transform = table_transform(table, oversampling, "nearest", x)
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        assert peak < 5e6
+        phase = 2.0 * np.pi * np.multiply.outer(x, np.arange(1, 1500) / oversampling)
+        series = table[0] + 2.0 * np.sum(table[1:] * np.cos(phase), axis=-1)
+        expected = np.sinc(x / oversampling) * series / oversampling
+        np.testing.assert_array_equal(transform, expected)
+        np.testing.assert_array_equal(
+            table_transform(table, oversampling, "nearest", x[:12].reshape(3, 4)),
+            expected[:12].reshape(3, 4),
+        )
 
 
 class TestExponentialSemicircle:

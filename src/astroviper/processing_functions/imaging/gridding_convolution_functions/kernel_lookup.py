@@ -21,6 +21,9 @@ import numpy as np
 # the C++ codes of kernel_lookup.hpp
 INTERPOLATIONS = {"nearest": 0, "linear": 1}
 
+# Points times table entries of a transform at a time, in three arrays of float64.
+_VALUES_AT_ONCE = 2**17
+
 
 def table_size(support, oversampling):
     """Entries of the half kernel table of a kernel of this support."""
@@ -166,14 +169,21 @@ def table_transform(table, oversampling, interpolation, x):
     table = np.asarray(table, dtype=np.float64)
     x = np.asarray(x, dtype=np.float64)
     oversampling = int(oversampling)
-    # the cosine series in blocks of table entries, so that a long table
-    # (a large oversampling) against a long image axis stays within memory
-    series = np.full(x.shape, table[0], dtype=np.float64)
-    block = max(1, 2**22 // max(x.size, 1))
+    # The cosine series in blocks of table entries and of points, so that a long table
+    # (a large oversampling) against a long image axis stays within memory. The sums
+    # depend on the blocks of the entries, and not on those of the points: with a multiple
+    # of 16 of them, each product has the same place in the vectors of the processor.
+    points = x.reshape(-1)
+    series = np.full(points.shape, table[0], dtype=np.float64)
+    block = max(1, 2**22 // max(points.size, 1))
+    n_points = max(1, _VALUES_AT_ONCE // (16 * min(block, table.size))) * 16
     for start in range(1, table.size, block):
         k = np.arange(start, min(start + block, table.size))
-        phase = 2.0 * np.pi * np.multiply.outer(x, k / oversampling)
-        series += 2.0 * np.sum(table[k] * np.cos(phase), axis=-1)
+        for first in range(0, points.size, n_points):
+            some = slice(first, first + n_points)
+            phase = 2.0 * np.pi * np.multiply.outer(points[some], k / oversampling)
+            series[some] += 2.0 * np.sum(table[k] * np.cos(phase), axis=-1)
+    series = series.reshape(x.shape)
     s = np.sinc(x / oversampling)
     if interpolation == "linear":
         s = s * s

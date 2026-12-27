@@ -792,11 +792,12 @@ def test_the_ffts_run_in_the_library_of_the_run(monkeypatch, fft_backend):
 
 
 @pytest.mark.parametrize(
-    "method, images", [("grid", 2.4), ("grid_uv_sampling", 1.9), ("degrid", 1.4)]
+    "method, images", [("grid", 2.1), ("grid_uv_sampling", 1.6), ("degrid", 1.1)]
 )
 def test_one_padded_plane_is_in_memory_at_a_time(method, images):
-    """Beside it there are only the sum of the layers and quadrants of the screens:
-    less than ``images`` complex images, whatever the number of layers and planes."""
+    """Beside it there are only the sum of the layers and one quadrant of each factor of
+    the pixels: less than ``images`` complex images, whatever the number of layers and
+    planes."""
     image = _image(4, (384, 400), cell=1e-3)
     ms_xds, weights = _random_measurement_set(image, turns=1, n_time=1, n_baseline=30)
     model = _random_model(image, np.complex128)

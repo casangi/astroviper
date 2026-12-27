@@ -176,9 +176,9 @@ def _w_projection_bytes(
     n_row, n_frequency, n_polarization = visibility_shape
     n_sample = n_row * n_frequency
     pixels = math.prod(grid_shape[-2:])
-    # The transform of the kernel table: three arrays of up to 2**22 numbers
+    # The transform of the kernel table: three arrays of up to 2**17 numbers
     # (kernel_lookup.py).
-    of_table = 3 * 8 * 2**22
+    of_table = 3 * 8 * 2**17
     # The sum of the layers, and the visibilities in double precision.
     image_sum = np.result_type(dtype, np.float64).itemsize * pixels
     predicted = 0 if model == np.complex128 else 16 * n_sample * n_polarization
