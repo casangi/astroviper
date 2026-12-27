@@ -113,6 +113,12 @@ Paths below are relative to `tests/`.
 - `unit/processing_functions/imaging/imaging_setup/test_taylor_region_functions.py`: the
   point spread functions of a region against the image of a source at its place and 2 arcmin
   beside it, from exact visibilities, for one field and for several pointings.
+- `unit/processing_functions/imaging/test_imager_continuum_mvc_mosaic.py`: the imager of a
+  mosaic of 3 x 3 phase centres. Five sources with three terms in I, Q, U and V end below
+  1e-7 of the brightest one after twelve updates, for both gridder beams (round, and the
+  Jones matrices) and both variables of the Taylor terms, with one component pixel for each
+  source. One image channel with one term is the image of `image_cube_mosaic`, one phase
+  centre that of the imager of one field, and four Measurement Sets that of one.
 - `unit/processing_functions/imaging/model_update/test_clean_terms_by_regions.py`: the turns
   of the regions. A source gets the functions of its own region, also beside a border. All
   Stokes planes have one order and one read of a region, and any number of planes at once
@@ -143,8 +149,10 @@ Paths below are relative to `tests/`.
   imager. The sums of a residual update do not depend on the tasks. With the direct Fourier
   transform they do not depend on the data blocks either, to 1e-6 in single and 1e-12 in
   double precision. `anti_alias` divides the grid of each block by a sum of its kernel, so
-  the blocks differ by a part of the error of this kernel. An array that moves, with
-  visibilities that are averages over 10 MHz and 30 s, against the exact interferometer.
+  the blocks differ by a part of the error of this kernel. The same for the gridders with a
+  beam, for one field and for a mosaic, in which a block can have no data that reach the
+  image. An array that moves, with visibilities that are averages over 10 MHz and 30 s,
+  against the exact interferometer.
 - `unit/distributed_applications/imaging/test_image_continuum_single_field_beam_models.py`: the
   application for five sources, two beam models and dishes of two sizes, against the
   processing functions called one after the other, and what is in the image and in the

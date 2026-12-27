@@ -174,7 +174,9 @@ def continuum_wide_field_setup_node(
     imager : str, optional
         Registry name of an imager with beam models (a key of
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
-        whose methods run the stage: ``"continuum_mvc_wide_field"``.
+        whose methods run the stage: ``"continuum_mvc_wide_field"`` (default), or
+        ``"continuum_mvc_mosaic"`` for several pointings in one image, which needs a
+        gridder that applies a beam and natural weights.
     processing_set_data_group_name : str, optional
         Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
     instrument_polarization_basis : str, optional
@@ -610,7 +612,9 @@ def residual_update_continuum_wide_field_node(
     imager : str, optional
         Registry name of an imager with beam models (a key of
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
-        whose methods run the stage: ``"continuum_mvc_wide_field"``.
+        whose methods run the stage: ``"continuum_mvc_wide_field"`` (default), or
+        ``"continuum_mvc_mosaic"`` for several pointings in one image, which needs a
+        gridder that applies a beam and natural weights.
     processing_set_data_group_name : str, optional
         Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
     instrument_polarization_basis : str, optional
@@ -1043,13 +1047,18 @@ def residual_update_continuum_wide_field_node(
         :data:`~astroviper.processing_functions.imaging.residual_update.taylor_sky_sums.TAYLOR_SUMS`,
         and ``timing_node_tasks``, one row.
     """
+    from astroviper.processing_functions.imaging.config_check.mosaic import (
+        find_times_that_reach_image,
+    )
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
     from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
         calculate_imaging_weights,
     )
     from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
+        add_mosaic_data_group,
         add_tangent_plane_geometry,
     )
     from astroviper.processing_functions.imaging.imaging_setup.wide_field_products import (
@@ -1070,22 +1079,49 @@ def residual_update_continuum_wide_field_node(
     sky_xds = _from_graph(image_store, sky_xds, OF_MODEL_UPDATE)
     taylor_normalization_xds = setup_products["taylor_normalization_xds"]
     has_tables = GRIDDERS[gridder].applies_beam
-    sums_xds, timing, n_blocks = None, {}, 0
+    is_mosaic = IMAGERS[imager].field_layout == "mosaic"
+    # The data group that the imager grids. That of a mosaic is made here.
+    group_name = IMAGERS[imager].gridded_data_group_name
+    group_name = group_name or processing_set_data_group_name
+    sums_xds, timing, n_blocks, is_checked = None, {}, 0, input_checked
     for image_channel in image_channels:
         of_channel = {"taylor_normalization_xds": taylor_normalization_xds}
+        beam_radius = None
         if has_tables:
             start = time.time()
             of_channel["gcf_xds"] = read_cache_dataset(
                 image_store, "gridder_tables", str(image_channel["image_channel"])
             )
             _add_seconds(timing, "T_load", start)
+        if is_mosaic:
+            beam_radius = of_channel["gcf_xds"].BEAM_RADIUS.values
         for data_selection in data_blocks(
             image_channel["data_selection"], image_channel.get("n_data_blocks", 1)
         ):
             img_xds = _make_channel_image(config, image_channel, timing)
-            ps_xdt = _load_data(config, img_xds, image_channel, data_selection, timing)
+            if sums_xds is None:
+                sums_xds = make_taylor_sums(
+                    img_xds, taylor_normalization_xds, single_precision_image
+                )
+            ps_xdt = _load_data(
+                config, img_xds, image_channel, data_selection, timing, beam_radius
+            )
+            n_blocks += 1
+            if not len(ps_xdt):
+                # No beam of the block reaches the image.
+                continue
             products = dict(of_channel)
             start = time.time()
+            if is_mosaic:
+                add_mosaic_data_group(
+                    ps_xdt,
+                    img_xds,
+                    find_times_that_reach_image(
+                        ps_xdt, img_xds, beam_models, beam_params
+                    ),
+                    processing_set_data_group_name,
+                    group_name,
+                )
             if caches_imaging_weights:
                 _load_weights(config, ps_xdt, timing)
             else:
@@ -1093,8 +1129,8 @@ def residual_update_continuum_wide_field_node(
                     ps_xdt,
                     img_xds,
                     imaging_weights_params=imaging_weights_params,
-                    ms_data_group_in_name=processing_set_data_group_name,
-                    ms_data_group_out_name=processing_set_data_group_name,
+                    ms_data_group_in_name=group_name,
+                    ms_data_group_out_name=group_name,
                     ms_data_group_out_modified={"weight_imaging": "WEIGHT_IMAGING"},
                     overwrite=True,
                     processing_function_threads=processing_function_threads,
@@ -1103,22 +1139,11 @@ def residual_update_continuum_wide_field_node(
                 )
             if sky_xds is not None or has_tables:
                 products["antenna_responses"] = make_antenna_responses(
-                    ps_xdt,
-                    img_xds,
-                    beam_models,
-                    beam_params,
-                    processing_set_data_group_name,
+                    ps_xdt, img_xds, beam_models, beam_params, group_name
                 )
             if has_tables:
                 add_tangent_plane_geometry(
-                    ps_xdt,
-                    img_xds,
-                    products["antenna_responses"],
-                    processing_set_data_group_name,
-                )
-            if sums_xds is None:
-                sums_xds = make_taylor_sums(
-                    img_xds, taylor_normalization_xds, single_precision_image
+                    ps_xdt, img_xds, products["antenna_responses"], group_name
                 )
             _add_seconds(timing, "T_prep", start)
             timing_df = residual_update_continuum_wide_field(
@@ -1136,12 +1161,12 @@ def residual_update_continuum_wide_field_node(
                 gridding_kernel_params=gridding_kernel_params,
                 task_id=task_id,
                 kernels=kernels,
-                input_checked=input_checked or n_blocks > 0,
+                input_checked=is_checked,
                 gridder=gridder,
                 visibility_prediction_params=visibility_prediction_params,
             )
+            is_checked = True
             accumulate_timing(timing, timing_df.filter(regex="^T_"))
-            n_blocks += 1
             _release(ps_xdt, img_xds)
             ps_xdt = img_xds = products = None
     return _task_result(config, sums_xds, timing, task_start, n_data_blocks=n_blocks)
@@ -1189,16 +1214,27 @@ def _make_channel_image(config, image_channel, timing):
     return img_xds
 
 
-def _load_data(config, img_xds, image_channel, data_selection, timing):
+def _load_data(
+    config, img_xds, image_channel, data_selection, timing, beam_radius=None
+):
     """Data of an image channel without imaging weights and without the known sources. They
     have the geometry of the observation and what the prediction needs for ``data_effects``.
-    ``config`` has the parameters of the node."""
+    ``config`` has the parameters of the node.
+
+    Those of a mosaic are without the integrations whose beams do not reach the image, which
+    can be all of them, and what differs only in its times is one Measurement Set.
+    ``beam_radius`` is that of ``find_times_that_reach_image``."""
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         calculate_frequency_boundaries,
+    )
+    from astroviper.processing_functions.visibility_manipulation.join_measurement_sets import (
+        join_measurement_sets,
     )
     from astroviper.processing_functions.visibility_prediction.data_effects import (
         needs_integration_times,
     )
+    from astroviper.utils.data_tree import release_data_tree
 
     start = time.time()
     data_group_name = config["processing_set_data_group_name"]
@@ -1222,7 +1258,7 @@ def _load_data(config, img_xds, image_channel, data_selection, timing):
         ps_xdt, processing_set_data_group_name=data_group_name
     )
     _add_seconds(timing, "T_load", start)
-    components_xds = img_xds
+    components_xds = None
     if config["sky_components"] is not None:
         # The user knows the channels of the request, not those of the image.
         frequency = np.asarray(config["sky_components_frequency"], dtype=float)
@@ -1232,9 +1268,10 @@ def _load_data(config, img_xds, image_channel, data_selection, timing):
         components_xds.frequency.attrs["frequency_boundaries"] = (
             calculate_frequency_boundaries(frequency)
         )
+    is_mosaic = IMAGERS[config["imager"]].field_layout == "mosaic"
     _, seconds = _prepare_wide_field(
         ps_xdt,
-        components_xds,
+        img_xds,
         config["beam_models"],
         config["beam_model_map"],
         config["beam_params"],
@@ -1244,11 +1281,19 @@ def _load_data(config, img_xds, image_channel, data_selection, timing):
         config["sky_components"],
         data_group_name,
         threads,
-        is_mosaic=False,
+        is_mosaic=is_mosaic,
+        beam_radius=beam_radius,
+        components_xds=components_xds,
         kernels=config["kernels"],
     )
     for name, value in seconds.items():
         timing[name] = timing.get(name, 0.0) + value
+    if is_mosaic and len(ps_xdt):
+        start = time.time()
+        joined = join_measurement_sets(ps_xdt)
+        release_data_tree(ps_xdt)
+        ps_xdt = joined
+        _add_seconds(timing, "T_join_measurement_sets", start)
     return ps_xdt
 
 
@@ -1647,9 +1692,12 @@ def taylor_region_functions_node(
         ``region_records``: for each region its number, the number of its orthonormal terms and
         the largest side lobe in all of them; and ``timing_node_tasks``, one row.
     """
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
     from astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions import (
+        join_round_beams,
         largest_side_lobe_of_terms,
         make_taylor_region_functions,
+        needs_round_beam,
     )
     from astroviper.processing_functions.imaging.utils import IMAGING_TIMING_TOTAL_KEY
 
@@ -1660,6 +1708,18 @@ def taylor_region_functions_node(
         name: read_cache_dataset(image_store, "region_weights", name)
         for name in sorted(names)
     }
+    round_beam = None
+    is_mosaic = IMAGERS[static_xds.attrs["imager"]].field_layout == "mosaic"
+    if is_mosaic and needs_round_beam(region_weights):
+        round_beam = join_round_beams(
+            [
+                read_cache_dataset(
+                    image_store, "gridder_tables", name, only=["ROUND_BEAM"]
+                )
+                for name in _open_cache(image_store, "gridder_tables").group_keys()
+            ],
+            setup_products["taylor_normalization_xds"].image_channel.values,
+        )
     _add_seconds(timing, "T_load", task_start)
     cell = [np.diff(static_xds[axis].values[:2]).item() for axis in ("l", "m")]
     records = []
@@ -1671,6 +1731,7 @@ def taylor_region_functions_node(
             region,
             setup_products["taylor_normalization_xds"],
             static_xds,
+            round_beam,
             processing_function_threads=processing_function_threads,
             fft_backend=fft_backend,
             kernels=kernels,

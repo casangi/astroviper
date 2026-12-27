@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from astroviper.processing_functions.imaging.config_check import (
+    CONTINUUM_MOSAIC,
     CONTINUUM_SINGLE_FIELD,
     CUBE_MOSAIC,
     CUBE_SINGLE_FIELD,
@@ -15,6 +16,9 @@ from astroviper.processing_functions.imaging.config_check import (
 from astroviper.processing_functions.imaging.imager_base import Imager
 from astroviper.processing_functions.imaging.imager_continuum_base import (
     ImagerContinuum,
+)
+from astroviper.processing_functions.imaging.imager_continuum_mvc_mosaic import (
+    ImagerContinuumMvcMosaic,
 )
 from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
     ImagerContinuumMvcSingleField,
@@ -60,6 +64,7 @@ CONSTANTS = {
     "continuum_single_field": ("continuum", "single_field", "mfs", False, False),
     "continuum_mvc_single_field": ("continuum", "single_field", "mvc", False, True),
     "continuum_mvc_wide_field": ("continuum", "single_field", "mvc", True, True),
+    "continuum_mvc_mosaic": ("continuum", "mosaic", "mvc", True, True),
 }
 
 # (map_task_model, static_variables,
@@ -82,12 +87,9 @@ CONTINUUM_CONSTANTS = {
             ("mvc_visibility_grid", "visibility_memory_mode"),
         ),
     ),
-    "continuum_mvc_wide_field": (
-        "sky_xds",
-        (),
-        ("SKY_MODEL", "PRIMARY_BEAM"),
-        False,
-        (),
+    **dict.fromkeys(
+        ("continuum_mvc_wide_field", "continuum_mvc_mosaic"),
+        ("sky_xds", (), ("SKY_MODEL", "PRIMARY_BEAM"), False, ()),
     ),
 }
 
@@ -124,6 +126,14 @@ DEFINED = {
         "prepare_model_uv",
         "imaging_conclude",
     ),
+    # The others are those of the imager of one field with beam models.
+    "continuum_mvc_mosaic": (
+        "imaging_setup",
+        "residual_update",
+        "combine",
+        "model_update",
+        "imaging_conclude",
+    ),
 }
 
 # The one with beam models has its own form of some methods of ImagerContinuum.
@@ -157,6 +167,7 @@ def test_registry_maps_the_names_to_the_imagers():
         ("continuum_single_field", ImagerContinuumSingleField),
         ("continuum_mvc_single_field", ImagerContinuumMvcSingleField),
         ("continuum_mvc_wide_field", ImagerContinuumMvcWideField),
+        ("continuum_mvc_mosaic", ImagerContinuumMvcMosaic),
     ]
 
 
@@ -189,10 +200,14 @@ def test_the_constants_and_the_shared_methods_of_the_continuum_imagers(name):
         imager.caches,
     ) == CONTINUUM_CONSTANTS[name]
     inherited = tuple(m for m in METHODS if m not in DEFINED[name])
-    assert set(inherited) <= set(CONTINUUM_DEFINED)
+    if name == "continuum_mvc_mosaic":
+        base = ImagerContinuumMvcWideField
+    else:
+        base = ImagerContinuum
+        assert set(inherited) <= set(CONTINUUM_DEFINED)
     assert imager.uses_beam_models or inherited == CONTINUUM_DEFINED
     for method in inherited:
-        assert getattr(imager, method) is getattr(ImagerContinuum, method)
+        assert getattr(imager, method) is getattr(base, method)
 
 
 @pytest.mark.parametrize(
@@ -205,6 +220,7 @@ def test_the_constants_and_the_shared_methods_of_the_continuum_imagers(name):
                 "continuum_single_field",
                 "continuum_mvc_single_field",
                 "continuum_mvc_wide_field",
+                "continuum_mvc_mosaic",
             ],
         ),
     ],
@@ -227,6 +243,7 @@ def test_each_family_of_imagers_shares_an_unregistered_base(base, names):
         (CONTINUUM_SINGLE_FIELD, "mfs", False, "continuum_single_field"),
         (CONTINUUM_SINGLE_FIELD, "mvc", False, "continuum_mvc_single_field"),
         (CONTINUUM_SINGLE_FIELD, "mvc", True, "continuum_mvc_wide_field"),
+        (CONTINUUM_MOSAIC, "mvc", True, "continuum_mvc_mosaic"),
         (CONTINUUM_SINGLE_FIELD, np.str_("mvc"), False, "continuum_mvc_single_field"),
         (CONTINUUM_SINGLE_FIELD, np.str_("mfs"), False, "continuum_single_field"),
     ],
@@ -237,6 +254,7 @@ def test_each_family_of_imagers_shares_an_unregistered_base(base, names):
         "mfs",
         "mvc",
         "mvc_beams",
+        "mvc_mosaic",
         "numpy_str",
         "numpy_str_mfs",
     ],
@@ -276,6 +294,6 @@ def test_the_continuum_schema_allows_the_continuum_modes_of_the_imagers():
         for imager in IMAGERS.values()
         if imager.imaging_kind == "continuum"
     ]
-    # Two imagers have the mode "mvc", one of them with beam models.
+    # Three imagers have the mode "mvc", two of them with beam models.
     allowed = schema["image_continuum_single_field"]["continuum_mode"]["allowed"]
     assert allowed == list(dict.fromkeys(modes))

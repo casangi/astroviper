@@ -68,7 +68,7 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_setup` for one image channel and its data: its point spread function, the matrices of its weights and beams, its part of the primary beam, and what the functions of the regions need of its weights. ``img_xds`` keeps none of them."""
         if not input_checked:
-            _check(locals())
+            check_setup_or_residual_update(locals(), ImagerContinuumMvcWideField.name)
 
         from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image import (
             keep_uv_grid,
@@ -83,6 +83,13 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
             first_correlation,
             make_point_spread_function_single_field,
+        )
+        from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
+            apply_beam_overlap,
+        )
+        from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
+            has_several_phase_centers,
+            is_on_tangent_plane,
         )
         from astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions import (
             make_region_weights,
@@ -172,6 +179,9 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
             # The residual updates get parts of the data.
             keep_uv_grid(gcf_xds, ps_xdt, img_xds)
             products["gcf_xds"] = gcf_xds
+            is_mosaic = is_on_tangent_plane(ps_xdt, processing_set_data_group_name)
+            if is_mosaic and has_several_phase_centers(ps_xdt):
+                apply_beam_overlap(psf_xds, gcf_xds, image_data_group_out_name)
         weight_sums_xds = make_weight_sums(
             ps_xdt,
             img_xds,
@@ -266,7 +276,7 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.residual_update` for data that belong to one image channel, or to a few. :func:`~astroviper.processing_functions.imaging.residual_update.predict_taylor_sky.predict_taylor_sky` predicts the visibilities of ``sky_xds``, for each channel of the data and through the beams of its antennas."""
         if not input_checked:
-            _check(locals())
+            check_setup_or_residual_update(locals(), ImagerContinuumMvcWideField.name)
 
         from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
             residual_visibilities_to_grid,
@@ -637,27 +647,45 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         )
 
 
-def _check(config):
-    """The checks of the setup and of the residual update."""
+def check_setup_or_residual_update(config, imager):
+    """The checks of the setup and of the residual update of a continuum imager with beam
+    models.
+
+    Parameters
+    ----------
+    config : mapping
+        The parameters of the method.
+    imager : str
+        Registry name of the imager.
+
+    Raises
+    ------
+    NotImplementedError, TypeError, ValueError
+        For parameters that the imager does not take.
+    """
     from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
         check_driver_workflow,
         check_model_update,
         check_residual_update,
     )
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imaging_mode,
+    )
 
+    mode = imaging_mode(imager)
     config = {
         **config,
-        "continuum_mode": ImagerContinuumMvcWideField.continuum_mode,
-        "imager": ImagerContinuumMvcWideField.name,
+        "continuum_mode": IMAGERS[imager].continuum_mode,
+        "imager": imager,
     }
-    check_residual_update(config, mode=CONTINUUM_SINGLE_FIELD)
-    check_driver_workflow(config, mode=CONTINUUM_SINGLE_FIELD)
+    check_residual_update(config, mode=mode)
+    check_driver_workflow(config, mode=mode)
     check_model_update(
         {
-            "imager": config["imager"],
+            "imager": imager,
             "image_params": config["image_params"],
             "cycle_control_params": {"psf_region_size": config.get("psf_region_size")},
         },
-        mode=CONTINUUM_SINGLE_FIELD,
+        mode=mode,
     )

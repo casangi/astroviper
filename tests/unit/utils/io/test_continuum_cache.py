@@ -312,6 +312,8 @@ def test_a_dataset_of_a_cache(tmp_path, zarr_format):
         assert isinstance(found.SKY.data, np.ndarray)
     found = read_cache_dataset(image_store, "sky_model", "1", ("SKY", "STEP"))
     xr.testing.assert_identical(found, xds.drop_vars("SKY"))
+    found = read_cache_dataset(image_store, "sky_model", "1", only=["SKY"])
+    xr.testing.assert_identical(found, xds[["SKY"]])
 
 
 def test_the_caches_with_beam_models():

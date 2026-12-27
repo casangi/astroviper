@@ -406,6 +406,18 @@ CHAIN = {
         "ImagerContinuumMvcWideField.model_update",
     ): KEYWORD,
     (
+        f"{IM}/imager_continuum_mvc_mosaic.py",
+        "ImagerContinuumMvcMosaic.imaging_setup",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_mosaic.py",
+        "ImagerContinuumMvcMosaic.residual_update",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_mosaic.py",
+        "ImagerContinuumMvcMosaic.model_update",
+    ): KEYWORD,
+    (
         f"{IM}/imager_continuum_single_field.py",
         "ImagerContinuumSingleField.combine",
     ): _dict("config"),
@@ -796,10 +808,17 @@ DOCUMENTED_BY = {
             "clean_orthonormal_terms",
         ),
     ),
-    # it takes the place of a method that the other continuum imagers inherit
+    # they take the place of a method that the other continuum imagers inherit
     (
         f"{IM}/imager_continuum_mvc_wide_field.py",
         "ImagerContinuumMvcWideField.model_update",
+    ): (
+        "imager_continuum_base.ImagerContinuum.model_update`",
+        (f"{IM}/imager_continuum_base.py", "ImagerContinuum.model_update"),
+    ),
+    (
+        f"{IM}/imager_continuum_mvc_mosaic.py",
+        "ImagerContinuumMvcMosaic.model_update",
     ): (
         "imager_continuum_base.ImagerContinuum.model_update`",
         (f"{IM}/imager_continuum_base.py", "ImagerContinuum.model_update"),

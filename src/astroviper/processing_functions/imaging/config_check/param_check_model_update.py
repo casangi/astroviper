@@ -53,7 +53,7 @@ def check_model_update(config, *, mode, require_complete=False):
     ValueError
         If the deconvolver, Taylor order, or thresholds are invalid.
     NotImplementedError
-        If no imager has the mode (a continuum mosaic).
+        If no imager has the mode.
     """
     # ========================================================================
     # 1. Validation context

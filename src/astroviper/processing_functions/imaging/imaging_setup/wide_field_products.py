@@ -20,6 +20,7 @@ from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
 )
 from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
     add_tangent_plane_geometry,
+    is_on_tangent_plane,
 )
 from astroviper.processing_functions.imaging.normalization.weight_matrix import (
     cut_primary_beam,
@@ -349,13 +350,10 @@ def make_antenna_responses(
         As for :func:`make_wide_field_products`.
     """
     params = resolve_imaging_beam_params(beam_params)
-    # Only add_tangent_plane_data_group makes this role.
-    on_tangent_plane = all(
-        "uvw_phase_center" in ms_xdt.attrs["data_groups"][ms_data_group_in_name]
-        for ms_xdt in ps_xdt.values()
-    )
     geometry = observation_geometries(
-        ps_xdt, img_xds, one_phase_center=not on_tangent_plane
+        ps_xdt,
+        img_xds,
+        one_phase_center=not is_on_tangent_plane(ps_xdt, ms_data_group_in_name),
     )
     return {
         ms_name: _antenna_response(ms_xdt, geometry[ms_name], beam_models, params)

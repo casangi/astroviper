@@ -26,7 +26,7 @@ def check_mosaic_params(config):
     Parameters
     ----------
     config : mapping
-        The parameters of a cube application, node task or processing function for a
+        The parameters of an application, a node task or a processing function for a
         mosaic. Only supplied keys are checked.
 
     Raises
@@ -151,7 +151,12 @@ def psf_region_size(
 
 
 def find_times_that_reach_image(
-    ps_xdt, img_xds, beam_models, beam_params, processing_function_threads=1
+    ps_xdt,
+    img_xds,
+    beam_models,
+    beam_params,
+    processing_function_threads=1,
+    beam_radius=None,
 ):
     """Find the integrations of a mosaic that each channel of the image uses.
 
@@ -174,14 +179,20 @@ def find_times_that_reach_image(
     beam_params : dict or None
     processing_function_threads : int, optional
         Threads that sample the beam models. The result does not depend on it.
+    beam_radius : numpy.ndarray, [n_frequency], rad, optional
+        For a part of the data: where the round beam ends in each channel of the image, from
+        the answer for all data. So the parts get the answer that these integrations have
+        there, and no error if none of their beams reaches the image. ``None`` (default): it
+        is calculated.
 
     Returns
     -------
     dict of xarray.DataArray, [time, image_frequency] bool
-        For each Measurement Set. ``image_frequency`` (Hz) are the channels of the image.
-        A channel without data of the Measurement Set has ``False`` everywhere. The
-        attributes are the direction of the centre of the image and half of its width in
-        ``l`` and ``m``, in rad.
+        For each Measurement Set. ``image_frequency`` (Hz) are the channels of the image. The
+        coordinate ``beam_radius`` (rad) is where the round beam ends in each of them, 0 for
+        one without data. A channel without data of the Measurement Set has ``False``
+        everywhere. The attributes are the direction of the centre of the image and half of
+        its width in ``l`` and ``m``, in rad.
 
     Raises
     ------
@@ -193,9 +204,6 @@ def find_times_that_reach_image(
     """
     from astroviper.processing_functions.imaging.config_check.wide_field import (
         observation_geometry,
-    )
-    from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
-        round_beam_radius,
     )
 
     direction, frame = image_reference_direction(img_xds)
@@ -238,6 +246,55 @@ def find_times_that_reach_image(
     has_data = np.array(
         [channels_with_data(img_xds, ms_xdt) for ms_xdt in ps_xdt.values()]
     )
+    if beam_radius is None:
+        radius = _radius_with_check(
+            ps_xdt,
+            img_xds,
+            beam_models,
+            beam_params,
+            processing_function_threads,
+            distance,
+            has_data,
+        )
+    else:
+        radius = np.asarray(beam_radius, dtype=np.float64)
+    return {
+        ms_name: xr.DataArray(
+            (of_times[:, None] < radius) & of_channels,
+            dims=("time", "image_frequency"),
+            coords={
+                "image_frequency": frequency,
+                "beam_radius": ("image_frequency", radius, {"units": "rad"}),
+            },
+            attrs=place,
+        )
+        for ms_name, of_times, of_channels in zip(
+            names, distance, has_data, strict=True
+        )
+    }
+
+
+def _radius_with_check(
+    ps_xdt,
+    img_xds,
+    beam_models,
+    beam_params,
+    processing_function_threads,
+    distance,
+    has_data,
+):
+    """``[n_frequency]`` where the round beam ends (rad) in the channels of an image, 0 for one
+    without data. Refuses an image that no beam reaches in a channel with data.
+
+    ``distance`` has for each Measurement Set the ``[n_time]`` distances from the image, and
+    ``has_data`` is ``[n_measurement_set, n_frequency]`` bool."""
+    from astroviper.processing_functions.imaging.imaging_setup.mosaic_beam import (
+        round_beam_radius,
+    )
+
+    names = list(ps_xdt)
+    direction, frame = image_reference_direction(img_xds)
+    frequency = img_xds.frequency.values
     radius, nearest = np.zeros(frequency.size), np.full(frequency.size, np.inf)
     # The channels with data of the same Measurement Sets have one mean elevation.
     for has_data_of_channel in np.unique(has_data, axis=1).T:
@@ -271,17 +328,7 @@ def find_times_that_reach_image(
             f"pointing is {nearest[channel] * to_arcmin:.3g} arcmin from the edge of the "
             f"image. image_params['phase_direction'] is {direction.tolist()} rad ({frame})."
         )
-    return {
-        ms_name: xr.DataArray(
-            (of_times[:, None] < radius) & of_channels,
-            dims=("time", "image_frequency"),
-            coords={"image_frequency": frequency},
-            attrs=place,
-        )
-        for ms_name, of_times, of_channels in zip(
-            names, distance, has_data, strict=True
-        )
-    }
+    return radius
 
 
 def _distance_from_image(ms_xdt, direction, half_width):

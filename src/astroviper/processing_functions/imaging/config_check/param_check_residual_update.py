@@ -71,8 +71,7 @@ def check_residual_update(config, *, mode, require_complete=False):
     ValueError
         If frequencies, continuum mode, or weighting scope are invalid.
     NotImplementedError
-        If no imager has the mode (a continuum mosaic), or if a cube mosaic has
-        another weighting than natural.
+        If no imager has the mode, or if a mosaic has another weighting than natural.
     """
     # ========================================================================
     # 1. Supported execution choices

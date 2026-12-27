@@ -1,6 +1,8 @@
 """The restored Taylor terms of an image with beam models, for a residual and a model made by
 hand."""
 
+import itertools
+
 import numpy as np
 import pytest
 
@@ -245,12 +247,12 @@ def test_a_stored_image_is_not_restored_again(image):
     """The present restoration would divide its terms by those of one primary beam."""
     img_xds, _, _ = image
     names = [name for name in IMAGERS if IMAGERS[name].uses_beam_models]
-    assert names == ["continuum_mvc_wide_field"]
-    img_xds.attrs["imager"] = names[0]
-    before = img_xds.copy(deep=True)
-    for input_checked in (False, True):
+    assert names == ["continuum_mvc_wide_field", "continuum_mvc_mosaic"]
+    for name, input_checked in itertools.product(names, (False, True)):
+        img_xds.attrs["imager"] = name
+        before = img_xds.copy(deep=True)
         with pytest.raises(ValueError, match="Give restoring_beam to the application"):
             restore_continuum_image(
                 img_xds, continuum_mode="mvc", input_checked=input_checked
             )
-    assert img_xds.identical(before)
+        assert img_xds.identical(before)

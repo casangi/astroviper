@@ -530,12 +530,19 @@ def _prepare_wide_field(
     processing_function_threads,
     *,
     is_mosaic,
+    beam_radius=None,
+    components_xds=None,
     kernels: str | dict | None = None,
 ):
     """Open the beam models of the task, give its data the geometry of the observation and
     what the prediction needs for ``data_effects``, and take the known sources out of the
     data. In a mosaic leave out the integrations whose beams do not reach the image. ``ps_xdt``
-    is changed in place. ``kernels`` is that of :func:`image_cube_single_field`.
+    is changed in place.
+
+    ``beam_radius`` is that of ``find_times_that_reach_image``. ``components_xds`` has the
+    frequencies of the axis of ``sky_components`` and the reference direction, if the
+    frequencies are not those of ``img_xds``. ``kernels`` is that of
+    :func:`image_cube_single_field`.
 
     Returns the opened beam models and the ``T_*`` times of the steps."""
     import time
@@ -574,14 +581,19 @@ def _prepare_wide_field(
     if is_mosaic:
         # The data that no channel of the task uses go out of the memory.
         _drop_times_outside_image(
-            ps_xdt, img_xds, beam_models, beam_params, processing_function_threads
+            ps_xdt,
+            img_xds,
+            beam_models,
+            beam_params,
+            processing_function_threads,
+            beam_radius,
         )
     timing = {"T_observation_geometry": time.time() - start}
     if sky_components is not None:
         start = time.time()
         subtract_sky_components(
             ps_xdt,
-            img_xds,
+            img_xds if components_xds is None else components_xds,
             sky_components,
             beam_models,
             beam_params,
@@ -594,10 +606,16 @@ def _prepare_wide_field(
 
 
 def _drop_times_outside_image(
-    ps_xdt, img_xds, beam_models, beam_params, processing_function_threads
+    ps_xdt,
+    img_xds,
+    beam_models,
+    beam_params,
+    processing_function_threads,
+    beam_radius=None,
 ):
     """Leave the integrations of a mosaic whose beams reach the image in none of its
-    channels out of ``ps_xdt``, in place, and free the memory of their data."""
+    channels out of ``ps_xdt``, in place, and free the memory of their data. ``beam_radius``
+    is that of ``find_times_that_reach_image``."""
     from astroviper.processing_functions.coordinates.observation_geometry import (
         drop_times_outside_image,
     )
@@ -608,7 +626,12 @@ def _drop_times_outside_image(
 
     before = dict(ps_xdt.items())
     reaches_image = find_times_that_reach_image(
-        ps_xdt, img_xds, beam_models, beam_params, processing_function_threads
+        ps_xdt,
+        img_xds,
+        beam_models,
+        beam_params,
+        processing_function_threads,
+        beam_radius,
     )
     drop_times_outside_image(ps_xdt, reaches_image)
     for ms_name, ms_xdt in before.items():

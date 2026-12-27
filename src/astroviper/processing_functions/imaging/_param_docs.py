@@ -571,7 +571,10 @@ _CONTINUUM_BEAM_MODELS_DOC = (
     "pixels, a degridder predicts the faint ones (``visibility_prediction_params``).\n"
     "``PRIMARY_BEAM`` is the effective primary beam of the whole band, one for all\n"
     "Stokes planes and Taylor terms\n"
-    "(:mod:`~astroviper.processing_functions.imaging.normalization.taylor_normalization`)."
+    "(:mod:`~astroviper.processing_functions.imaging.normalization.taylor_normalization`).\n"
+    "In a mosaic it is that of all pointings, and each time of the data has its own phase\n"
+    "centre\n"
+    "(:class:`~astroviper.processing_functions.imaging.imager_continuum_mvc_mosaic.ImagerContinuumMvcMosaic`)."
 )
 _CONTINUUM_APPLICATION_BEAM_MODELS_DOC = (
     "Beams of the antennas, as ``simulate_processing_set`` takes them\n"
@@ -799,6 +802,10 @@ _TAYLOR_SETUP_PRODUCTS_DOC = (
     "in the second return value of the setup of all data of the image channel. A part of these\n"
     "data needs the same tables, and its Measurement Sets need\n"
     ":func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_tangent_plane_geometry`.\n"
+    "In a mosaic they need, before it,\n"
+    ":func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_mosaic_data_group`\n"
+    "for the integrations that ``BEAM_RADIUS`` of the tables tells\n"
+    "(:func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`).\n"
     '``"taylor_normalization_xds"`` is for the whole band. It is from\n'
     ":func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`,\n"
     "which makes it of the sums of all setups.\n"
@@ -1379,7 +1386,9 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         f"{function}.imager": (
             "Registry name of an imager with beam models (a key of\n"
             ":data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)\n"
-            'whose methods run the stage: ``"continuum_mvc_wide_field"``.'
+            'whose methods run the stage: ``"continuum_mvc_wide_field"`` (default), or\n'
+            '``"continuum_mvc_mosaic"`` for several pointings in one image, which needs a\n'
+            "gridder that applies a beam and natural weights."
         )
         for function in (
             *_WIDE_FIELD_CONTINUUM,

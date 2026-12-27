@@ -22,14 +22,15 @@ module, inserts defaults, or modifies supplied configuration or arrays.
 | `cube` | `single_field` | Supported |
 | `continuum` | `single_field` | Supported |
 | `cube` | `mosaic` | Supported, with `beam_models` |
-| `continuum` | `mosaic` | Raises `NotImplementedError` |
+| `continuum` | `mosaic` | Supported, with `beam_models` |
 
 Every validator takes `ImagingMode(imaging_kind, field_layout)`. Continuum
 `mvc`/`mfs` specifies how continuum products are formed, independently of these
 axes. The default of the continuum entry points is `mvc`. The checks have no
 default: a configuration without `continuum_mode` and `imager`, as that of a
-function that both modes use, gets no check of a mode. What a mosaic needs is
-checked by the validator that owns the parameter, after a look at
+function that both modes use, gets no check of a mode. The functions of a continuum image
+with `beam_models` take the mode from the imager (`continuum_imaging_mode`). What a mosaic
+needs is checked by the validator that owns the parameter, after a look at
 `mode.field_layout`.
 
 ## Configuration boundaries
@@ -65,7 +66,7 @@ Python entry points that have no schema decorator. These non-mutating checks
 use `require_*` predicates. The three validators cover geometry, frequencies,
 weighting, algorithm compatibility, scales, gain, stopping controls, memory
 policies, backend capabilities, restoration, and output compatibility.
-Unsupported requested features raise, including the continuum of a mosaic,
+Unsupported requested features raise, including
 continuum MPI, continuum graph visualization, and cube global
 weighting. The cube Dask graph visualization and cube MPI setup remain supported.
 `field_name` is retained as a string or `None` in all driver interfaces. Delphi
@@ -235,6 +236,10 @@ A mosaic (`mosaic.py`, called from these two checks) has other rules:
   no channel uses are only counted: they are not a part of the check.
 - The w term is that of the baselines about the tangent point, at the distance from a
   phase centre.
+- In a graph of a continuum image a task can have a part of the data, without a beam that
+  others have. `find_times_that_reach_image` then takes the `beam_radius` that the setup has
+  found with all data of the image channel. A part of which nothing reaches the image is no
+  error.
 
 `check_input_storage` refuses to switch off the pointing table of a Measurement Set v2
 (`msv2_open_options`) that is to be used.

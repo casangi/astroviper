@@ -270,6 +270,18 @@ def test_each_channel_has_its_own_integrations():
     for name, reaches in found.items():
         np.testing.assert_array_equal(reaches, expected[name] * 3, err_msg=name)
 
+    # A part of the data finds the same with the ends of the beams of all data. Alone it is
+    # refused, because none of its beams reaches the third channel.
+    beam_radius = found["high"].beam_radius
+    np.testing.assert_allclose(beam_radius[:2] / ARCMIN, [50.3, 16.8], atol=0.05)
+    part = {"high": ps_xdt["high"].isel(time=slice(2, 6))}
+    of_part = find_times_that_reach_image(
+        part, img_xds, [AIRY, AIRY], None, beam_radius=beam_radius.values
+    )
+    np.testing.assert_array_equal(of_part["high"], expected["high"][2:6])
+    with pytest.raises(ValueError, match="arcmin from the edge of the image"):
+        find_times_that_reach_image(part, img_xds, [AIRY, AIRY], None)
+
     # What was found with all integrations holds for those that are left.
     before = {name: ms_xdt.time.values for name, ms_xdt in ps_xdt.items()}
     assert drop_times_outside_image(ps_xdt, found) == 3 * (1 + 4)
