@@ -212,26 +212,27 @@ RESTORING_BEAM = [6.0 * ARCSEC, 5.0 * ARCSEC, np.deg2rad(30.0)]
 #
 #   load_processing_set          1.8 + 0.5   visibilities, weights, flags, uvw
 #                                            (macOS arm64)
-#   imaging_setup_single_field   9.0 + 0.5   PSF, primary beam (one plane for
-#                                            both correlations) and imaging
-#                                            weights of two correlations, with
-#                                            the padded complex grid and FFT of
-#                                            the PSF; peaks in the main lobe
-#                                            extraction of the PSF fit (macOS
-#                                            arm64)
+#   imaging_setup_single_field   8.1 + 0.5   the imaging weights of two
+#                                            correlations and the PSF; peaks in
+#                                            the transform of its padded complex
+#                                            grid (Linux, Python 3.13)
 #   residual_update              7.8 + 0.5   degridding, gridding and FFTs
-#   model_update                 2.5 + 0.5   the model cube of two planes is
+#   model_update                 2.4 + 0.5   the model cube of two planes is
 #                                            created in the first call; later
-#                                            calls add nothing
-#   restore_image                7.0 + 0.5   restored and primary beam
+#                                            calls add only blocks of rows
+#   restore_image                6.1 + 0.5   restored and primary beam
 #                                            corrected images of two planes
-#                                            each and the FFT convolution;
-#                                            the same with a restoring beam
-#                                            (its clean beam, a spectrum and
-#                                            the residual taken to it; 7.00
-#                                            measured on macOS arm64 only)
-#   calculate_plane_statistics   3.2 + 0.5   plane statistics temporaries
-#   write_result_chunk           2.0 + 0.5   the Blosc output buffer of one
+#                                            each, the spectra of the clean beam
+#                                            and of one plane, and parts of the
+#                                            rows; the same with a restoring
+#                                            beam (Linux, Python 3.13)
+#   calculate_plane_statistics   0.1 + 0.5   blocks of rows (Linux, Python
+#                                            3.13)
+#   write_result_chunk, "chunk"  0.1 + 0.5   parts of 4 MiB of one variable,
+#                                            for each thread one and its
+#                                            compressed form (Linux, Python
+#                                            3.13)
+#   write_result_chunk, "xradio" 2.0 + 0.5   the Blosc output buffer of one
 #                                            variable (its two planes are one
 #                                            on-disk chunk), allocated at the
 #                                            uncompressed size and shrunk in
@@ -239,12 +240,12 @@ RESTORING_BEAM = [6.0 * ARCSEC, 5.0 * ARCSEC, np.deg2rad(30.0)]
 #                                            it
 #   ... of a repeated plane      4.0 + 0.5   the primary beam is one plane in
 #                                            memory for both correlations, so
-#                                            its chunk is made for the write
-#                                            (2.0), next to the output buffer
-#                                            (2.0). It has its own budget: in
-#                                            the budget of all variables it
-#                                            would hide a copy of another cube
-#                                            (macOS arm64)
+#                                            zarr-python gets a chunk made for
+#                                            the write (2.0), next to the
+#                                            output buffer (2.0). It has its own
+#                                            budget: in the budget of all
+#                                            variables it would hide a copy of
+#                                            another cube (macOS arm64)
 PHASES = [
     # the node task's loader (both I/O engines), imported at every call, so the
     # module attribute wrapped here is what it calls
@@ -252,7 +253,7 @@ PHASES = [
     (
         "astroviper.processing_functions.imaging.imaging_setup.imaging_setup",
         "imaging_setup_single_field",
-        9.5,
+        8.6,
     ),
     (
         "astroviper.processing_functions.imaging.imager_cube_single_field",
@@ -262,34 +263,33 @@ PHASES = [
     (
         "astroviper.processing_functions.imaging.model_update.model_update",
         "model_update_cube_single_field",
-        3.0,
+        2.9,
     ),
     (
         "astroviper.processing_functions.imaging.imaging_conclude.restore",
         "restore_image",
-        7.5,
+        6.6,
     ),
     (
         "astroviper.processing_functions.image_analysis.plane_statistics",
         "calculate_plane_statistics",
-        3.7,
+        0.6,
     ),
 ]
 # The write, measured for each variable (see ``MemoryMonitor.watch_writes``).
 WRITE_PHASE = "write_result_chunk"
 REPEATED_PLANE_WRITE_PHASE = "write_result_chunk of a repeated plane"
-PHASE_BUDGETS = {
-    **{attribute: budget for _, attribute, budget in PHASES},
-    WRITE_PHASE: 2.5,
-    REPEATED_PLANE_WRITE_PHASE: 4.5,
+WRITE_BUDGETS = {
+    "chunk": {WRITE_PHASE: 0.6, REPEATED_PLANE_WRITE_PHASE: 0.6},
+    "xradio": {WRITE_PHASE: 2.5, REPEATED_PLANE_WRITE_PHASE: 4.5},
 }
 # The whole node task: the peak of the traced memory above its value at the
 # start of the node task, the largest of (traced memory held at the start of
-# a phase + what the phase adds). Measured 16.82 to 16.83 planes on macOS
-# arm64, in the restore (9.82 held + 7.00), the same with a restoring beam; the
-# third residual update (16.46), the statistics (11.25 + 3.26) and the write
-# (11.25 + 4.00) stay below it.
-TRACEMALLOC_BUDGET_PLANES = 17.0
+# a phase + what the phase adds). Measured 14.32 planes on Linux with Python
+# 3.13, in the restore (8.30 held + 6.03), the same with a restoring beam; the
+# residual update (12.06) and the write with zarr-python (10.26 + 4.00) stay
+# below it.
+TRACEMALLOC_BUDGET_PLANES = 14.5
 # --- release budgets ---------------------------------------------------------
 # Run 1, the whole call of the distributed application, garbage collector on
 # as in production: traced memory kept, without the modules it imports for
@@ -434,21 +434,26 @@ GROSS_UNTRACED_BUDGET_PLANES = 0.05
 #                                               memory management)
 #   residual_update              -0.08   0.33
 #   model_update                 -0.02   0.27
-#   restore_image                -2.00   2.25   the restored and corrected
+#   restore_image                -1.03   1.28   the restored and corrected
 #                                               cubes (two planes each) are
 #                                               allocated first and written
-#                                               plane by plane after the clean
-#                                               beam's FFT, where the traced
-#                                               peak is
+#                                               plane by plane
 #   calculate_plane_statistics   -0.22   0.47   (only without graphviper's
 #                                               memory management)
-#   write_result_chunk           -0.36   0.61   the Blosc output buffer,
-#                                               allocated at the uncompressed
-#                                               size and shrunk
+#   write_result_chunk           -0.37   0.62   the Blosc output buffer of
+#                                               zarr-python, allocated at the
+#                                               uncompressed size and shrunk
 #
 # An untraced copy made with malloc or new is caught by the gross measure in
 # every phase from 0.04 planes.
 UNTRACED_BUDGET_PLANES = 0.25
+# These phases free an array that was never written as a whole. The residual
+# update does so with the sky model for the time of its gridding: the array is
+# traced in full, but only its pages with components are resident. When it is
+# freed, the traced memory falls and the anonymous memory does not. So the net
+# measure of these phases leaves out what is traced and not resident at their
+# start.
+FREES_UNWRITTEN_PAGES = {"ImagerCubeSingleField.residual_update"}
 CHECK_RESIDENT_SET = sys.platform.startswith("linux")
 # malloc bytes in use and traced memory are read again until neither changed
 # by more than this between two reads (no allocation or free in between).
@@ -891,6 +896,9 @@ class MemoryMonitor:
             if run is not None:
                 held = before - run["start"]["traced"]
                 added = peak - before
+                unwritten = 0
+                if phase_name in FREES_UNWRITTEN_PAGES:
+                    unwritten = max(0, held - (anon_before - run["start"]["anon"]))
                 phase = run["phases"].setdefault(
                     phase_name, {"calls": 0, "minor_faults": 0, "wall_seconds": 0}
                 )
@@ -902,7 +910,7 @@ class MemoryMonitor:
                 for key, value in (
                     ("added", added),
                     ("rss_added", rss_peak - rss_before),
-                    ("untraced", anon_peak - anon_before - added),
+                    ("untraced", anon_peak - anon_before - added - unwritten),
                     (
                         "gross_untraced",
                         untraced_malloc - (in_use_before - before),
@@ -1303,6 +1311,8 @@ def test_node_task_memory(tmp_path, monkeypatch, io_engine, restoring_beam):
         f"channel): {[task[:2] for task in tasks]}"
     ]
     failures = []
+    phase_budgets = {attribute: budget for _, attribute, budget in PHASES}
+    phase_budgets.update(WRITE_BUDGETS[io_engine])
     write_hint = numcodecs_hint()
     direct = monitor.runs[1:]
     warmed_labels = {run["label"] for run in direct[1:]}
@@ -1319,7 +1329,7 @@ def test_node_task_memory(tmp_path, monkeypatch, io_engine, restoring_beam):
         )
         check_untraced = CHECK_RESIDENT_SET and run["label"] in warmed_labels
         check_gross = check_untraced and MALLOC_IN_USE is not None
-        for attribute, budget in PHASE_BUDGETS.items():
+        for attribute, budget in phase_budgets.items():
             phase = run["phases"].get(attribute)
             if phase is None:
                 failures.append(f"{label}: {attribute} was not called")
