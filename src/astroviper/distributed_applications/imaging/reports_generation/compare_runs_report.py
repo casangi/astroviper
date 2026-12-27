@@ -452,9 +452,7 @@ def _on_the_sky(run, without_data, is_simulated, fft_options):
         on_the_sky = RunImages(
             img_xds,
             primary_beam_limit=images.primary_beam_limit,
-            noise=noise,
-            restored_noise=images.restored_noise,
-            noise_of_weights=images.noise_of_weights,
+            **{**images.noise_options, "noise": noise},
         )
         on_the_sky.is_simulated = is_simulated
         return on_the_sky
@@ -926,9 +924,7 @@ def _look_at(
     """
     options = {
         "primary_beam_limit": shared.primary_beam_limit,
-        "noise": images.noise,
-        "restored_noise": images.restored_noise,
-        "noise_of_weights": images.noise_of_weights,
+        **images.noise_options,
         "noise_of_errors": shared.noise[number],
         "limits": shared.limits,
         "compared_pixels": shared.pixels,

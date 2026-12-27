@@ -267,6 +267,21 @@ def count_text(n, nouns):
     return f"{number} {nouns[:-1] if number == '1' else nouns}".rstrip()
 
 
+def pixels_text(source):
+    """The pixels of a plane that count in its statistics, in words.
+
+    Parameters
+    ----------
+    source : str or None
+        As ``"PRIMARY_BEAM >= 0.05"``, the attributes ``pixels_source`` and ``mask_source`` of
+        :func:`~astroviper.processing_functions.image_analysis.plane_statistics.calculate_plane_statistics`;
+        ``None`` for all pixels.
+    """
+    if source is None:
+        return "all pixels"
+    return f"the pixels where the primary beam is at least {source.split()[-1]}"
+
+
 def duration_text(seconds):
     """``"30 seconds"``, ``"22.3 minutes"``, ``"6.04 hours"``, ``"12.5 days"`` or ``"5.31
     years"``.

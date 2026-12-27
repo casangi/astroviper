@@ -102,10 +102,21 @@ class RestoredNoise:
         FFT library of the convolutions.
     processing_function_threads : int
         Threads of the FFTs.
+    primary_beam_limit : float, optional
+        For the images of a run with beam models of the antennas, which have noise only
+        where the primary beam is at least this
+        (:func:`~astroviper.processing_functions.image_analysis.make_mask.primary_beam_support`).
+        By default all pixels have it.
     """
 
     def __init__(
-        self, img_xds, restoring_beam, *, fft_backend, processing_function_threads
+        self,
+        img_xds,
+        restoring_beam,
+        *,
+        fft_backend,
+        processing_function_threads,
+        primary_beam_limit=None,
     ):
         from astroviper.processing_functions.image_analysis.common_beam import (
             correcting_covariance,
@@ -115,6 +126,7 @@ class RestoredNoise:
         self.stokes = [str(label) for label in img_xds["polarization"].values]
         self.axis = "frequency" if "frequency" in img_xds.dims else "taylor_term"
         self.restoring_beam = np.asarray(restoring_beam, dtype=np.float64)
+        self.primary_beam_limit = primary_beam_limit
         self.cell_size = abs(float(img_xds["l"][1] - img_xds["l"][0]))
         self.fft = {
             "fft_backend": fft_backend,
@@ -160,7 +172,27 @@ class RestoredNoise:
             return "the point spread function (point_spread_function) or its beam fits"
         if self._is_changed[channel] and "SKY_RESIDUAL" not in self.images:
             return "the residual (sky_residual)"
+        noise_ends = self.primary_beam_limit is not None
+        if self._is_changed[channel] and noise_ends and not self._has_primary_beam:
+            return "the primary beam (primary_beam)"
         return ""
+
+    @property
+    def _has_primary_beam(self):
+        return "PRIMARY_BEAM" in self.images
+
+    def _pixels_with_noise(self, channel):
+        """The pixels of a channel that have noise, ``None`` for all of them."""
+        from astroviper.processing_functions.image_analysis.make_mask import (
+            primary_beam_support,
+        )
+
+        if self.primary_beam_limit is None:
+            return None
+        level = self.images["PRIMARY_BEAM"].isel(polarization=0)
+        level = level.isel({self.axis: channel}, missing_dims="ignore")
+        level = level.transpose("l", "m").values
+        return primary_beam_support(level, self.primary_beam_limit)
 
     def residual(self, channel, index):
         """The plane ``index`` of the residual of a channel ``[n_l, n_m]`` in Jy/beam at
@@ -202,5 +234,6 @@ class RestoredNoise:
         """
         if (channel, stokes) not in self._levels:
             residual = self.residual(channel, self.stokes.index(stokes))
-            self._levels[channel, stokes] = robust_rms(residual)
+            pixels = self._pixels_with_noise(channel)
+            self._levels[channel, stokes] = robust_rms(residual, pixels)
         return self._levels[channel, stokes]

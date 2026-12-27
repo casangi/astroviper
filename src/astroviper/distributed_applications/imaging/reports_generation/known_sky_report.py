@@ -511,8 +511,9 @@ class KnownSkyComparison(RunImages):
         takes it (``sky_model_image``) or writes it (``sky_image_params``).
     primary_beam_limit : float
         The image is compared where the primary beam is not below this level.
-    noise, restored_noise, noise_model, noise_of_weights : optional
-        As for the images.
+    noise, restored_noise, noise_model, noise_of_weights, noise_ends : optional
+        As for the images
+        (:attr:`~astroviper.distributed_applications.imaging.reports_generation.run_images.RunImages.noise_options`).
     turned_to_north : bool, optional
         The run had beam models: it turned Q and U of its images to north at each pixel
         after it had restored them.
@@ -580,6 +581,7 @@ class KnownSkyComparison(RunImages):
         restored_noise=None,
         noise_model=None,
         noise_of_weights=None,
+        noise_ends=False,
         turned_to_north=False,
         noise_of_errors=None,
         limits=None,
@@ -597,6 +599,7 @@ class KnownSkyComparison(RunImages):
             restored_noise=restored_noise,
             noise_model=noise_model,
             noise_of_weights=noise_of_weights,
+            noise_ends=noise_ends,
         )
         self.known_sky_image = known_sky_image
         self.turned_to_north = turned_to_north

@@ -294,7 +294,7 @@ def rms(values):
     return float(np.sqrt(np.mean(values**2))) if values.size else np.nan
 
 
-def robust_rms(plane):
+def robust_rms(plane, pixels=None):
     """The robust rms of the finite pixels of a plane ``[n_l, n_m]``: 1.4826 times the
     median of the absolute deviations from the median, over the pixels that
     :func:`~astroviper.processing_functions.image_analysis.plane_statistics.calculate_plane_statistics`
@@ -303,6 +303,9 @@ def robust_rms(plane):
     Parameters
     ----------
     plane : array_like, [n_l, n_m]
+    pixels : numpy.ndarray of bool, [n_l, n_m], optional
+        Those that count, by default all
+        (:meth:`RunImages.pixels_with_noise`).
     """
     import xarray as xr
 
@@ -316,7 +319,10 @@ def robust_rms(plane):
 
     plane = np.asarray(plane)
     step = max(1, int(np.ceil(np.sqrt(plane.size / MAD_SAMPLES))))
-    sample = xr.DataArray(plane[::step, ::step], dims=("l", "m"))
+    sample = plane[::step, ::step]
+    if pixels is not None:
+        sample = np.where(pixels[::step, ::step], sample, np.nan)
+    sample = xr.DataArray(sample, dims=("l", "m"))
     state = create_statistics_state(sample, ("l", "m"), statistics=("mad_sigma",))
     return float(statistics_mad_sigma(state))
 
@@ -446,6 +452,10 @@ class RunImages:
         (:class:`~astroviper.distributed_applications.imaging.reports_generation.taylor_images.TaylorNoise`).
     noise_of_weights : xarray.DataArray, optional
         The noise that the weights of the visibilities give the residual, as ``noise``.
+    noise_ends : bool, optional
+        Whether the images have noise only where the primary beam is not below its limit, as
+        those of a run with beam models of the antennas: beyond, they go to 0. By default
+        they have the same noise at all pixels.
 
     Attributes
     ----------
@@ -495,6 +505,9 @@ class RunImages:
         if it has the true sky.
     no_residual_text : str
         Why the residual that a run kept is left out, a sentence.
+    pixels_of_noise : str
+        Which pixels the ``noise`` is that of, to follow it in a text: ``"where the primary
+        beam is at least 0.05"``; ``""`` for all of them. The report sets it.
     """
 
     def __init__(
@@ -506,10 +519,13 @@ class RunImages:
         restored_noise=None,
         noise_model=None,
         noise_of_weights=None,
+        noise_ends=False,
     ):
         self.img_xds = img_xds
         self.images = img_xds.isel(time=0)
         self.primary_beam_limit = primary_beam_limit
+        self.noise_ends = noise_ends and "PRIMARY_BEAM" in img_xds
+        self.pixels_of_noise = ""
         self.noise = noise
         self.restored_noise = restored_noise
         self.noise_model = noise_model
@@ -1000,6 +1016,28 @@ class RunImages:
         area = np.pi / (4.0 * np.log(2.0)) * float(major * minor)
         return self.cell_size**2 / area
 
+    def pixels_with_noise(self, channel):
+        """The pixels of a channel that have the noise of the residual, ``[n_l, n_m]`` of
+        bool; ``None`` if all have it.
+
+        Parameters
+        ----------
+        channel : int
+        """
+        return (self.primary_beam(channel) > 0).values if self.noise_ends else None
+
+    @property
+    def noise_options(self):
+        """The arguments with which another object for the images of the same run knows their
+        noise as this one does, ``dict``."""
+        return {
+            "noise": self.noise,
+            "restored_noise": self.restored_noise,
+            "noise_model": self.noise_model,
+            "noise_of_weights": self.noise_of_weights,
+            "noise_ends": self.noise_ends,
+        }
+
     def noise_of_residual(self, channel, stokes):
         """The noise of the residual image in Jy/beam, the rms over the planes ``stokes``;
         NaN if it is not known. The deconvolution works on this image.
@@ -1100,6 +1138,20 @@ class RunImages:
             levels = self.noise_model.restored_levels.isel(time=0, taylor_term=channel)
             return rms(levels.sel(polarization=stokes))
         return rms([self.restored_noise.level(channel, label) for label in stokes])
+
+    def noise_for_limits(self, channel, stokes):
+        """The noise with which the values of a restored image that is not corrected for the
+        primary beam are compared: :meth:`measured_noise_of_restored`, or that of the residual
+        where it is not known. A comparison with NaN is false at every pixel.
+
+        Parameters
+        ----------
+        channel : int
+        stokes : list of str
+        """
+        if self.why_noise_is_unknown(channel):
+            return self.noise_of_residual(channel, stokes)
+        return self.measured_noise_of_restored(channel, stokes)
 
     @property
     def is_without_noise(self):
@@ -1351,12 +1403,10 @@ class RunImages:
         channel : int
         stokes : list of str
         """
-        left = self.measured_noise_of_restored(channel, stokes)
-        if self.why_noise_is_unknown(channel):
-            left = self.noise_of_residual(channel, stokes)
-        elif not self.is_without_noise:
-            return self.noise_of(channel, stokes)
-        return self._at_the_pixels(left, channel)
+        if self.is_without_noise or self.why_noise_is_unknown(channel):
+            left = self.noise_for_limits(channel, stokes)
+            return self._at_the_pixels(left, channel)
+        return self.noise_of(channel, stokes)
 
     def name_of_depth(self, channel):
         """What :meth:`depth_of` is, as a part of a sentence.
@@ -1584,7 +1634,7 @@ class RunImages:
             found = model_flux_in_sources(
                 self.planes("SKY_MODEL", channel, label),
                 self.apparent(channel, label),
-                xr.DataArray(self.measured_noise_of_restored(channel, [label])),
+                xr.DataArray(self.noise_for_limits(channel, [label])),
                 self.beam_width(channel) / self.cell_size,
                 level=self.primary_beam(channel) if has_beam else None,
             )
@@ -1693,10 +1743,13 @@ class RunImages:
         channel, index = np.unravel_index(np.nanargmax(times_noise), times_noise.shape)
         label = self.stokes[index]
         size = np.abs(self.residual_in_noise(channel, label))
+        pixels, n_pixels = self.pixels_with_noise(channel), size.size
+        if pixels is not None:
+            size, n_pixels = np.where(pixels, size, np.nan), np.count_nonzero(pixels)
         pixel = np.unravel_index(np.nanargmax(size), size.shape)
         value = self.planes("SKY_RESIDUAL", channel, label).values[pixel]
         limit = self.limit_of_noise(
-            size.size * np.isfinite(times_noise), of_residual=True
+            n_pixels * np.isfinite(times_noise), of_residual=True
         )
         return LargestResidual(
             float(size[pixel]),
@@ -1755,7 +1808,7 @@ def find_sources(images, channel):
         image, brightness = images.restored, images.apparent(channel, label)
         noise = images.measured_noise_of_restored(channel, [label])
         if not np.isfinite(noise):
-            noise = robust_rms(brightness.values)
+            noise = robust_rms(brightness.values, images.pixels_with_noise(channel))
     elif "SKY_MODEL" in images.images:
         image, noise = "SKY_MODEL", np.nan
         brightness = images.planes(image, channel, label)

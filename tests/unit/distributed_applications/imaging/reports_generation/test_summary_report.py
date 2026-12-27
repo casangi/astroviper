@@ -9,8 +9,15 @@ import pytest
 from astroviper.distributed_applications.imaging.reports_generation import (
     summary_report,
 )
+from astroviper.distributed_applications.imaging.reports_generation.restored_noise import (
+    RestoredNoise,
+)
+from astroviper.distributed_applications.imaging.reports_generation.run_images import (
+    RunImages,
+)
 from tests.utils.imaging_runs import (
     DIMS,
+    LIMIT,
     NOISE,
     SIZE,
     SOURCES,
@@ -162,6 +169,38 @@ def test_planes_without_a_source():
         "; no source above 5.2 × the noise in Stokes U and V; corrected for the primary "
         "beam"
     )
+
+
+def test_the_result_without_a_known_noise_of_the_restored_image():
+    """A run got a restoring beam and did not keep the fit of its point spread function: the
+    noise of its restored image is not known, and that of the residual tells what is a source.
+    The flux in them is that of a run that kept it, and Stokes V has no source."""
+    sources = [(place, (*b[:3], 0.0), width) for place, b, width in SOURCES]
+    xds = images_of_a_run(1, sources=sources)
+    fits = "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"
+    xds[fits] = xds[fits].copy()
+    xds[fits][..., :2] *= 0.8
+    levels = xds["SKY_RESIDUAL"].isel(l=0, m=0, drop=True) * 0.0 + NOISE
+
+    flux = []
+    for kept in (xds, xds.drop_vars(fits)):
+        restored_noise = RestoredNoise(
+            kept,
+            xds["BEAM_FIT_PARAMS_SKY_RESTORED"].values[0, 0, 0],
+            fft_backend="scipy",
+            processing_function_threads=1,
+        )
+        images = RunImages(
+            kept, primary_beam_limit=LIMIT, noise=levels, restored_noise=restored_noise
+        )
+        rows = dict(summary_report.result_rows(images, 0, statistics_of(xds)))
+        assert "where no source is" not in rows["Flux of the model"]
+        flux.append([part.on_the_sky for part in images.model_in_sources(0).values()])
+    np.testing.assert_allclose(flux[1], flux[0], rtol=0.02)
+    assert min(np.abs(flux[0][:3])) > 0.02
+    assert "not known" in rows["Noise of the restored image"]
+    no_source = "no source above 5.2 × the noise of the residual in Stokes V"
+    assert no_source in _words(rows["Peak of the image"])
 
 
 @pytest.mark.parametrize(

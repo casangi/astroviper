@@ -14,7 +14,17 @@ import astroviper.distributed_applications as distributed_applications
 from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.imaging.utils import imaging_dict_to_dataframe
 from astroviper.processing_functions.imaging.utils.imaging_dict import Key
-from tests.utils.imaging_runs import ARCSEC, FIELD_CENTRE, N_ANTENNA, in_jansky
+from tests.utils.imaging_runs import (
+    ARCSEC,
+    FIELD_CENTRE,
+    N_ANTENNA,
+    NOISE,
+    SIZE,
+    WIDTH,
+    images_of_a_run,
+    in_jansky,
+    squared_distance,
+)
 from tests.utils.reports import RecordedReport, html_tables
 
 CYCLE_CONTROL_PARAMS = {
@@ -214,7 +224,7 @@ def test_html_report_of_a_monitored_single_task_run(
         summary["Planes of the image"] == "2 channels at 3 and 3.4 GHz; Stokes I and Q"
     )
     assert summary["Deconvolver"] == "Högbom CLEAN (hogbom)"
-    assert summary["Clean mask"] == "none: where the primary beam is at or above 0.2"
+    assert summary["Clean mask"] == "none: where the primary beam is at least 0.2"
     assert summary["Imaging cycles"] == "3 in each of the 2 channels, 6 in all"
     assert summary["Iterations"].endswith(f"; together {total}, of all channels")
 
@@ -635,6 +645,77 @@ def test_beams_section_after_a_skipped_first_task(tmp_path):
     assert "given to the run: 1.5 arcsec, round." in text
     assert text.count("<td>no fit</td>") == 1
     assert text.count("<td>not contained</td>") == 1
+
+
+@pytest.mark.parametrize("part_of_the_pixels", [0.25, 0.6])
+@pytest.mark.parametrize(
+    "is_recorded, without", [(True, ()), (False, ()), (False, ("SKY_RESIDUAL",))]
+)
+def test_noise_where_the_beams_reach(
+    tmp_path, part_of_the_pixels, is_recorded, without
+):
+    """The images of a run with beam models have noise only where a beam reaches. The report
+    tells this noise and that of the restored image. If the run recorded the statistics of all
+    pixels, it is measured in the residual, or else the report says what the number is. What
+    lies outside, as an error of the primary beam in Stokes Q, is not the largest residual."""
+    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
+        open_run,
+    )
+    from astroviper.processing_functions.image_analysis.plane_statistics import (
+        calculate_plane_statistics,
+    )
+    from astroviper.utils.io.image_store import write_zarr_image_store
+
+    limit = 0.05
+    xds = images_of_a_run(1, sources=())
+    beams = {"fft_backend": "scipy", "processing_function_threads": 1}
+    beams["restoring_beam"] = [1.5 * WIDTH * ARCSEC, 1.5 * WIDTH * ARCSEC, 0.0]
+
+    def opened(name, img_xds, **return_dict):
+        path = write_zarr_image_store(img_xds, str(tmp_path / f"{name}.img.zarr"))
+        run = open_run(return_dict, path, **beams)
+        return run, dict(run.rows()["Result"])
+
+    # The same noise at all pixels.
+    everywhere, _ = opened("everywhere", xds, image_statistics={})
+    radius = SIZE * np.sqrt(part_of_the_pixels / np.pi)
+    level = limit ** (squared_distance((0, 0)) / radius**2)
+    assert np.mean(level >= limit) == pytest.approx(part_of_the_pixels, rel=0.01)
+    xds["PRIMARY_BEAM"].values[:] = level
+    residual = xds["SKY_RESIDUAL"].values
+    residual[..., level < 0.5 * limit] = 0.0
+    outside = np.unravel_index(np.abs(level - 0.8 * limit).argmin(), level.shape)
+    residual[0, 0, 1][outside] = 50.0 * NOISE
+    if is_recorded:
+        xds["PRIMARY_BEAM"].attrs["method"] = "weight_matrix"
+        xds.attrs["data_groups"] = {"residual": {"primary_beam": "PRIMARY_BEAM"}}
+    run, rows = opened(
+        "ends",
+        xds.drop_vars(without),
+        image_statistics=calculate_plane_statistics(xds, primary_beam_limit=limit),
+        measurement_equation={"primary_beam_limit": limit},
+    )
+    of_residual = rows["Noise of the residual"]
+    if without:
+        assert of_residual.endswith("of all pixels, also of those that no beam reaches")
+        assert run.images.noise_of_residual(0, ["I"]) < 0.8 * NOISE
+        assert "in the whole image" in rows["Largest residual"]
+        return
+    where = "where the primary beam is at least 0.05"
+    assert of_residual.endswith(f" \N{MICRO SIGN}Jy per beam, {where}")
+    for index, label in enumerate("IQUV"):
+        noise = run.images.noise_of_residual(0, [label])
+        assert noise == pytest.approx(NOISE, rel=0.05)
+        restored = everywhere.images.restored_noise.residual(0, index)[level >= limit]
+        expected = 1.4826 * np.median(np.abs(restored - np.median(restored)))
+        assert 0.1 * NOISE < expected < 0.9 * NOISE
+        assert run.images.noise_of_restored(0, [label]) == pytest.approx(
+            expected, rel=0.02
+        )
+    values, times_noise = rows["Largest residual"].split(f" {where}: ")
+    assert max(map(float, re.findall(r"[\d.]+", times_noise))) < 5.0
+    largest = run.images.largest_residual(run.statistics["sky_residual"]["peak"])
+    assert level[largest.pixel] >= limit and largest.times_noise < 5.0
 
 
 def _fast_is_built():

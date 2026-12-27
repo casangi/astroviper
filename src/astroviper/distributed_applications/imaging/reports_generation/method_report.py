@@ -777,7 +777,7 @@ def searched_area(parameters):
     limit = _limit_of_the_search(parameters)
     if not limit:
         return "the whole image"
-    return f"where the primary beam is at or above {limit:g}"
+    return f"where the primary beam is at least {limit:g}"
 
 
 def primary_beam_limit(parameters):

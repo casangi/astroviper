@@ -110,7 +110,9 @@ def _find_emission_region(images, channel):
     if not peak > 0:
         return None
     # Noise is no emission.
-    noise = np.nan_to_num(images.noise_of_restored(channel, images.stokes))
+    noise = 0.0
+    if not images.is_without_noise:
+        noise = np.nan_to_num(images.noise_for_limits(channel, images.stokes))
     region = region_of_emission(
         brightness,
         images.beam_width(channel) / images.cell_size,
@@ -910,7 +912,7 @@ def _add_sources(document, images, channel, sources):
     if not len(sources.places):
         document.note(
             f"No source is brighter than {SOURCE_TIMES_NOISE:g} times "
-            f"{_name_of_noise(images)}"
+            f"{_name_of_noise(images, channel)}"
             f"{images.in_channel(channel)}."
         )
         return
@@ -918,10 +920,12 @@ def _add_sources(document, images, channel, sources):
     _add_cut_outs(document, images, channel, sources)
 
 
-def _name_of_noise(images):
+def _name_of_noise(images, channel):
     """What the search for sources took as the noise."""
     if images.noise is None:
         return "the robust rms of the image (the noise of the residual is not known)"
+    if images.why_noise_is_unknown(channel):
+        return "the robust rms of the image (its noise is not known)"
     return "the noise"
 
 
@@ -1036,7 +1040,8 @@ def _add_source_tables(document, images, channel, sources):
     found_in = "model" if is_model else "restored image"
     which = ""
     if not is_model:
-        limit = f"above {SOURCE_TIMES_NOISE:g} times {_name_of_noise(images)}"
+        limit = f"above {SOURCE_TIMES_NOISE:g} times "
+        limit += _name_of_noise(images, channel)
         which = f": all {limit}"
         if len(sources.places) >= MAX_SOURCES:
             which = (
@@ -1519,9 +1524,11 @@ def add_residual_histograms(document, images, channel, statistics):
     calculated = statistic_of(statistics, "sky_residual", "sensitivity", channel)
     noise = [images.noise_of_residual(channel, [label]) for label in images.stokes]
     title, noise_name = "The pixels of the residual against noise", "noise"
+    of_pixels = f", {images.pixels_of_noise}" * bool(images.pixels_of_noise)
     explanation = (
         "The noise of the residual is its robust rms (from the median of the absolute "
-        "deviations). A bin is a quarter of it wide. Pixels outside of the Gaussian are "
+        f"deviations{of_pixels}). A bin is a quarter of it wide. Pixels outside of the "
+        "Gaussian are "
         "emission or errors that are left in the residual. Where the histogram ends inside "
         "of it, the deconvolver put noise into the model."
     )
@@ -1976,6 +1983,7 @@ def add_image_statistics(document, images, statistics):
     """
     import xarray as xr
 
+    from astroviper.distributed_applications.reports.figure_style import pixels_text
     from astroviper.distributed_applications.reports.report_plots import (
         plot_image_statistics,
     )
@@ -2013,7 +2021,8 @@ def add_image_statistics(document, images, statistics):
             fold = document.fold(f"The statistics of the {described}")
         if images.n_channels <= MAX_CHANNELS_IN_TABLES:
             table = _statistics_table(images, of_image, is_model)
-            words = [f"The {described} over all pixels."]
+            pixels = pixels_text(of_image.attrs.get("pixels_source"))
+            words = [f"The {described} over {pixels}."]
             is_fitted = images.axis == "taylor_term" and name == "sky_residual"
             if is_fitted:
                 words = [_TEXT_ON_THE_FITTED_RESIDUAL]
@@ -2054,13 +2063,14 @@ def add_image_statistics(document, images, statistics):
 
 def _mask_in_words(statistics):
     """Which pixels the statistics take as those inside of the mask, a sentence."""
+    from astroviper.distributed_applications.reports.figure_style import pixels_text
+
     source = statistics.attrs.get("mask_source")
     if source is None:
         return "The run had no mask."
     where = "the area in which the deconvolver sought the emission"
-    if str(source).startswith("PRIMARY_BEAM"):  # PRIMARY_BEAM >= 0.2
-        limit = str(source).split()[-1]
-        where = f"the pixels where the primary beam is at or above {limit}"
+    if source.startswith("PRIMARY_BEAM"):  # PRIMARY_BEAM >= 0.2
+        where = pixels_text(source)
     return f"Inside of the mask: {where}."
 
 

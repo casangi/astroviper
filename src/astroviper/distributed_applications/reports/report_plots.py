@@ -62,6 +62,7 @@ from astroviper.distributed_applications.reports.figure_style import (
     panel_title,
     part_text,
     part_unit,
+    pixels_text,
     place_text,
     plane_in_memory,
     plate,
@@ -3259,6 +3260,7 @@ def _plot_statistics_of_planes(
     frequency,
     stokes,
     panels,
+    pixels,
     unit,
     beam_area_pixels,
     spectral_window_gap_factor,
@@ -3272,8 +3274,10 @@ def _plot_statistics_of_planes(
     frequency, stokes
         Of the channels (Hz) and the planes.
     panels : list of (str, numpy.ndarray, numpy.ndarray or None)
-        The name of each statistic, its values ``[n_frequency, n_stokes]`` over all
-        pixels, and those over the pixels inside of the mask.
+        The name of each statistic, its values ``[n_frequency, n_stokes]`` over the
+        ``pixels``, and those over the pixels inside of the mask.
+    pixels : str
+        From :func:`~astroviper.distributed_applications.reports.figure_style.pixels_text`.
     unit, beam_area_pixels, spectral_window_gap_factor, title, subtitle
         As in :func:`plot_image_statistics`.
     """
@@ -3331,7 +3335,7 @@ def _plot_statistics_of_planes(
     handles = None
     if inside_drawn:
         handles = [
-            Line2D([], [], color=MUTED, linewidth=1.2, label="all pixels of the plane"),
+            Line2D([], [], color=MUTED, linewidth=1.2, label=pixels),
             Line2D(
                 [],
                 [],
@@ -3340,7 +3344,7 @@ def _plot_statistics_of_planes(
             ),
         ]
     elif not both:
-        sentences.insert(0, "Over all pixels of a plane.")
+        sentences.insert(0, f"Over {pixels}.")
     sentences.append("Each panel has its own scale.")
     finish_figure(figure, title, subtitle, " ".join(sentences), handles)
     return figure
@@ -3837,6 +3841,7 @@ def plot_image_statistics(
         planes["frequency"].values,
         [str(label) for label in planes["polarization"].values],
         panels,
+        pixels_text(planes.attrs.get("pixels_source")),
         unit,
         beam_area_pixels,
         spectral_window_gap_factor,

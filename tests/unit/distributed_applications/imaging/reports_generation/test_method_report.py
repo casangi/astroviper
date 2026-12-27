@@ -137,13 +137,13 @@ def test_levels_of_a_model_update(controls, more, expected):
     [
         ({}, "the whole image", 0.2),
         ({"cycle_control_params": {"primary_beam_limit": 0.0}}, "the whole image", 0.2),
-        ({"beam_models": []}, "where the primary beam is at or above 0.05", 0.05),
+        ({"beam_models": []}, "where the primary beam is at least 0.05", 0.05),
         (
             {"beam_models": [], "cycle_control_params": {"primary_beam_limit": 0.01}},
-            "where the primary beam is at or above 0.01",
+            "where the primary beam is at least 0.01",
             0.01,
         ),
-        ({"primary_beam_limit": 0.3}, "where the primary beam is at or above 0.3", 0.3),
+        ({"primary_beam_limit": 0.3}, "where the primary beam is at least 0.3", 0.3),
     ],
 )
 def test_where_a_run_without_a_mask_seeks_emission(parameters, area, limit):

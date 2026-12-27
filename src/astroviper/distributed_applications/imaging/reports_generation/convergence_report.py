@@ -609,11 +609,14 @@ def _why(row):
         return _stop_text(row.get("stop_description"), code, IMAGING_STOP_DESCRIPTIONS)
 
 
-def _add_record(document, record, parameters, threshold, noise, stokes, parts):
+def _add_record(
+    document, record, parameters, threshold, noise, stokes, parts, pixels_of_noise
+):
     """The deconvolution record as tables of the planes, of a long record the worst and the
     median of every Stokes plane.
 
-    ``parts`` is ``{(channel, Stokes): ModelInSources}``."""
+    ``parts`` is ``{(channel, Stokes): ModelInSources}``, and ``pixels_of_noise`` the
+    attribute of the images."""
     parts = {key: found.part for key, found in parts.items()}
     area = _name_of_the_area(parameters)
     changes = ", which an automatic mask changes," if area == "mask" else ""
@@ -629,7 +632,8 @@ def _add_record(document, record, parameters, threshold, noise, stokes, parts):
         _deconvolution_table(shown, threshold, noise, stokes),
         caption=f"{which} The largest residual without its sign: in the {area} at the start "
         f"of the first model update and at the end{empty}, and in the whole image at the "
-        "end. The noise is the robust rms of the residual."
+        "end. The noise is the robust rms of the residual"
+        f"{', ' * bool(pixels_of_noise)}{pixels_of_noise}."
         f"{_threshold_text(parameters, threshold)}"
         + (
             " A window is a part of the mosaic that a model update cleans alone. Of one "
@@ -1100,6 +1104,7 @@ def _add_deconvolution(document, return_dict, parameters, images, channel):
         noise,
         stokes,
         parts or {},
+        images.pixels_of_noise,
     )
     _tell_models_without_sources(document, images, parts or {})
     guarded(

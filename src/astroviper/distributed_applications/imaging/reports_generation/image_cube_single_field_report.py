@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 
 import numpy as np
@@ -246,6 +247,16 @@ def open_run(
         image_store, output_image_format, available, planes_without_fit
     )
     statistics = _statistics_with_calculated_noise(return_dict)
+    limit, pixels_of_noise = primary_beam_limit(parameters), ""
+    measurement_equation = return_dict.get("measurement_equation")
+    noise_ends = measurement_equation is not None
+    if noise_ends:
+        # The run records the limit that it took.
+        limit = float(measurement_equation.get("primary_beam_limit", limit))
+        statistics = _statistics_of_pixels_with_noise(statistics, img_xds, limit)
+        pixels_of_noise = f"where the primary beam is at least {limit:g}"
+        if _counts_all_pixels(statistics.get("sky_residual")):
+            pixels_of_noise = "of all pixels, also of those that no beam reaches"
     residual = statistics.get("sky_residual", {})
     restored_noise = None
     if restoring_beam is not None:
@@ -260,15 +271,83 @@ def open_run(
             restoring_beam,
             fft_backend=fft_backend,
             processing_function_threads=processing_function_threads,
+            primary_beam_limit=limit if noise_ends else None,
         )
     images = RunImages(
         img_xds,
-        primary_beam_limit=primary_beam_limit(parameters),
+        primary_beam_limit=limit,
         noise=residual.get("mad_sigma"),
         restored_noise=restored_noise,
         noise_of_weights=residual.get("sensitivity"),
+        noise_ends=noise_ends,
     )
-    return RunReport(return_dict, parameters, images, restoring_beam, statistics)
+    images.pixels_of_noise = pixels_of_noise
+    return RunReport(
+        {**return_dict, "image_statistics": statistics},
+        parameters,
+        images,
+        restoring_beam,
+    )
+
+
+def _counts_all_pixels(statistics):
+    """Whether the statistics of an image are not only those of the pixels where a beam
+    reaches."""
+    return statistics is not None and statistics.attrs.get("pixels_source") is None
+
+
+def _statistics_of_pixels_with_noise(statistics, img_xds, limit):
+    """The statistics of the images of a run with beam models of the antennas. They have noise
+    only where the primary beam is at least ``limit``
+    (:func:`~astroviper.processing_functions.image_analysis.make_mask.primary_beam_of_noise`).
+
+    Without the attribute ``pixels_source`` those of the run count all pixels. They are then
+    calculated again if the image store has the image and the primary beam.
+
+    Parameters
+    ----------
+    statistics : dict of {str: xarray.Dataset}
+        ``return_dict["image_statistics"]``.
+    img_xds : xarray.Dataset
+        The opened image store.
+    limit : float
+
+    Returns
+    -------
+    dict of {str: xarray.Dataset}
+    """
+    from astroviper.processing_functions.image_analysis.plane_statistics import (
+        calculate_plane_statistics,
+        concatenate_plane_statistics,
+    )
+
+    names = [
+        name
+        for name, of_image in statistics.items()
+        if _counts_all_pixels(of_image) and name.upper() in img_xds
+    ]
+    if not names or "PRIMARY_BEAM" not in img_xds:
+        return statistics
+    of_channels = []
+    for channel, name in itertools.product(range(img_xds.sizes["frequency"]), names):
+        planes = img_xds[[name.upper(), "PRIMARY_BEAM"]].isel(frequency=[channel])
+        planes = planes.compute()
+        planes.attrs = {"data_groups": {"residual": {"primary_beam": "PRIMARY_BEAM"}}}
+        planes["PRIMARY_BEAM"].attrs["method"] = "weight_matrix"
+        of_channels.append(
+            calculate_plane_statistics(planes, [name], primary_beam_limit=limit)
+        )
+    found = dict(statistics)
+    for name, measured in concatenate_plane_statistics(of_channels).items():
+        found[name] = statistics[name].assign(
+            {
+                quantity: (values.dims, values.values)
+                for quantity, values in measured.items()
+                if not quantity.endswith("_masked")
+            }
+        )
+        found[name].attrs["pixels_source"] = measured.attrs["pixels_source"]
+    return found
 
 
 def _statistics_with_calculated_noise(return_dict):

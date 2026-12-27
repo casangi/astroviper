@@ -387,6 +387,8 @@ def result_rows(images, channel, statistics, sources=None, given_beam=False):
         if name == "mad_sigma":
             if images.noise_model is not None:
                 text += ", of the residual of the fitted Taylor terms"
+            if images.pixels_of_noise:
+                text += f", {images.pixels_of_noise}"
             if images.is_without_noise:
                 quantity = "Rms of the residual"
                 text += ": what the deconvolution left, the data have no noise"
@@ -448,7 +450,10 @@ def _residual_text(images, channel, statistics):
     values = statistic_of(statistics, "sky_residual", "peak", channel)
     if values is None:
         return ""
-    text = f"{_values_text(images.stokes, values)} in the whole image"
+    where = "in the whole image"
+    if statistics["sky_residual"].attrs.get("pixels_source") is not None:
+        where = images.pixels_of_noise
+    text = f"{_values_text(images.stokes, values)} {where}"
     noise = np.array(
         [images.noise_of_residual(channel, [label]) for label in images.stokes]
     )
@@ -515,8 +520,11 @@ def _peaks_text(images, channel):
         plane = images.planes(images.restored, channel, label).values
         noise = images.noise_of(channel, [label])
         noise = np.broadcast_to(np.asarray(noise, dtype=plane.dtype), plane.shape)
-        # Without a noise the comparison is false: all pixels.
-        size = np.where(np.abs(plane) < limit * noise, np.nan, plane)
+        faintest = noise
+        if images.why_noise_is_unknown(channel):
+            faintest = np.asarray(images.depth_of(channel, [label]), plane.dtype)
+        # For data without noise the comparison is false: all pixels.
+        size = np.where(np.abs(plane) < limit * faintest, np.nan, plane)
         size = np.abs(size)
         if not np.nanmax(size, initial=0.0) > 0:
             peaks.append(np.nan)
@@ -532,6 +540,8 @@ def _peaks_text(images, channel):
         if not is_known
     ]
     no_source = f"no source above {times_noise_text(limit)}"
+    if images.why_noise_is_unknown(channel):
+        no_source += " of the residual"
     if not is_peak.any():
         return no_source
     values, unit = texts_with_noise(peaks, errors)
@@ -552,9 +562,7 @@ def _dynamic_range_text(images, channel):
 
     # The noise is that of an image that is not corrected for the primary beam.
     first = images.first_plane
-    noise = images.measured_noise_of_restored(channel, [images.stokes[first]])
-    if images.why_noise_is_unknown(channel):
-        noise = images.noise_of_residual(channel, [images.stokes[first]])
+    noise = images.noise_for_limits(channel, [images.stokes[first]])
     if images.restored not in images.images or not noise > 0:
         return ""
     plane = images.apparent(channel, images.stokes[first])

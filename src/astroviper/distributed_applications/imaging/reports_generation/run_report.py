@@ -168,10 +168,7 @@ class RunReport:
         images = self.images
         options = {
             "primary_beam_limit": images.primary_beam_limit,
-            "noise": images.noise,
-            "restored_noise": images.restored_noise,
-            "noise_model": images.noise_model,
-            "noise_of_weights": images.noise_of_weights,
+            **images.noise_options,
             "turned_to_north": self.turned_to_north,
             "fft_backend": fft_backend,
             "processing_function_threads": processing_function_threads,
