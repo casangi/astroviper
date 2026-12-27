@@ -39,7 +39,7 @@
             "type": ["str"],
             "allowed": ["linear", "circular"]
         },
-        "scan_intents": { "type": ["list", "str"] },
+        "scan_intents": { "type": ["list", "str"], "nullable": true },
         "field_name": { "type": ["str"], "nullable": true },
         "clean_mask": { "type": ["str"], "nullable": true },
         "auto_mask_params": { "type": ["dict"], "nullable": true },

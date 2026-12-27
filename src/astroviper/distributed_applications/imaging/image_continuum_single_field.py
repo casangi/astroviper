@@ -2241,7 +2241,7 @@ def image_continuum_single_field(
     continuum_mode: str = "mvc",
     mvc_model_update_approximation: str = "local_beam_moments",
     instrument_polarization_basis: str = "linear",
-    scan_intents: list[str] = ["OBSERVE_TARGET#ON_SOURCE"],  # noqa: B006 - param.json requires list/str (not nullable); never mutated
+    scan_intents: list[str] | None = ["OBSERVE_TARGET#ON_SOURCE"],  # noqa: B006 - None means every intent, so the default stays a list; never mutated
     field_name: str | None = None,
     clean_mask: str | None = None,
     auto_mask_params: dict[str, Any] | None = None,
@@ -2383,10 +2383,10 @@ def image_continuum_single_field(
         is the standard deviation of ``ALPHA`` from the noise of the restored terms, if
         the weights of the data are 1 / variance: ``CHI_SQUARED / (2 N_VALID)`` in the
         ``chi_squared_xds`` of the record is then near 1 at the end.
-    scan_intents : list of str or str, optional
+    scan_intents : list of str, str or None, optional
         Scan intent or intents passed to
         :func:`xradio.measurement_set.open_processing_set` when opening the
-        input Processing Set.
+        input Processing Set. ``None`` images every scan intent.
     field_name : str or None, optional
         Reserved field-selection argument, retained for future support. It does
         not currently filter fields; prepare a single-field input Processing Set.

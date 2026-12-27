@@ -43,7 +43,7 @@ def five_sources(tmp_path_factory):
 @pytest.fixture(scope="module")
 def run(five_sources, tmp_path_factory):
     """The first cycles of this field, with two tasks in a graph. One beam model is a
-    dataset, the other a path."""
+    dataset, the other a path. The scans can have any intent."""
     image_store = str(tmp_path_factory.mktemp("run") / "field.img.zarr")
     _, path = five_sources["beam_models"]
     model = continuum.SCALING_BEAM_MODELS[0]
@@ -54,6 +54,7 @@ def run(five_sources, tmp_path_factory):
             "max_cycles": N_CYCLES,
         },
         "thread_info": {"n_threads": N_TASKS, "memory_per_thread": 2.0},
+        "scan_intents": None,
     }
     result = image_continuum_single_field(
         **{**five_sources, **changes},
