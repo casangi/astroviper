@@ -291,11 +291,10 @@ PHASE_BUDGETS = {
 }
 # The whole node task: the peak of the traced memory above its value at the
 # start of the node task, the largest of (traced memory held at the start of
-# a phase + what the phase adds). Historical baseline: 17.83 to 17.84 planes, in the
-# restore (10.83 held + 7.00), with a restoring beam 17.83 (macOS arm64); the
-# third residual update (17.47), the statistics (12.26 + 3.22) and the write
-# (12.26 + 2.00) stay below it.
-TRACEMALLOC_BUDGET_PLANES = 18.0
+# a phase + what the phase adds). The 5000 x 5000 float64 I/Q test peaks
+# at 16.83 planes during restoration on macOS arm64. The primary beam
+# occupies a single spatial plane shared across both correlations.
+TRACEMALLOC_BUDGET_PLANES = 17.0
 # --- release budgets ---------------------------------------------------------
 # Run 1, the whole call of the distributed application, garbage collector on
 # as in production: traced memory kept, without the modules it imports for
