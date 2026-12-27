@@ -19,6 +19,12 @@ from astroviper.processing_functions.coordinates.coordinate_transforms import (
     celestial_coord_to_sin_pixel,
     sin_project,
 )
+from astroviper.processing_functions.image_analysis.primary_beam_annulus_statistics import (
+    calculate_primary_beam_annulus_statistics,
+)
+from astroviper.processing_functions.image_analysis.statistics.chauvenet import (
+    chauvenet_sample,
+)
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
@@ -67,7 +73,7 @@ def simulate(tmp_path, name, flux, noise_params=None, sky_image_params=None):
     return result
 
 
-def image(tmp_path, ps_store, name):
+def image(tmp_path, ps_store, name, **restoration_options):
     ps_xdt = open_processing_set(ps_store)
     combined = ps_xdt.xr_ps.get_combined_field_and_source_xds()
     phase_direction = combined.FIELD_PHASE_CENTER_DIRECTION.sel(
@@ -118,6 +124,7 @@ def image(tmp_path, ps_store, name):
         processing_function_threads=1,
         n_mapping_parallelism={"frequency": 2},
         overwrite=True,
+        **restoration_options,
     )
     return load_image(image_store)
 
@@ -208,3 +215,44 @@ def test_noise_level_matches_theory(tmp_path):
         np.abs(sky.mean())
         < 3 * expected_per_chan.mean() / np.sqrt(sky.count(axis=(1, 2)).mean()) * 10
     )
+
+
+def test_annulus_rms_for_saved_restoration_outputs(tmp_path):
+    result = simulate(
+        tmp_path, "noise", flux=0.0, noise_params={"t_receiver": 50.0, "random_seed": 5}
+    )
+    limits = (0.2, 0.3)
+    # With no clean components, each restoration contains the same thermal noise.
+    for output in ("apparent", "primary_beam_corrected", "both"):
+        options = {"restore": True}
+        if output != "primary_beam_corrected":
+            options["restoration_output"] = output
+        cube = image(tmp_path, result["ps_store"], output, **options).load()
+        if output == "apparent":
+            sky = cube.SKY_RESTORED.values
+            reference_rms = np.empty(sky.shape[:3])
+            for index in np.ndindex(reference_rms.shape):
+                beam = cube.PRIMARY_BEAM.values[index]
+                annulus = (beam > limits[0]) & (beam < limits[1])
+                kept = chauvenet_sample(sky[index][annulus])
+                assert kept.size > 0
+                reference_rms[index] = np.sqrt(np.mean(kept**2))
+            assert (reference_rms > 0).all()
+        if output == "primary_beam_corrected":
+            assert cube.attrs["data_groups"]["restored"]["sky"] == (
+                "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
+            )
+        groups = ["restored"]
+        if output == "both":
+            groups.append("primary_beam_corrected_restored")
+        for group in groups:
+            statistics = calculate_primary_beam_annulus_statistics(
+                cube, limits, image_data_group_in_name=group
+            )
+            np.testing.assert_allclose(
+                statistics.rms,
+                reference_rms,
+                rtol=1e-12,
+                atol=0,
+                err_msg=f"{output}/{group}",
+            )
