@@ -165,7 +165,8 @@ itself.
 - `check_wide_field_params` belongs to `check_residual_update` and runs for cubes
   only. `beam_params`, `beam_model_map`, `pointing`, `parallactic_angle_site`,
   `data_effects`, `sky_components` and `visibility_prediction_params` need
-  `beam_models`. An unknown name in `data_effects` is refused.
+  `beam_models`. An unknown name in `data_effects` is refused, and `"channel_width"`
+  together with `"hanning_smoothing"`.
   `primary_beam_params` cannot stand beside them, `primary_beam_limit` must be at
   least 0.005 (0.006 with a gridder that applies a beam), and `mueller_selection`
   must have the elements that take each correlation of the image to itself. A node

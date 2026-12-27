@@ -920,6 +920,10 @@ def image_cube_mosaic(
         of the image after the other, and has at most 2 GiB of them in the memory at a
         time, unless one alone has more.
 
+        Of the ``data_effects`` the degridder has the aberration only. The pixels that go
+        through it do not get the mean over a channel or its smoothing, nor the mean over an
+        integration. A larger ``n_dft_pixels`` keeps these effects.
+
         The degridder takes the mean of the pointings and of the parallactic angles of
         two antennas. If they differ, its error is larger than the tolerance: for the
         VLASS 7e-4 (2e-3 in RL and LR) with 20 arcsec between the pointings (rms), and
@@ -950,8 +954,9 @@ def image_cube_mosaic(
         ``beam_models``. ``None`` (default): none, which is right for the data of
         ``simulate_processing_set`` without its ``data_effects``. Measured data need
         ``"aberration"`` and ``"integration_time"``, those of antennas that move while they
-        observe also ``"beam_motion"``, and averaged channels ``"channel_width"``. A list of
-        these names:
+        observe also ``"beam_motion"``, averaged channels ``"channel_width"``, and data of the
+        VLA after its pipeline, those of VLASS too, ``"hanning_smoothing"``. A list of these
+        names:
 
         - ``"aberration"``: the array moves with the Earth and sees the sources in other
           directions. This changes their distances from the phase centre, and from the axis
@@ -970,12 +975,32 @@ def image_cube_mosaic(
           nothing in the sky model.
         - ``"channel_width"``: a visibility is the mean over its channel. Only for channels
           that are means over their width, for example averaged ones. Channels of the VLA and
-          of ALMA that nobody averaged, also not the correlator, have no such loss (without a
-          taper) or another one (Hanning). On long baselines the mean makes a source weaker,
-          the more the farther it is from the phase centre: a mean over 2 MHz at 3 GHz takes
-          3e-3 of a source at the half power point in the B configuration of the VLA, and
-          1.3e-2 at 14 arcmin. An average of ``n`` channels without a taper loses
-          ``1 - 1 / n^2`` of this. It needs the attribute ``channel_width`` of ``frequency``.
+          of ALMA that nobody averaged, also not the correlator, have no such loss, or that of
+          ``"hanning_smoothing"``. On long baselines the mean makes a source weaker, the more
+          the farther it is from the phase centre: a mean over 2 MHz at 3 GHz takes 3e-3 of a
+          source at the half power point in the B configuration of the VLA, and 1.3e-2 at 14
+          arcmin. An average of ``n`` channels without a taper loses ``1 - 1 / n^2`` of this.
+          Smoothed channels that were averaged afterwards need this name, too (``mstransform``
+          with ``chanbin`` after the pipeline). Of their loss about 55 % is left with 2
+          channels, a quarter with 4 and 7 % with 8, because the smoothing before the mean is
+          left out. It needs the attribute ``channel_width`` of ``frequency``.
+        - ``"hanning_smoothing"``: a visibility has 1/4, 1/2 and 1/4 of those of three
+          neighbouring channels. The pipeline of the VLA smooths continuum windows in this
+          way, and line windows with a possible maser line, but none at all if the correlator
+          averaged the channels of one science window. Raw data of the VLA do not need it. The
+          correlator of ALMA smooths, too: its wide windows (TDM) are not averaged after this,
+          the others mostly are, by two or more channels. A source loses six times as much as
+          in a mean over the same width: with 2 MHz at 3 GHz 1.8e-2 at the half power point in
+          the B configuration, and 7e-2 at 14 arcmin. Nothing is left of it on baselines where
+          its delay is longer than half of the inverse of the width: the correlator does not
+          measure this. CASA flags the first and the last channel of a window, and both
+          neighbours of a flagged channel, so every channel that is left has this response. It
+          needs the attribute ``channel_width`` of ``frequency``, which the smoothing leaves as
+          it is, and cannot come with ``"channel_width"``. The noise of such channels is
+          correlated by 2/3 with that of the next one. ``hanningsmooth`` multiplies the weights
+          by 2.7, and ``statwt`` finds the same factor afterwards. This is right for one
+          channel, but 2.7 times too large for an image of many channels, and the noise that a
+          report takes from them is 1.6 times too small.
         - ``"integration_time"``: a visibility is the mean over its integration, in which
           the Earth turns the baselines. In 0.45 s a source at 14 arcmin loses 1.3e-5 in the
           same data, and 4e-4 on their longest baseline; the loss grows with the square of
@@ -988,6 +1013,16 @@ def image_cube_mosaic(
           integrations of the same Measurement Set. It is not for antennas that go from one
           pointing to the next between two integrations: with a gap in the times they do not
           move, and without one the motion would be wrong.
+
+        The noise tells whether channels were smoothed, whoever did it: it is correlated by 2/3
+        with that of the next channel and by 1/6 with that of the one after it, in raw channels
+        not at all. In ``SPECTRAL_WINDOW`` of a Measurement Set ``OFFLINE_HANNING_SMOOTH`` is
+        True if the pipeline smoothed (without this column see ``hanningsmooth`` in ``HISTORY``),
+        ``SDM_NUM_BIN`` is above 1 if the correlator averaged, and ``SDM_WINDOW_FUNCTION`` is
+        ``HANNING`` if it smoothed. A processing set has none of these.
+
+        The names hold for all Measurement Sets of the processing set: image windows that were
+        smoothed and windows that were not apart from each other.
 
         The width of the channels is one number for each Measurement Set: different ones
         (``EFFECTIVE_CHANNEL_WIDTH``) are not covered. The change of the beams within a
@@ -1004,6 +1039,10 @@ def image_cube_mosaic(
 
         Not corrected are:
 
+        - a delay that is longer than half of the inverse of the width of a channel, if this
+          is one of the correlator (2 MHz and 11 km: from 23 arcmin on). The data have nothing
+          of the source on this baseline; the prediction has it, except with
+          ``"hanning_smoothing"``;
         - the axes of the baselines in the data. They were turned against those of the
           prediction by up to 3 arcsec in data of ALMA, and by less than 1 arcsec in data of
           the VLA: this moves a source by up to 1.3e-5 of its distance from the phase centre;

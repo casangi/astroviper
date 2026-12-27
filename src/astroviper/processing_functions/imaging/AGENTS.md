@@ -199,10 +199,10 @@ and parallactic angle.
   prediction has all effects, of the sky model, of the known sources and in the PSFs of
   the regions of a mosaic. The gridders and the degridder have only the scale of the
   baselines, and the weight matrix the apparent beams, but not the means over a channel
-  and an integration. So the PSF of a field and the primary beam are not exactly those of
-  the data: the cycles correct it, as other errors of the images. For a report
-  `utils/data_effect_rows.py` tells how much each effect changes the image of a source if it
-  is not corrected.
+  and an integration, or the smoothing of channels. So the PSF of a field and the primary
+  beam are not exactly those of the data: the cycles correct it, as other errors of the
+  images. For a report `utils/data_effect_rows.py` tells how much each effect changes the
+  image of a source if it is not corrected.
 - A small residual does not prove that the model is right. Tests compare the
   model and the restored image with the true sky (`exact_small_field.py`, and
   `exact_small_mosaic.py` for several pointings).

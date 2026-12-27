@@ -52,9 +52,10 @@ Use these. Do not write a second version.
 - **Effects of measured data.** The parameter `data_effects` names those that the
   predicted visibilities have: `"aberration"` (the array moves with the Earth and sees
   the distances on the sky up to 1e-4 shorter or longer), `"channel_width"` and
-  `"integration_time"` (a visibility is the mean over both) and `"beam_motion"` (the
-  antennas move over the sky within an integration). The text of the parameter says which of
-  them measured data need.
+  `"integration_time"` (a visibility is the mean over both), `"hanning_smoothing"` in the
+  place of `"channel_width"` (it has a quarter of each neighbouring channel) and
+  `"beam_motion"` (the antennas move over the sky within an integration). The text of the
+  parameter says which of them measured data need.
   `add_data_effects` (`visibility_prediction/data_effects.py`) puts what the kernels need into
   `observation_geometry_xds`: a variable there marks data that have the effect. Call it
   once, after `add_observation_geometry` and before any time is left out or any function

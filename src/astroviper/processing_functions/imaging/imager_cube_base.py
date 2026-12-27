@@ -384,6 +384,10 @@ class ImagerCube(Imager):
             of the image after the other, and has at most 2 GiB of them in the memory at a
             time, unless one alone has more.
 
+            Of the ``data_effects`` the degridder has the aberration only. The pixels that go
+            through it do not get the mean over a channel or its smoothing, nor the mean over an
+            integration. A larger ``n_dft_pixels`` keeps these effects.
+
             The degridder takes the mean of the pointings and of the parallactic angles of
             two antennas. If they differ, its error is larger than the tolerance: for the
             VLASS 7e-4 (2e-3 in RL and LR) with 20 arcsec between the pointings (rms), and
