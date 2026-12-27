@@ -19,7 +19,8 @@ The distributed application creates the stores.
   channel does not use before the channel is imaged. Then the known sources are
   subtracted, and the Measurement Sets that differ only in
   their times are joined. `load_sub_datasets=True` also brings the stored attributes of
-  `time` and `frequency`.
+  `time` and `frequency`. The continuum task loads one image channel after the other. It keeps
+  the sub-datasets and the geometry for the next ones with the same integrations.
 - `io_engine="chunk"` reads and writes Zarr chunks and FITS blocks directly
   (`utils/io/chunk_io/`). `"xradio"` uses XRADIO and zarr-python. The two give
   the same output.

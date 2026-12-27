@@ -1,5 +1,7 @@
 """The graph nodes of a continuum image with beam models, each called as a graph calls it."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -319,6 +321,32 @@ def test_the_sums_of_a_mosaic_do_not_depend_on_the_tasks(mosaic, single, toleran
     away = update(arguments, divisions["measurement sets"][2:], of_setup, sky_xds)
     for values in away["taylor_sums_xds"].data_vars.values():
         assert not values.any()
+
+
+def test_a_task_reads_the_observation_once(mosaic, monkeypatch):
+    """Two image channels with four blocks of data each have the same integrations. If the
+    second one has another Measurement Set, too, it reads those of both."""
+    from astroviper.utils.io import measurement_set_v4
+
+    of_setup = set_up(mosaic, MOSAIC_CHANNELS)
+    attach_sub_datasets, read = measurement_set_v4.attach_sub_datasets, []
+
+    def attach(ms_xdt, ms_path, *arguments):
+        read.append(Path(ms_path).name)
+        attach_sub_datasets(ms_xdt, ms_path, *arguments)
+
+    monkeypatch.setattr(measurement_set_v4, "attach_sub_datasets", attach)
+    first = ({"first": slice(0, 4)}, {"first": slice(4, 8)})
+    for channels, expected in (
+        (first, ["first"]),
+        ((first[0], MOSAIC_CHANNELS[1]), ["first", "first", "away"]),
+    ):
+        read.clear()
+        setup(mosaic, tasks_of(1, channels=channels))
+        assert read == expected
+        read.clear()
+        update(mosaic, tasks_of(1, n_data_blocks=4, channels=channels), of_setup)
+        assert read == expected
 
 
 def test_the_effects_of_a_measurement(arguments, tmp_path):
