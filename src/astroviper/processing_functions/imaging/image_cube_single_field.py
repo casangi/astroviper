@@ -1169,16 +1169,17 @@ def image_cube_single_field(
         ``chi_squared``, the sum of ``WEIGHT`` times the squared residual
         visibility after the residual update; ``n_valid``, the samples in this
         sum; and ``chi_squared_kept``, the sum for the part of the change that
-        the sky model has kept, estimated from the images. Noise alone gives 2
-        ``n_valid`` if ``WEIGHT`` is 1 / sigma^2. A sum that stays far above
-        this means that the beams, the calibration or the sky model do not fit
-        the data; the largest residual alone does not show it. If the sum grows
-        in two model updates one after the other, the channel gets its best sky
-        model back. If its model updates had two levels
-        (``refinement_fraction``) it goes on with one, and ``one_level_after``
-        tells after how many of them; else it stops as diverged. A channel that
-        ends without reaching its ``threshold`` gets the best one back, too, if
-        the last one is worse, but keeps its stop code.
+        the sky model has kept. After a shortened change this is an estimate from
+        the images, which is good only if the imaging weights are nearly natural.
+        Noise alone gives 2 ``n_valid`` if ``WEIGHT`` is 1 / sigma^2. A sum that
+        stays far above this means that the beams, the calibration or the sky
+        model do not fit the data; the largest residual alone does not show it.
+        If the same sum with the imaging weights grows in two model updates one
+        after the other, the channel gets its best sky model back. If its model
+        updates had two levels (``refinement_fraction``) it goes on with one, and
+        ``one_level_after`` tells after how many of them; else it stops as
+        diverged. A channel that ends without reaching its ``threshold`` gets the
+        best one back, too, if the last one is worse, but keeps its stop code.
         ``n_model_updates_kept`` then tells after how many model updates the
         channel had this sky model.
     """

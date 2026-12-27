@@ -374,6 +374,18 @@ def observe(
     return ms_xdt
 
 
+def with_spread_weights(ms_xdt, spread=1.5, seed=3):
+    """A copy of a Measurement Set whose weights have a factor for each time and baseline, with
+    a log-normal distribution of the width ``spread``. Briggs weights are far from natural
+    ones then."""
+    ms_xdt = ms_xdt.copy(deep=True)
+    shape = (ms_xdt.sizes["time"], ms_xdt.sizes["baseline_id"], 1, 1)
+    ms_xdt.WEIGHT.values[:] *= np.exp(
+        spread * np.random.default_rng(seed).normal(size=shape)
+    )
+    return ms_xdt
+
+
 def write_small_field(folder, models=BEAM_MODELS):
     """Write the field as the VLA sees it, in two Measurement Sets with different antennas,
     times and channels, and its beam models, :data:`BEAM_MODELS` or two others.

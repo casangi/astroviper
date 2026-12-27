@@ -1190,16 +1190,17 @@ def imaging_cycle(
         ``chi_squared``, the sum of ``WEIGHT`` times the squared residual
         visibility after the residual update; ``n_valid``, the samples in this
         sum; and ``chi_squared_kept``, the sum for the part of the change that
-        the sky model has kept, estimated from the images. Noise alone gives 2
-        ``n_valid`` if ``WEIGHT`` is 1 / sigma^2. A sum that stays far above
-        this means that the beams, the calibration or the sky model do not fit
-        the data; the largest residual alone does not show it. If the sum grows
-        in two model updates one after the other, the channel gets its best sky
-        model back. If its model updates had two levels
-        (``refinement_fraction``) it goes on with one, and ``one_level_after``
-        tells after how many of them; else it stops as diverged. A channel that
-        ends without reaching its ``threshold`` gets the best one back, too, if
-        the last one is worse, but keeps its stop code.
+        the sky model has kept. After a shortened change this is an estimate from
+        the images, which is good only if the imaging weights are nearly natural.
+        Noise alone gives 2 ``n_valid`` if ``WEIGHT`` is 1 / sigma^2. A sum that
+        stays far above this means that the beams, the calibration or the sky
+        model do not fit the data; the largest residual alone does not show it.
+        If the same sum with the imaging weights grows in two model updates one
+        after the other, the channel gets its best sky model back. If its model
+        updates had two levels (``refinement_fraction``) it goes on with one, and
+        ``one_level_after`` tells after how many of them; else it stops as
+        diverged. A channel that ends without reaching its ``threshold`` gets the
+        best one back, too, if the last one is worse, but keeps its stop code.
         ``n_model_updates_kept`` then tells after how many model updates the
         channel had this sky model.
     """
@@ -1226,6 +1227,7 @@ def imaging_cycle(
     import toolviper.utils.logger as logger
 
     from astroviper.processing_functions.imaging.residual_update.chi_squared import (
+        chi_squared_excess,
         record_best_model,
         remember_best_model,
         return_to_best_model,
@@ -1355,8 +1357,9 @@ def imaging_cycle(
     is_exact = np.ones(1, dtype=bool)
     best_models = {}
     if beam_models is not None:
-        sensitivity = setup_products["normalization_xds"].SENSITIVITY.values
-        model_step = np.ones((1, *sensitivity.shape))
+        model_step = np.ones(
+            [img_xds.sizes[name] for name in ("time", "frequency", "polarization")]
+        )
     while True:
         # ---- Residual-update phase ----
         start = time.time()
@@ -1384,16 +1387,22 @@ def imaging_cycle(
         if beam_models is not None:
             start = time.time()
             is_exact = np.ones(model_step.shape[:2], dtype=bool)
-            chi_squared_excess = np.zeros(is_exact.shape)
+            excess_imaging, excess = np.zeros((2, *is_exact.shape))
             if before_model_update is not None:
-                part, excess = take_model_step(img_xds, before_model_update)
+                part, slopes = take_model_step(img_xds, before_model_update)
                 is_exact = np.all(part == 1.0, axis=2)
-                chi_squared_excess = np.sum(excess / sensitivity**2, axis=2)
+                excess_imaging, excess = chi_squared_excess(
+                    img_xds,
+                    best_models,
+                    part,
+                    slopes,
+                    setup_products["normalization_xds"],
+                )
                 # The model update did not change the planes that had stopped before it.
                 is_running = cycle_control_state["stop_code_imaging"] == 0
                 model_step = np.where(is_running, part, model_step)
             remember_best_model(
-                img_xds, best_models, n_cycles, chi_squared_excess, before_model_update
+                img_xds, best_models, n_cycles, excess_imaging, before_model_update
             )
             before_model_update = None
             has_two_levels = cycle_control_state["refinement_fraction"] is not None
@@ -1465,7 +1474,7 @@ def imaging_cycle(
                 cycle_control_state,
                 residual_imaging_dict,
                 model_step,
-                chi_squared_excess,
+                excess,
                 has_point_sources=has_point_source_list(img_xds),
             )
             record_best_model(cycle_control_state, residual_imaging_dict, best_models)

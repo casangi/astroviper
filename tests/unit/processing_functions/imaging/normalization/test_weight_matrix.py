@@ -643,6 +643,51 @@ def test_the_primary_beam_ends_with_the_beams_of_the_antennas(
     np.testing.assert_array_equal(found.any(axis=-1), beam > 0.0)
 
 
+@pytest.mark.parametrize("with_beam, limit", [(False, 1e-3), (True, 0.02)])
+def test_the_weight_at_the_best_place(with_beam, limit):
+    """The pointing is beside the image and its raster. The matrix of a gridder with a beam
+    has the beams there twice. A round beam ends softly: it is 1 % below them."""
+    dish = {"dish_diameter": 25.0, "blockage_diameter": 2.0}
+    packed = pack_beam_models(
+        [{"func": "airy", "max_rad_1GHz": 0.0132, **dish}], [1.1e9]
+    )
+    observation = _observation("circular", -0.35, [0, 0], 0.0)
+    observation.truth["models"] = [{**dish, "max_radius_1ghz": 0.0132}]
+    observation.response["beam_models"] = packed
+    field = _image(CENTER, 12, 9, 2e-4)
+    field = field.assign_coords(l=field.l + 8e-3)
+    options = {}
+    if with_beam:
+        options["round_beam"] = make_round_beam(packed, [0], field.frequency.values)
+
+    def weight_and_noise():
+        sums, _ = _normalization(observation, field, **options)
+        normalization = make_normalization(sums, applies_beam=with_beam)
+        best = normalization.PRIMARY_BEAM[0, 0].argmax(("l_raster", "m_raster"))
+        l, m = (normalization[name][best[name]].item() for name in best)  # noqa: E741
+        noise = normalization.SENSITIVITY.values[0, 0]
+        return (
+            normalization.WEIGHT_AT_BEST_PLACE.item(),
+            noise,
+            _direction(CENTER, l, m),
+        )
+
+    weight, _, direction = weight_and_noise()
+    hands = [0, 3]
+    of_source = np.abs(_response(observation, direction)[..., hands, 0])
+    assert 0.5 < of_source.min() and of_source.max() < 0.7
+    expected = np.sum(observation.weight_imaging[..., hands] * of_source**2)
+    assert weight == pytest.approx(expected, rel=limit)
+
+    # Natural weights, the same for both hands: the weight is that of the noise.
+    data = observation.ms_xdt
+    data.WEIGHT[..., 3] = data.WEIGHT[..., 0]
+    data.FLAG[..., 3] = data.FLAG[..., 0]
+    data["WEIGHT_IMAGING"] = data.WEIGHT.copy()
+    weight, noise, _ = weight_and_noise()
+    assert weight * noise**2 == pytest.approx(1.0, rel=limit)
+
+
 def test_only_finite_sums_with_one_raster_can_be_added():
     """The largest aperture sets the raster, here the long axis of an ellipse, also in a
     part of the data in which no antenna has it."""

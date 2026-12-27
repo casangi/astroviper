@@ -223,11 +223,15 @@ def make_wide_field_products(
         kernels=kernels,
         margin=margin,
     )
-    normalization_xds = make_normalization(weight_sums_xds, gridder_class.n_power)
+    of_gridder = {
+        "n_power": gridder_class.n_power,
+        "applies_beam": gridder_class.applies_beam,
+    }
+    normalization_xds = make_normalization(weight_sums_xds, **of_gridder)
     primary_beam = effective_primary_beam(normalization_xds, img_xds)
     if margin > 0:
         products["normalization_with_margin_xds"] = make_normalization(
-            weight_sums_xds, gridder_class.n_power, with_margin=True
+            weight_sums_xds, with_margin=True, **of_gridder
         )
     cut_primary_beam(
         primary_beam,

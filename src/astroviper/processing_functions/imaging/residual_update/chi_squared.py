@@ -5,6 +5,11 @@ judges a change of the sky model by the residual images. This is exact only if a
 see a source with the same beam. With few antennas whose beams turn fast on the sky the
 cycles can get worse, very slowly, and the images do not tell. Chi squared, the weighted sum
 of the squared residual visibilities, does.
+
+There are two of these sums. That with the weights of the data is for the record: it can be
+compared with the noise. The rule here takes the one with the imaging weights, because the
+images have these weights, too: it is what a model update makes smaller. With natural weights
+both are the same.
 """
 
 import numpy as np
@@ -14,6 +19,7 @@ from astroviper.processing_functions.coordinates.observation_geometry import (
 )
 from astroviper.processing_functions.imaging.residual_update.take_model_step import (
     image_planes,
+    squares_after_part,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_DIVERGENCE,
@@ -33,7 +39,7 @@ from astroviper.processing_functions.visibility_prediction.point_source_list imp
 )
 from astroviper.utils.data_group_tools import set_data_group_roles_xds
 
-# Samples for which the sum is made at once: 30 MB of temporary arrays.
+# Samples for which the sums are made at once: 30 MB of temporary arrays.
 _BLOCK_SAMPLES = 1 << 20
 
 # Chi squared has grown if it is larger by more than this part of its value,
@@ -45,6 +51,13 @@ _ROUNDING = 1e-12
 _N_GROWN = 2
 # The stop codes of a plane that has reached what it was cleaned for.
 _REACHED = (IMAGING_ZERO_MASK, IMAGING_THRESHOLD, IMAGING_ENTROPY)
+
+# The roles of the sums of :func:`add_chi_squared` and their variables.
+SUMS_OF_SQUARES = {
+    "chi_squared": "CHI_SQUARED",
+    "chi_squared_imaging": "CHI_SQUARED_IMAGING",
+    "n_valid": "N_VALID",
+}
 
 
 def add_chi_squared(
@@ -59,18 +72,19 @@ def add_chi_squared(
     img_xds : xarray.Dataset
         Image with one time. Changed in place: the data group gets ``CHI_SQUARED`` in the
         role ``chi_squared``, the sum of ``WEIGHT`` times the squared absolute value of the
-        residual visibility, and ``N_VALID`` in the role ``n_valid``, the number of the
-        samples in this sum. These are all samples that enter the image, each correlation
-        counts as one. Both are ``(time, frequency)`` and float64. If the weights are 1 /
-        sigma^2 of the real and of the imaginary part, noise alone has a chi squared of 2
-        ``n_valid``.
+        residual visibility; ``CHI_SQUARED_IMAGING`` in the role ``chi_squared_imaging``,
+        the same with ``WEIGHT_IMAGING``; and ``N_VALID`` in the role ``n_valid``, the
+        number of the samples in these sums. These are all samples that enter the image,
+        each correlation counts as one. All are ``(time, frequency)`` and float64. If the
+        weights are 1 / sigma^2 of the real and of the imaginary part, noise alone has a
+        chi squared of 2 ``n_valid``.
     ms_data_group_in_name : str
         Data group of the Measurement Sets with the residual visibilities as
         ``correlated_data``: before the first model update that of the data.
     image_data_group_out_name : str, optional
     """
-    n_channel = img_xds.sizes["frequency"]
-    chi_squared, n_valid = np.zeros((2, n_channel))
+    sums = {role: np.zeros(img_xds.sizes["frequency"]) for role in SUMS_OF_SQUARES}
+    of_weights, of_imaging_weights, n_valid = sums.values()
     for ms_xdt in ps_xdt.values():
         data_group = ms_xdt.attrs["data_groups"][ms_data_group_in_name]
         visibility, weight, weight_imaging, flag = (
@@ -90,17 +104,77 @@ def add_chi_squared(
             )
             squared = np.square(visibility[times].real, dtype=np.float64)
             squared += np.square(visibility[times].imag, dtype=np.float64)
-            squared *= weight[times]
-            of_channels = np.sum(squared, axis=(0, 1, 3), where=valid)
-            np.add.at(chi_squared, image_channel, of_channels)
+            for total, weights in (
+                (of_weights, weight),
+                (of_imaging_weights, weight_imaging),
+            ):
+                weighted = squared * weights[times]
+                of_channels = np.sum(weighted, axis=(0, 1, 3), where=valid)
+                np.add.at(total, image_channel, of_channels)
             np.add.at(n_valid, image_channel, np.sum(valid, axis=(0, 1, 3)))
-    img_xds["CHI_SQUARED"] = (("time", "frequency"), chi_squared[None])
-    img_xds["N_VALID"] = (("time", "frequency"), n_valid[None])
-    set_data_group_roles_xds(
-        img_xds,
-        image_data_group_out_name,
-        {"chi_squared": "CHI_SQUARED", "n_valid": "N_VALID"},
+    for role, values in sums.items():
+        img_xds[SUMS_OF_SQUARES[role]] = (("time", "frequency"), values[None])
+    set_data_group_roles_xds(img_xds, image_data_group_out_name, SUMS_OF_SQUARES)
+
+
+def chi_squared_excess(
+    img_xds,
+    history,
+    part,
+    slopes,
+    normalization_xds,
+    image_data_group_residual_name="residual",
+):
+    """How much larger chi squared of an image is than that of its sky model.
+
+    After a change of the sky model that was shortened, the residual visibilities are still
+    those of the whole change. Chi squared with the imaging weights is estimated for the part
+    that is left, from its values before the change and after the whole one and from the
+    residual images
+    (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.squares_after_part`).
+    The one with the weights of the data is estimated to be as many times smaller.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image after :func:`add_chi_squared`.
+    history : dict
+        From :func:`remember_best_model` after the last residual update: chi squared before
+        the change.
+    part, slopes : numpy.ndarray
+        ``[n_time, n_frequency, n_polarization]`` and ``[2, ...]``, from
+        :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`.
+    normalization_xds : xarray.Dataset
+        With ``WEIGHT_AT_BEST_PLACE``
+        (:func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.make_normalization`),
+        which makes slopes of chi squared out of those in the images.
+    image_data_group_residual_name : str, optional
+
+    Returns
+    -------
+    of_imaging_weights, of_weights : numpy.ndarray, [n_time, n_frequency]
+        For :func:`remember_best_model` and for the record. Both are 0 where the whole
+        change was kept.
+    """
+    data_group = img_xds.attrs["data_groups"][image_data_group_residual_name]
+    of_weights, of_imaging_weights = (
+        img_xds[data_group[role]].values
+        for role in ("chi_squared", "chi_squared_imaging")
     )
+    weight = normalization_xds.WEIGHT_AT_BEST_PLACE.values
+    excess = np.zeros((2, *of_weights.shape))
+    for channel, after in np.ndenumerate(of_imaging_weights):
+        if np.all(part[channel] == 1.0):
+            continue
+        squares = squares_after_part(
+            history[channel]["last"],
+            after,
+            part[channel],
+            slopes[:, *channel] * weight[channel],
+        )
+        excess[:, *channel] = after - squares
+        excess[1, *channel] *= of_weights[channel] / after
+    return excess
 
 
 def remember_best_model(
@@ -117,8 +191,8 @@ def remember_best_model(
     To be called after each residual update, when
     :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`
     has judged the last change of the sky model. The best sky model of a channel is the one
-    with the smallest chi squared. All polarizations of a channel belong together here,
-    because each correlation sees all of them.
+    with the smallest chi squared, with the imaging weights. All polarizations of a channel
+    belong together here, because each correlation sees all of them.
 
     Parameters
     ----------
@@ -132,9 +206,8 @@ def remember_best_model(
     n_model_updates : int
         The number of model updates until now.
     chi_squared_excess : numpy.ndarray, [n_time, n_frequency]
-        How much larger chi squared of the image is than that of its sky model. This is
-        above 0 after a change that was shortened, because the visibilities are those of
-        the whole change. The two residual images tell the difference, which is not exact.
+        The first array of :func:`chi_squared_excess`: 0 but after a change that was
+        shortened.
     previous : dict, optional
         From
         :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.remember_model_step`
@@ -146,7 +219,7 @@ def remember_best_model(
     models = None
     if image_data_group_model_name in data_groups:
         models = image_planes(img_xds, data_groups[image_data_group_model_name])
-    name = data_groups[image_data_group_residual_name]["chi_squared"]
+    name = data_groups[image_data_group_residual_name]["chi_squared_imaging"]
     for channel, value in np.ndenumerate(img_xds[name].values - chi_squared_excess):
         kept = history.setdefault(
             channel,
