@@ -124,19 +124,23 @@ def append_params(arguments, **options):
     }
 
 
-@pytest.fixture(scope="module")
-def of_setup(arguments):
-    """The answer of the append node of the setup, for images in both precisions."""
+def set_up(arguments, **options):
+    """The answer of the append node of the setup, for an image store that is empty so far."""
     image_channel = tasks_of(1)[0][0]
     empty_xds = make_task_image(
         arguments["image_params"], image_channel["task_coords"], "circular"
     ).assign_coords(polarization=list("IQUV"))
-    write_zarr_image_store(empty_xds, arguments["image_store"])
+    write_zarr_image_store(empty_xds, arguments["image_store"], overwrite=True)
+    return nodes.continuum_wide_field_setup_append_node(
+        setup(arguments, tasks_of(1), **options), append_params(arguments)
+    )
+
+
+@pytest.fixture(scope="module")
+def of_setup(arguments):
+    """For images in both precisions."""
     return {
-        single: nodes.continuum_wide_field_setup_append_node(
-            setup(arguments, tasks_of(1), single_precision_image=single),
-            append_params(arguments),
-        )
+        single: set_up(arguments, single_precision_image=single)
         for single in (True, False)
     }
 
@@ -191,6 +195,44 @@ def test_the_blocks_of_a_gridder_with_a_kernel(arguments, of_setup):
     assert_same_sums(found, expected, 0.0)
     found = update(arguments, DIVISIONS["blocks"], of_setup[True])
     assert_same_sums(found, expected, 1.2e-4)
+
+
+def test_the_effects_of_a_measurement(arguments, tmp_path):
+    """An array that moves has averaged its visibilities over 10 MHz and 30 s. The prediction
+    has these effects, but for the change of the beam within a channel and an integration,
+    which is that of a mean antenna: this leaves 7e-6. Without one of the effects 8e-4, 1.1e-4
+    and 4e-5 are left."""
+    names = ["aberration", "channel_width", "integration_time"]
+    source = continuum.SOURCES[:1]  # 11 arcmin from the phase centre
+    written = continuum.write_wide_field(
+        tmp_path,
+        source,
+        (("first", DATA_FREQUENCY, N_TIME),),
+        effects={"channel_width": 1e7, "integration_time": 30.0, "n_point": 3},
+    )
+    arguments = {
+        **arguments,
+        "image_params": continuum.image_params(
+            2,
+            IMAGE_FREQUENCY,
+            arguments["image_params"]["phase_direction"],
+            **continuum.WIDE_FIELD,
+            direction_reference="icrs",
+        ),
+        "input_data_store": written["ps_store"],
+        "image_store": str(tmp_path / "field.img.zarr"),
+        "single_precision_image": False,
+    }
+    of_setup = set_up(arguments)
+    sky_xds = continuum.sky(of_setup["static_xds"], source)
+    data, *left = (
+        update(arguments, tasks_of(1), of_setup, model, data_effects=data_effects)[
+            "taylor_sums_xds"
+        ].CHI_SQUARED
+        for model, data_effects in ((None, None), (sky_xds, None), (sky_xds, names))
+    )
+    left = [np.sqrt(chi_squared / data).max().item() for chi_squared in left]
+    assert left[0] > 5e-4 and left[1] < 2e-5
 
 
 def test_the_blocks_have_each_data_channel_once():

@@ -493,12 +493,15 @@ def write_measurement_set(
     models=BEAM_MODELS,
     cell=CELL,
     sources_at=None,
+    effects=None,
 ):
     """One Measurement Set v4 of a stored field. ``beam_model_map`` has the names of its
     antennas, and ``phase_center`` ``[n_time, 2]`` (rad) is that of each time. All antennas
     point ``pointing_offset`` ``[n_time, 2]`` (rad on the sky) beside it. ``sources_at``, a
     function of the frequency, takes the place of ``sources``, whose flux densities are those
-    of the two image channels."""
+    of the two image channels. ``effects``, the options ``channel_width`` and
+    ``integration_time`` of :func:`exact_interferometer.mueller_terms`, are those of an array
+    with the velocity of the VLA. Without them it is at rest."""
     antenna_xds = read_telescope_layout("vla.d", polarization_type=["R", "L"])
     antenna_xds = antenna_xds.sel(antenna_name=list(beam_model_map))
     n_antenna = len(beam_model_map)
@@ -552,6 +555,14 @@ def write_measurement_set(
     antenna1, antenna2 = baseline_antennas(ms_xdt)
     uvw = uvw[:, antenna1] - uvw[:, antenna2]
     zenith = calculate_observation_geometry(ms_xdt, "base", "icrs")["zenith_direction"]
+    of_moving_array = {}
+    if effects is not None:
+        times = ms_xdt.time.values
+        of_moving_array = {
+            **effects,
+            "velocity": velocity_of_the_vla(times),
+            "pole": pole_of_date(times[0]),
+        }
 
     def visibilities(sources, frequency=frequency):
         return exact.mueller_terms(
@@ -573,6 +584,7 @@ def write_measurement_set(
             receptor_angle,
             models,
             numbers,
+            **of_moving_array,
         ).sum(axis=-1)
 
     if sources_at is None:
@@ -591,6 +603,14 @@ def write_measurement_set(
     group["UVW"][:] = uvw
     group["WEIGHT"][:] = rng.uniform(1.0, 2.0, visibility.shape)
     group["FLAG"][:] = flag
+    if effects is not None:
+        for axis, name in (
+            ("frequency", "channel_width"),
+            ("time", "integration_time"),
+        ):
+            width = {"attrs": {}, "data": effects[name], "dims": []}
+            group[axis].attrs[name] = width
+        group["frequency"].attrs["observer"] = "TOPO"
 
 
 def source_ra_dec(center, pixel, image_size=IMAGE_SIZE, cell=CELL):

@@ -94,9 +94,6 @@ def continuum_wide_field_setup_node(
     beam_params=None,
     pointing="pointing_table",
     parallactic_angle_site=None,
-    data_effects=None,
-    sky_components=None,
-    sky_components_frequency=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -371,141 +368,6 @@ def continuum_wide_field_setup_node(
         parallactic angle.  ``None`` (default) is ``"array"`` for the VLA and the
         ATCA, which are built so, and ``"antenna"`` for all other telescopes.  The
         axis of an equatorial mount is that of the Earth.
-    data_effects : list of str, optional
-        Effects of measured data that the prediction of the visibilities has with
-        ``beam_models``. ``None`` (default): none, which is right for the data of
-        ``simulate_processing_set`` without its ``data_effects``. Measured data need
-        ``"aberration"`` and ``"integration_time"``, those of antennas that move while they
-        observe also ``"beam_motion"``, averaged channels ``"channel_width"``, and data of the
-        VLA after its pipeline, those of VLASS too, ``"hanning_smoothing"``. A list of these
-        names:
-
-        - ``"aberration"``: the array moves with the Earth and sees the sources in other
-          directions. This changes their distances from the phase centre, and from the axis
-          of a beam, by up to 1e-4, with another factor at each time and in each direction.
-          Without it a source 18 arcmin from the phase centre is up to 0.1 arcsec from its
-          place, and an image of two epochs with a beam of 2.5 arcsec keeps 4e-3 of a source
-          at the half power point of the antennas in its residual. The ``uvw`` in data of
-          the VLA and of ALMA do not have this scale. They get it in memory, for each
-          integration, before anything else uses them; the stored data stay as they are.
-          Data whose baselines have this scale already are refused if it differs from 1 by
-          more than 1e-5: these are then longer or shorter than the distances between the
-          antennas. The observer of the frequencies must be known: those that the array has
-          measured (``TOPO``), or converted ones (``BARY``, ``lsrk``, ``lsrd``), which have a
-          part of the effect already. Other observers are refused. The gridder has the first
-          order only, which leaves 0.28 mas at 18 arcmin in the images of the cycles, and
-          nothing in the sky model.
-        - ``"channel_width"``: a visibility is the mean over its channel. Only for channels
-          that are means over their width, for example averaged ones. Channels of the VLA and
-          of ALMA that nobody averaged, also not the correlator, have no such loss, or that of
-          ``"hanning_smoothing"``. On long baselines the mean makes a source weaker, the more
-          the farther it is from the phase centre: a mean over 2 MHz at 3 GHz takes 3e-3 of a
-          source at the half power point in the B configuration of the VLA, and 1.3e-2 at 14
-          arcmin. An average of ``n`` channels without a taper loses ``1 - 1 / n^2`` of this.
-          Smoothed channels that were averaged afterwards need this name, too (``mstransform``
-          with ``chanbin`` after the pipeline). Of their loss about 55 % is left with 2
-          channels, a quarter with 4 and 7 % with 8, because the smoothing before the mean is
-          left out. It needs the attribute ``channel_width`` of ``frequency``.
-        - ``"hanning_smoothing"``: a visibility has 1/4, 1/2 and 1/4 of those of three
-          neighbouring channels. The pipeline of the VLA smooths continuum windows in this
-          way, and line windows with a possible maser line, but none at all if the correlator
-          averaged the channels of one science window. Raw data of the VLA do not need it. The
-          correlator of ALMA smooths, too: its wide windows (TDM) are not averaged after this,
-          the others mostly are, by two or more channels. A source loses six times as much as
-          in a mean over the same width: with 2 MHz at 3 GHz 1.8e-2 at the half power point in
-          the B configuration, and 7e-2 at 14 arcmin. Nothing is left of it on baselines where
-          its delay is longer than half of the inverse of the width: the correlator does not
-          measure this. CASA flags the first and the last channel of a window, and both
-          neighbours of a flagged channel, so every channel that is left has this response. It
-          needs the attribute ``channel_width`` of ``frequency``, which the smoothing leaves as
-          it is, and cannot come with ``"channel_width"``. The noise of such channels is
-          correlated by 2/3 with that of the next one. ``hanningsmooth`` multiplies the weights
-          by 2.7, and ``statwt`` finds the same factor afterwards. This is right for one
-          channel, but 2.7 times too large for an image of many channels, and the noise that a
-          report takes from them is 1.6 times too small.
-        - ``"integration_time"``: a visibility is the mean over its integration, in which
-          the Earth turns the baselines. In 0.45 s a source at 14 arcmin loses 1.3e-5 in the
-          same data, and 4e-4 on their longest baseline; the loss grows with the square of
-          the time. It needs the attribute ``integration_time`` of ``time``. If the data have
-          ``EFFECTIVE_INTEGRATION_TIME``, the length of each integration is the median of this
-          over its samples without a flag, also for ``"beam_motion"``.
-        - ``"beam_motion"``: the antennas move over the sky while they observe, as in the
-          scans of VLASS: 1.5 arcmin in an integration change a source at the half power
-          point by 1.5e-3. The motion comes from the pointing table, at the neighbouring
-          integrations of the same Measurement Set. It is not for antennas that go from one
-          pointing to the next between two integrations: with a gap in the times they do not
-          move, and without one the motion would be wrong.
-
-        The noise tells whether channels were smoothed, whoever did it: it is correlated by 2/3
-        with that of the next channel and by 1/6 with that of the one after it, in raw channels
-        not at all. In ``SPECTRAL_WINDOW`` of a Measurement Set ``OFFLINE_HANNING_SMOOTH`` is
-        True if the pipeline smoothed (without this column see ``hanningsmooth`` in ``HISTORY``),
-        ``SDM_NUM_BIN`` is above 1 if the correlator averaged, and ``SDM_WINDOW_FUNCTION`` is
-        ``HANNING`` if it smoothed. A processing set has none of these.
-
-        The names hold for all Measurement Sets of the processing set: image windows that were
-        smoothed and windows that were not apart from each other.
-
-        The width of the channels is one number for each Measurement Set: different ones
-        (``EFFECTIVE_CHANNEL_WIDTH``) are not covered. The change of the beams within a
-        channel and an integration is that of a mean antenna for each beam model, or for each
-        size of the dishes with more than four models. In a scan of 1.5 arcmin in an
-        integration, pointing errors of 20 arcsec then leave 1e-5 of a source in the residual.
-        The PSF of a field and the primary beam do not have these means, because the cycles
-        correct it.
-
-        Such errors of the prediction, about 1e-5 of the brightest source, are a limit for
-        ``threshold``: below it the model updates clean them, which takes several times as
-        long and puts false sources into the sky model. ``sky_components`` leave the same
-        errors.
-
-        Not corrected are:
-
-        - a delay that is longer than half of the inverse of the width of a channel, if this
-          is one of the correlator (2 MHz and 11 km: from 23 arcmin on). The data have nothing
-          of the source on this baseline; the prediction has it, except with
-          ``"hanning_smoothing"``;
-        - the axes of the baselines in the data. They were turned against those of the
-          prediction by up to 3 arcsec in data of ALMA, and by less than 1 arcsec in data of
-          the VLA: this moves a source by up to 1.3e-5 of its distance from the phase centre;
-        - a phase centre that was moved after the observation: the means are those about the
-          old one, and baselines without the scale leave 1e-4 of the move;
-        - with converted frequencies the coefficients of an aperture model, which are those at
-          the converted frequency, not at the measured one: up to 3e-5 of the power beam for
-          the models of the VLA, and 1.7e-4 for that of MeerKAT at 1.4 GHz;
-        - the change of these coefficients within a channel. Where a channel of 2 MHz holds a
-          frequency of the model, it leaves up to 8e-5 of a source for the VLA in the S band
-          and 2e-4 for the VLA and MeerKAT in the L band, elsewhere less than 1e-6;
-        - the turn of the antennas about their axes: in a scan 8e-6 of a source for 1.5 arcmin
-          in an integration and a beam with asymmetric terms of 5 %, and 4e-5 at 1 degree from
-          the zenith. In a field that they follow it grows with the square of the time: for
-          the VLA at 3 GHz with 3 s and 11 km 7e-7 at 23 degrees from the zenith and 2e-5 at
-          1 degree; with 100 s, 370 m and very asymmetric beams 1e-4 and 5e-3;
-        - the bending of the light by the Sun, up to 2.5e-7 of a distance farther than 23
-          degrees from the Sun and 1.3e-6 at 10 degrees, and refraction.
-
-        The node task calls
-        :func:`~astroviper.processing_functions.visibility_prediction.data_effects.add_data_effects`
-        for this; a processing function needs data after this call. The attribute
-        ``measurement_equation`` of the image names the effects.
-    sky_components : list of dict, optional
-        Known sources that are subtracted from the data once, before the imaging; the
-        images do not hold them. It is for strong sources outside of the image: the sky
-        model has only the pixels of the image, and the sidelobes of such a source would
-        stop the cycles. Needs ``beam_models``, through which the sources are seen as in
-        the prediction. The components are those of ``simulate_processing_set``
-        (:mod:`~astroviper.processing_functions.simulation.sky_components`), in the frame
-        of the image. ``flux`` is the true flux density in Jy, not that behind the
-        primary beam: a scalar for a source without polarization, or the four
-        correlations of the data, ``[I + V, Q + iU, Q - iU, I - V]`` for circular feeds and
-        ``[I + Q, U + iV, U - iV, I - Q]`` for linear ones. ``stokes`` takes its place
-        with the Stokes parameters, ``[I, Q, U, V]``. Their axis of the frequency is that
-        of the image channels, for a continuum image that of the ``frequency_coords`` given
-        to the application, or has length 1; an axis of the time must have length 1.
-        ``None`` (default): nothing is subtracted.
-    sky_components_frequency : array_like, optional
-        The frequencies (Hz) of the axis of the frequency of ``sky_components``: the
-        ``frequency_coords`` that the application was given.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -563,7 +425,13 @@ def continuum_wide_field_setup_node(
 
     task_start = time.time()
     beam_models = load_beam_models(beam_models)
-    config = {**locals(), "kernels": kernels}
+    # Nothing is predicted here, so that the data need no effects and can keep known sources.
+    config = {
+        **locals(),
+        "kernels": kernels,
+        "data_effects": None,
+        "sky_components": None,
+    }
     is_global = imaging_weighting_scope(imaging_weights_params) == "global"
     sums_xds, timing = None, {}
     for position, image_channel in enumerate(image_channels):
@@ -1264,7 +1132,7 @@ def _load_data(config, img_xds, image_channel, data_selection, timing):
     if config["sky_components"] is not None:
         # The user knows the channels of the request, not those of the image.
         frequency = np.asarray(config["sky_components_frequency"], dtype=float)
-        components_xds = img_xds.drop_vars("frequency").assign_coords(
+        components_xds = img_xds.drop_dims("frequency").assign_coords(
             frequency=("frequency", frequency)
         )
         components_xds.frequency.attrs["frequency_boundaries"] = (

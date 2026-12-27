@@ -164,12 +164,16 @@ def write_wide_field(
     measurement_sets=(("first", WIDE_BAND, 6),),
     n_taylor_terms=2,
     models=SCALING_BEAM_MODELS,
+    name="frequency",
+    effects=None,
 ):
     """Write :data:`WIDE_FIELD` as the VLA sees it, and its beam models.
 
     ``measurement_sets`` has the name, the frequencies in equal steps and the number of
     integrations of each one. Antennas with an odd number on their arm have the second beam
-    model and another dish diameter. Returns the arguments of ``image_continuum_single_field``.
+    model and another dish diameter. ``name`` is the variable of the Taylor terms, and
+    ``effects`` are those of :func:`.exact_small_field.write_measurement_set`. Returns the
+    arguments of ``image_continuum_single_field``.
     """
     ps_store = str(folder / "wide_field.ps.zarr")
     names = ["N01", "N02", "N03", "N04", "W01", "W02", "W03", "E02", "E03"]
@@ -182,7 +186,10 @@ def write_wide_field(
             np.asarray(frequency),
             n_time,
             models=models,
-            sources_at=sources_of_channel(sources, field.VLA_CENTER, **WIDE_FIELD),
+            sources_at=sources_of_channel(
+                sources, field.VLA_CENTER, name, **WIDE_FIELD
+            ),
+            effects=effects,
             **WIDE_FIELD,
         )
     zarr.consolidate_metadata(ps_store)
@@ -192,7 +199,11 @@ def write_wide_field(
         "beam_models": field.write_beam_models(folder, models, valid_radius=np.inf),
         "beam_model_map": beam_model_map,
         "image_params": image_params(
-            n_taylor_terms, frequency, field.VLA_CENTER, **WIDE_FIELD
+            n_taylor_terms,
+            frequency,
+            field.VLA_CENTER,
+            taylor_variable=name,
+            **WIDE_FIELD,
         ),
         "imaging_weights_params": {"weighting": "natural"},
         "cycle_control_params": CYCLE_CONTROLS,
