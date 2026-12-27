@@ -744,6 +744,34 @@ def test_sources_that_start_on_the_pixels(scene, monkeypatch):
     assert max(error[name].max() for name in ("residual", "restored")) < 1e-6, error
 
 
+def test_a_run_without_a_threshold_ends():
+    """In single precision. A pixel with the flux of a source cannot hold a change that is
+    smaller than its rounding. For a listed source this is no change either, so the run ends
+    as it does with pixels alone."""
+
+    def run(max_point_sources):
+        _, timing_df, record = field.image(
+            [field.observe()],
+            cycle_controls={
+                "threshold": 0.0,
+                "max_cycles": 60,
+                "max_point_sources": max_point_sources,
+            },
+            single_precision_image=True,
+            restore=False,
+        )
+        last = [np.abs(fields["peakres"][-1]) for fields in record.values()]
+        return timing_df.n_cycles.item(), max(last), record
+
+    n_with_pixels_alone, of_pixels_alone, _ = run(0)
+    n_model_updates, largest_residual, record = run(10)
+    assert n_model_updates <= n_with_pixels_alone + 5 < 60
+    assert largest_residual < min(of_pixels_alone, 2e-8)
+    for fields in record.values():
+        assert fields["n_listed_point_sources"][-1] == len(field.SOURCES)
+        assert fields["n_fitted_point_sources"][-1] == 0
+
+
 def test_two_sources_that_are_a_beam_apart():
     """In the first model update each of the two looks extended, because of the other one. The
     deconvolver then puts the whole flux of one of them on its pixels, so that the next

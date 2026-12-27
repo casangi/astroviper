@@ -470,7 +470,17 @@ def _fit_channel(
     change = _size_of_change(
         _Sources(place_before, old_flux), _Sources(now.place, flux)
     )
-    n_changed = np.sum(change > _SMALLEST_PROGRESS * levels, axis=0) * is_active
+    # A pixel of the image could not hold a change that is smaller than the rounding of the
+    # flux. Such a source keeps its values, so that a run without a threshold can end. The
+    # correlations hold the sum of two Stokes planes, so the brightest plane counts for all.
+    # The residual image stays without the change: the deconvolver must not put it on the
+    # pixels.
+    brightest = np.abs(flux).max(axis=1, initial=0.0, keepdims=True)
+    rounding = np.finfo(residual[0].dtype).eps * brightest
+    is_same = np.all(change <= rounding, axis=1)
+    now.place[is_same], flux[is_same] = place_before[is_same], old_flux[is_same]
+    progress = np.maximum(_SMALLEST_PROGRESS * levels, rounding)
+    n_changed = np.sum(change > progress, axis=0) * is_active
     # A flux that was wrong was seen at the source, and the fit has corrected it. Emission
     # around a source gives only one of the two. A source at a wrong place left a peak on one
     # side of it and a hole on the other one.
