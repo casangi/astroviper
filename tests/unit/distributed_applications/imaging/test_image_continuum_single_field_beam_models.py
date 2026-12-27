@@ -1,8 +1,6 @@
 """``image_continuum_single_field`` with the beams of the antennas, on stored visibilities of
 the exact interferometer."""
 
-import importlib
-
 import numpy as np
 import pytest
 import xarray as xr
@@ -26,22 +24,16 @@ from tests.unit.processing_functions.imaging.test_model_update_continuum_wide_fi
     boxes,
 )
 
-# The package has the function under the name of its module.
-CYCLES = importlib.import_module(
-    "astroviper.distributed_applications.imaging.continuum_wide_field_cycles"
-)
 N_TERMS = 2
 SOURCES = tuple((pixel, terms[:N_TERMS]) for pixel, terms in SOURCES)
 N_CYCLES = 3
-
-
-def names_in(image_store):
-    return set(zarr.open_group(image_store, mode="r", use_consolidated=False))
+N_TASKS = 2
 
 
 @pytest.fixture(scope="module")
 def five_sources(tmp_path_factory):
-    """The arguments of the application for the field with five sources."""
+    """The arguments of the application for the field with five sources, which antennas with
+    two beam models and dishes of two sizes observe."""
     folder = tmp_path_factory.mktemp("five_sources")
     arguments = continuum.write_wide_field(folder, SOURCES, n_taylor_terms=N_TERMS)
     np.save(folder / "mask.npy", boxes(SOURCES))
@@ -50,7 +42,8 @@ def five_sources(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def run(five_sources, tmp_path_factory):
-    """The first cycles of this field. One beam model is a dataset, the other a path."""
+    """The first cycles of this field, with two tasks in a graph. One beam model is a
+    dataset, the other a path."""
     image_store = str(tmp_path_factory.mktemp("run") / "field.img.zarr")
     _, path = five_sources["beam_models"]
     model = continuum.SCALING_BEAM_MODELS[0]
@@ -60,6 +53,7 @@ def run(five_sources, tmp_path_factory):
             **five_sources["cycle_control_params"],
             "max_cycles": N_CYCLES,
         },
+        "thread_info": {"n_threads": N_TASKS, "memory_per_thread": 2.0},
     }
     result = image_continuum_single_field(
         **{**five_sources, **changes},
@@ -70,7 +64,9 @@ def run(five_sources, tmp_path_factory):
 
 
 def test_the_images_are_those_of_the_processing_functions(run, five_sources):
-    """One call after the other in one process, without a graph and without files."""
+    """One call after the other, without tasks and without files. The brightest source has 1
+    Jy. The sums of the tasks round in another way, and where the beams are weak their
+    matrices make more of it."""
     image_store, result = run
     ps_xdt = open_processing_set(five_sources["ps_store"]).load()
     beam_model_map = five_sources["beam_model_map"]
@@ -105,11 +101,12 @@ def test_the_images_are_those_of_the_processing_functions(run, five_sources):
         "SKY_RESTORED_FLAT_NOISE",
         "SKY_RESTORED_FLAT_SKY",
     }
+    is_inside = img_xds.PRIMARY_BEAM.values[0, 0, 0] > 0.2
     for name in found:
-        expected = img_xds[name].values
-        np.testing.assert_allclose(
-            image_xds[name], expected, atol=1e-6 * np.nanmax(abs(expected)), rtol=0.0
-        )
+        images = image_xds[name].values, img_xds[name].values
+        np.testing.assert_allclose(*images, atol=2e-5, rtol=0.0)
+        images = [values[..., is_inside] for values in images]
+        np.testing.assert_allclose(*images, atol=1e-6, rtol=0.0)
 
 
 def test_what_is_left_of_a_run(run):
@@ -170,4 +167,9 @@ def test_the_record_of_a_run(run, five_sources):
     ]
     for name in ("timing_node_tasks", "timing_model_update", "timing_finalization"):
         assert (result[name]["peak_resident_bytes"] > 0).all()
+    stages = result["stage_memory"]
+    assert (stages.n_tasks[["setup", "residual update"]] == N_TASKS).all()
+    measured = stages.peak_resident_bytes.dropna()
+    assert len(measured) == len(stages) - 1  # The sums are added in all of the graphs.
+    assert (measured > 0).all()
     assert result["timing_distributed_application"]["T_total"] > 0.0

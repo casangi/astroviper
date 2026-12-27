@@ -112,6 +112,22 @@ DIRECT_STAGE_IMPORTS = {
         "astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions",
     ): "the graph nodes of the PSFs of the regions",
     (
+        "distributed_applications/imaging/continuum_task_memory.py",
+        "astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions",
+    ): "the regions of an image and the size of their PSFs, for the memory of a run",
+    (
+        "distributed_applications/imaging/continuum_task_memory.py",
+        "astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_bytes",
+    ): "the memory of a deconvolver",
+    (
+        "distributed_applications/imaging/continuum_task_memory.py",
+        "astroviper.processing_functions.imaging.model_update.model_update_by_regions_bytes",
+    ): "the memory of a clean with a PSF for each region",
+    (
+        "distributed_applications/imaging/continuum_wide_field_cycles.py",
+        "astroviper.processing_functions.imaging.residual_update.chi_squared",
+    ): "the text of a warning of the last model update, for the record of the run",
+    (
         "distributed_applications/imaging/reports_generation/image_cube_single_field_report.py",
         "astroviper.processing_functions.imaging.imaging_conclude.restore",
     ): "the report's convolution of its figures with the clean beam",

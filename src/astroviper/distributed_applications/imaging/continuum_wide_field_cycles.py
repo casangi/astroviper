@@ -14,6 +14,7 @@ import shutil
 import time
 
 import numpy as np
+import pandas as pd
 import toolviper.utils.logger as logger
 import xarray as xr
 import zarr
@@ -78,6 +79,16 @@ _NODE_PARAMS = (
     "sky_components",
     "task_time_kill_switch_seconds",
 )
+# What the map tasks do not read of ``taylor_normalization_xds``. It can have more than 10 MB,
+# and each task gets a copy of the rest.
+_NOT_FOR_REGIONS = ("CHANNEL_BEAM", "FLAT_NOISE_MATRIX", "TAYLOR_NOISE_MOMENTS")
+_NOT_FOR_RESIDUAL_UPDATE = (
+    "FLAT_NOISE_MATRIX",
+    "PRIMARY_BEAM",
+    "TAYLOR_FIT_WEIGHT",
+    "TAYLOR_MOMENTS",
+    "TAYLOR_NOISE_MOMENTS",
+)
 
 
 def run_wide_field_imaging(ps_xdt, config, timing):
@@ -112,7 +123,13 @@ def run_wide_field_imaging(ps_xdt, config, timing):
     from astroviper.utils.data_partitioning import get_compute_resources
     from astroviper.utils.io.image_store import write_zarr_image_store
 
-    img_xds, image_channels, params = _prepare_run(ps_xdt, config, timing)
+    start = time.time()
+    compute_resources = get_compute_resources(
+        "dask", config["processing_function_threads"]
+    )
+    timing["T_get_compute_resources"] = time.time() - start
+    config = {**config, "compute_resources": compute_resources}
+    img_xds, image_channels, params, stage_memory = _prepare_run(ps_xdt, config, timing)
     # Without a density the weights of a block are made again from its data.
     params["caches_imaging_weights"] = (
         config["imaging_weights_params"].get("weighting", "natural") != "natural"
@@ -130,11 +147,6 @@ def run_wide_field_imaging(ps_xdt, config, timing):
     )
     params["image_store"] = image_store
     timing["T_write_empty_image"] = time.time() - start
-    start = time.time()
-    compute_resources = get_compute_resources(
-        "dask", config["processing_function_threads"]
-    )
-    timing["T_get_compute_resources"] = time.time() - start
     group_name = config["processing_set_data_group_name"]
     _warn_on_registered_imaging_weights(ps_xdt, group_name)
     try:
@@ -187,9 +199,12 @@ def run_wide_field_imaging(ps_xdt, config, timing):
         start = time.time()
         for name in (*BEAM_MODEL_CACHES, "imaging_weights"):
             remove_cache_group(image_store, name)
+        # Its list of all arrays was last written while they were there.
+        zarr.consolidate_metadata(image_store)
         timing["T_remove_in_place_weight_cache"] = time.time() - start
 
     start = time.time()
+    stage_memory["peak_resident_bytes"] = pd.Series(result.pop("peak_memory"))
     static_xds = result["static_xds"].assign_coords(empty_xds.coords)
     static_xds.attrs = {
         **empty_xds.attrs,
@@ -204,6 +219,7 @@ def run_wide_field_imaging(ps_xdt, config, timing):
         "image": image,
         **result,
         "timing_graphs": timing_graphs,
+        "stage_memory": stage_memory,
         "compute_resources": compute_resources,
         "input_validation": copy.deepcopy(static_xds.attrs["input_validation"]),
         "measurement_equation": copy.deepcopy(static_xds.attrs["measurement_equation"]),
@@ -213,7 +229,11 @@ def run_wide_field_imaging(ps_xdt, config, timing):
 
 def _prepare_run(ps_xdt, config, timing):
     """All that is known before the first write: the empty image with its channels, what of
-    the data belongs to each of them, and the parameters of the nodes."""
+    the data belongs to each of them, the parameters of the nodes, and the memory of each
+    stage."""
+    from astroviper.distributed_applications.imaging.continuum_task_memory import (
+        divide_continuum_work,
+    )
     from astroviper.distributed_applications.imaging.driver_steps import (
         check_task_inputs,
         get_data_group_of_tasks,
@@ -309,10 +329,13 @@ def _prepare_run(ps_xdt, config, timing):
             None if restoring_beam is None else [float(x) for x in restoring_beam]
         ),
         "sky_components_frequency": requested,
-        "n_planes_at_once": None,
         "input_checked": True,
     }
-    return img_xds, image_channels, params
+    config["cycle_control_params"] = params["cycle_control_params"]
+    division, stage_memory = divide_continuum_work(
+        ps_xdt, img_xds, image_channels, config
+    )
+    return img_xds, image_channels, params | division, stage_memory
 
 
 def _select_band(ps_xdt, frequency):
@@ -356,7 +379,8 @@ def run_wide_field_cycles(
     params : dict
         The parameters of all nodes. ``image_store`` is the empty image with the caches
         :data:`~astroviper.utils.io.continuum_cache.BEAM_MODEL_CACHES`. With
-        ``keep_weight_sums`` the result has the sums of the weights.
+        ``keep_weight_sums`` the record has the ``weight_sums_xds`` of
+        :func:`~astroviper.node_tasks.imaging.image_continuum_wide_field.continuum_wide_field_setup_append_node`.
     timing : dict
         The times of the application. Changed in place.
     timing_graphs : list of dict
@@ -368,18 +392,24 @@ def run_wide_field_cycles(
     Returns
     -------
     dict
-        The record of the run.
+        The record of the run. ``warnings`` has the texts that the nodes have logged on the
+        image as a whole.
     """
+    from astroviper.processing_functions.imaging.residual_update.chi_squared import (
+        warning_of_best_taylor_sky,
+    )
+
     image_store = params["image_store"]
     graph_options = {
         "reduce_mode": reduce_mode,
         "reduce_n_batch": reduce_n_batch,
         "monitor_resources_seconds": monitor_resources_seconds,
     }
+    records = {"timing": timing, "timing_graphs": timing_graphs, "peak_memory": {}}
     of_sums = {name: params[name] for name in ("imager", "gridder")}
     setup = _compute_graph(
         "setup",
-        "setup",
+        ("setup", "images of the setup"),
         _tasks(image_channels, params.get("n_setup_tasks", 1)),
         node_tasks.imaging.continuum_wide_field_setup_node,
         params,
@@ -388,38 +418,55 @@ def run_wide_field_cycles(
         node_tasks.imaging.continuum_wide_field_setup_append_node,
         params,
         graph_options,
-        timing,
-        timing_graphs,
+        records,
     )
     static_xds, setup_products = setup["static_xds"], setup["setup_products"]
+    taylor_normalization_xds = setup_products["taylor_normalization_xds"]
     if "regions_xds" in setup_products:
         regions = range(setup_products["regions_xds"].sizes["region"])
+        n_tasks = min(params.get("n_region_tasks", 1), len(regions))
         region_params = {
+            "static_xds": static_xds[["l", "m"]],
+            "setup_products": {
+                "regions_xds": setup_products["regions_xds"],
+                "taylor_normalization_xds": taylor_normalization_xds.drop_vars(
+                    _NOT_FOR_REGIONS
+                ),
+            },
+            "image_store": image_store,
+            "processing_set_data_group_name": params["processing_set_data_group_name"],
+            "processing_function_threads": params["processing_function_threads"],
+            "fft_backend": params["fft_backend"],
+            "kernels": params["kernels"],
+        }
+        append_params = {
             **params,
             "static_xds": static_xds,
             "setup_products": setup_products,
         }
         static_xds = _compute_graph(
             "point spread functions of the regions",
-            "setup",
+            ("point spread functions of the regions", None),
             [
                 {"regions": [int(region) for region in task]}
-                for task in np.array_split(regions, params.get("n_region_tasks", 1))
+                for task in np.array_split(regions, n_tasks)
             ],
             node_tasks.imaging.taylor_region_functions_node,
             region_params,
             node_tasks.imaging.gather_region_records,
             {},
             node_tasks.imaging.continuum_wide_field_regions_append_node,
-            region_params,
+            append_params,
             graph_options,
-            timing,
-            timing_graphs,
+            records,
         )["static_xds"]
 
     tasks = _tasks(image_channels, params.get("n_residual_update_tasks", 1))
-    # The map tasks do not read the regions.
-    of_band = {"taylor_normalization_xds": setup_products["taylor_normalization_xds"]}
+    of_band = {
+        "taylor_normalization_xds": taylor_normalization_xds.drop_vars(
+            _NOT_FOR_RESIDUAL_UPDATE
+        )
+    }
     number, n_cycles, last_result, fit = 0, 0, None, []
     while True:
         sky_xds = None if last_result is None else last_result["sky_xds"]
@@ -435,7 +482,7 @@ def run_wide_field_cycles(
         }
         last_result = _compute_graph(
             f"residual update {number + 1}",
-            "imaging_cycle",
+            ("residual update", "model update"),
             tasks,
             node_tasks.imaging.residual_update_continuum_wide_field_node,
             residual_params,
@@ -444,8 +491,8 @@ def run_wide_field_cycles(
             node_tasks.imaging.continuum_wide_field_append_node,
             model_params,
             graph_options,
-            timing,
-            timing_graphs,
+            records,
+            stage_kind="imaging_cycle",
         )
         fit.append((n_cycles, last_result["chi_squared"], last_result["n_valid"]))
         for cache_name, name in (
@@ -481,6 +528,7 @@ def run_wide_field_cycles(
             timing_key="timing_finalization",
         )
     )
+    _record_peak(records["peak_memory"], "conclusion", final["timing_finalization"])
     after, chi_squared, n_valid = zip(*fit, strict=True)
     dims = ("residual_update", "image_channel")
     image_frequency = np.asarray(params["image_params"]["frequency_coords"])
@@ -495,12 +543,22 @@ def run_wide_field_cycles(
             "timing_model_update",
         )
     }
+    if "weight_sums_xds" in setup:
+        record["weight_sums_xds"] = setup["weight_sums_xds"]
+    of_best_sky = warning_of_best_taylor_sky(
+        last_result["model_history"]["best_models"]
+    )
     return record | {
+        "warnings": [
+            *final["static_xds"].attrs["taylor_terms"]["warnings"],
+            *([] if of_best_sky is None else [of_best_sky]),
+        ],
         "static_xds": final["static_xds"],
         "deconvolution": last_result["imaging_dict"],
         "n_cycles": n_cycles,
         "timing_finalization": final["timing_finalization"],
-        "taylor_normalization_xds": setup_products["taylor_normalization_xds"],
+        "peak_memory": records["peak_memory"],
+        "taylor_normalization_xds": taylor_normalization_xds,
         "chi_squared_xds": xr.Dataset(
             {
                 "CHI_SQUARED": (dims, np.array(chi_squared)),
@@ -516,7 +574,7 @@ def run_wide_field_cycles(
 
 def _compute_graph(
     stage,
-    stage_kind,
+    memory_stages,
     tasks,
     map_node,
     map_params,
@@ -525,11 +583,14 @@ def _compute_graph(
     append_node,
     append_params,
     graph_options,
-    timing,
-    timing_graphs,
+    records,
+    stage_kind="setup",
 ):
-    """Compute one graph and record its times. ``tasks`` has the parameters that differ from
-    one map task to the next. ``timing`` and ``timing_graphs`` are changed in place."""
+    """Compute one graph and record its times and its memory.
+
+    ``tasks`` has the parameters that differ from one map task to the next, and
+    ``memory_stages`` the names of the stages of the map nodes and of the append node.
+    ``records`` is changed in place."""
     result, seconds = compute_continuum_graph(
         ps_xdt=None,
         map_node=map_node,
@@ -544,11 +605,23 @@ def _compute_graph(
         task_priorities=None,
         **graph_options,
     )
-    accumulate_graph_timings(timing, seconds)
-    timing_graphs.append(
+    accumulate_graph_timings(records["timing"], seconds)
+    records["timing_graphs"].append(
         graph_timing_record(stage, result, seconds, stage_kind=stage_kind)
     )
+    of_maps, of_append = memory_stages
+    _record_peak(records["peak_memory"], of_maps, result["timing_node_tasks"])
+    for name in ("timing_append_node", "timing_model_update"):
+        _record_peak(records["peak_memory"], of_append, result.get(name))
     return result
+
+
+def _record_peak(peak_memory, stage, timing_df):
+    """Record the largest resident memory of the processes that ran a stage. It is the largest
+    since their start, so a stage has at least that of the stages before it."""
+    if timing_df is not None:
+        peak = int(timing_df["peak_resident_bytes"].max())
+        peak_memory[stage] = max(peak, peak_memory.get(stage, 0))
 
 
 def _tasks(image_channels, n_tasks):

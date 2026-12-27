@@ -12,7 +12,7 @@ _GIB = 1024**3
 # The start of the graphics card with its kernels, once in a process: measured up to 500 MB
 # when the kernels are compiled for the first time, and 190 to 290 MB later. The bytes of the
 # kernels do not have it.
-_CARD_START_BYTES = int(0.5 * _GIB)
+CARD_START_BYTES = int(0.5 * _GIB)
 # The visibilities of a task with beam models over their size in the store: the arrays of all
 # its channels and the chunks that they are read from, and the work copies of the one channel
 # that it images at a time. Measured with one to eight channels, for one field and a mosaic,
@@ -62,7 +62,7 @@ def memory_beside_images(ps_xdt, img_xds, config, mode):
         from astroviper._kernels import parse_kernels
 
         if "gpu" in parse_kernels(kernels).selection.values():
-            beside_images["start of the graphics card"] = (0, _CARD_START_BYTES)
+            beside_images["start of the graphics card"] = (0, CARD_START_BYTES)
     if _has_model_updates(config["cycle_control_params"]):
         of_deconvolver = _model_update_bytes(img_xds, config, of_regions)
         if config["beam_models"] is not None:
@@ -123,7 +123,7 @@ def _model_update_bytes(img_xds, config, of_regions):
             shape,
             dtype,
             controls,
-            mask_box=_mask_box(config["clean_mask"]),
+            mask_box=mask_box(config["clean_mask"]),
             processing_function_threads=config["processing_function_threads"],
             kernels=config["kernels"],
         )
@@ -156,7 +156,7 @@ def _image_dtype(config):
     return np.float32 if config["single_precision_image"] else np.float64
 
 
-def _mask_box(clean_mask):
+def mask_box(clean_mask):
     """Rows and columns of the smallest box around the pixels of a clean mask."""
     if clean_mask is None:
         return None

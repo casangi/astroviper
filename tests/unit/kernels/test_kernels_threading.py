@@ -79,6 +79,17 @@ CHAIN = {
     (f"{DA}/imaging/task_memory.py", "wide_field_bytes"): _dict("config"),
     (f"{DA}/imaging/task_memory.py", "_beam_bytes"): _dict("config"),
     (f"{DA}/imaging/task_memory.py", "_region_bytes"): _dict("config"),
+    (f"{DA}/imaging/continuum_task_memory.py", "_process_bytes"): _dict("config"),
+    (
+        f"{DA}/imaging/continuum_task_memory.py",
+        "divide_continuum_work",
+    ): _dict("config"),
+    (
+        f"{DA}/imaging/continuum_task_memory.py",
+        "continuum_stage_bytes",
+    ): _dict("config"),
+    (f"{DA}/imaging/continuum_task_memory.py", "_gridding_bytes"): _dict("config"),
+    (f"{DA}/imaging/continuum_task_memory.py", "_model_update_bytes"): _dict("config"),
     (
         f"{DA}/imaging/image_continuum_single_field.py",
         "image_continuum_single_field",
@@ -88,6 +99,10 @@ CHAIN = {
         f"{DA}/imaging/continuum_wide_field_cycles.py",
         "run_wide_field_imaging",
     ): _dict("config", "params"),
+    (
+        f"{DA}/imaging/continuum_wide_field_cycles.py",
+        "_prepare_run",
+    ): _dict("config"),
     (
         f"{DA}/imaging/continuum_wide_field_cycles.py",
         "run_wide_field_cycles",
@@ -919,11 +934,6 @@ ROOTS = {
                 "add_uv_sampling_grid_continuum_single_field",
             ),
         )
-    ),
-    # Nothing calls it yet.
-    (
-        f"{IM}/model_update/model_update_by_regions_bytes.py",
-        "clean_terms_by_regions_bytes",
     ),
 }
 

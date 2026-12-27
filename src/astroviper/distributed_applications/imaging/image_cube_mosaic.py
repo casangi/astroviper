@@ -751,7 +751,9 @@ def image_cube_mosaic(
         cycles going. Continuum imaging makes the mask from Taylor term zero
         and applies it to every term. With ``beam_models`` it makes a mask of
         each term in Q, U and V, whose mean over the band can be 0, and takes
-        them together. *Differs from CASA*: the clean beam and
+        them together. In I a source whose mean over the band is 0 is never in
+        the mask: give a ``clean_mask`` for it.
+        *Differs from CASA*: the clean beam and
         the largest PSF sidelobe are those of each plane, not of the whole
         cube; a plane stops updating on its own, from its own
         ``threshold_per_cycle``, not with its channel or the peak of the cube;

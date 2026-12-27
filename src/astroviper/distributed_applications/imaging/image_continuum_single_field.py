@@ -2358,6 +2358,16 @@ def image_continuum_single_field(
     twice the image size): ``exact_psf_subtraction=True`` raises
     ``ValueError`` before anything is written.
 
+    With ``beam_models`` (MVC only) the sky model is seen through the beams of
+    the antennas, in every channel of the data. Give them where the beams
+    change over the band or over the time, for Stokes Q, U and V away from the
+    pointing centre, for antennas of different sizes, and for spectral indices
+    far out in the beam. The Taylor terms are then those of the sky without the
+    beams. A setup before the imaging cycles makes the point spread function,
+    that of each region (``psf_region_size``) and the primary beam from the
+    weights of the data. Between two graphs no image stays in the memory: the
+    tasks keep what they need later in ``image_store``.
+
     Parameters
     ----------
     ps_store : str
@@ -2595,6 +2605,11 @@ def image_continuum_single_field(
     n_mapping_parallelism : dict, optional
         Mapping parallelism as ``{"frequency": count}``. ``count=None`` or a
         missing dictionary auto-determines the number of frequency chunks.
+        With ``beam_models`` a chunk is one image channel or more. There are then
+        as many chunks as the memory of the workers allows, at most one for each
+        Dask thread, and a run that does not fit into a worker is refused before
+        anything is written (see Notes). With a ``count`` it starts, and the
+        same message is a warning.
     overwrite : bool
         Allow replacement of the output image store.
     vizualize_graph : bool
@@ -3175,7 +3190,9 @@ def image_continuum_single_field(
         cycles going. Continuum imaging makes the mask from Taylor term zero
         and applies it to every term. With ``beam_models`` it makes a mask of
         each term in Q, U and V, whose mean over the band can be 0, and takes
-        them together. *Differs from CASA*: the clean beam and
+        them together. In I a source whose mean over the band is 0 is never in
+        the mask: give a ``clean_mask`` for it.
+        *Differs from CASA*: the clean beam and
         the largest PSF sidelobe are those of each plane, not of the whole
         cube; a plane stops updating on its own, from its own
         ``threshold_per_cycle``, not with its channel or the peak of the cube;
@@ -3393,6 +3410,236 @@ def image_continuum_single_field(
         Runtime checks on newly created data always remain active. For graph nodes
         using an input_params dictionary, its input_checked entry also carries this
         flag. Set it only for an unchanged configuration in the same imaging mode.
+    beam_models : list of str, dict or xarray.Dataset, or None, optional
+        Beams of the antennas, as ``simulate_processing_set`` takes them
+        (:mod:`~astroviper.processing_functions.antenna_beams.beam_models`): analytic
+        dicts, beam polynomial datasets and aperture (Zernike) models, which have a full
+        Jones matrix. An aperture model can be given as its path, too: ``<name>.arm.zarr``
+        for the default model of a store, or ``<name>.arm.zarr/<model>``. Give paths where
+        you can: a dataset goes to every task through the graph, and a path is opened there.
+        ``None`` (default): no beam enters the prediction of the visibilities, and the
+        primary beam is that of ``image_params``.
+        With beam models every pixel of the sky model is a point source. Its visibilities
+        are the exact sum, in each channel of the data with its own beams and with the flux
+        that the Taylor terms have there: through the Jones matrices of the two antennas,
+        each with its own pointing and parallactic angle, with the ``w`` term. The gridder
+        makes only the images. So the residual is zero where the sky model is right, also
+        with beams that change with the frequency, are different, turn on the sky or mix
+        the polarizations, and the Taylor terms are those of the sky, without the beams.
+        The channels of the data are put together to image channels: at least four for each
+        Taylor term, and none wider than 6.5 per cent of its frequency
+        (:func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.make_frequency_groups`).
+        A model update can change the sky model too much, most of all where the emission is
+        extended. Of such a change only the best part stays
+        (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_taylor_model_step`).
+        If the residual visibilities grow all the same, in two model updates one after the
+        other, the image gets the sky model back that fits the data best. It goes on with
+        one level of the cleaning if it had two (``refinement_fraction``), else it stops. A
+        run that ends without reaching its ``threshold``, for example by ``max_cycles``, has
+        the best one, too
+        (:func:`~astroviper.processing_functions.imaging.residual_update.chi_squared.return_to_best_taylor_sky`).
+        ``PRIMARY_BEAM`` is the effective primary beam of the whole band, one for all
+        Stokes planes and Taylor terms
+        (:mod:`~astroviper.processing_functions.imaging.normalization.taylor_normalization`).
+        The sky model and the apparent restored terms are the terms of the sky times this
+        beam, and the primary beam corrected ones are those of the sky.
+        ``N_TAYLOR_TERMS``, which is always written, has the number of terms that the data
+        measure at each pixel; a term above it is NaN in the restored images. Q and U refer
+        to north at each pixel. During the imaging cycles they refer to the axis ``m`` of
+        the image, which is north at its centre: so do the thresholds, the automatic masks
+        and the record of the cycles in these two planes. The attributes
+        ``measurement_equation`` and ``taylor_terms`` of the image tell what the images are,
+        how far the beams were used, and what was assumed.
+        The visibilities must be corrected for the parallactic angle of each antenna at the
+        phase centre, which must be one, at the centre of the image. A sample counts as
+        flagged if in one correlation its weight is not positive or its visibility not
+        finite, if its ``uvw`` is not finite, or if it is beyond the uv grid because the
+        cells of the image are too large. A gridder without the ``w`` term is refused if
+        ``|w| (1 - n)`` is above 0.16 turns at the farthest pixel that the sky model can use.
+        The time of the sum is proportional to the visibilities times the pixels of the sky
+        model that are not zero, about 2e7 of these products in a second for one thread of
+        the reference (``vis`` of ``kernels``): give a ``threshold`` of some times the
+        noise, or a mask.
+        ``mvc_model_update_approximation``, ``weight_memory_mode``,
+        ``visibility_memory_mode``, ``wideband_primary_beam_memory_mode``,
+        ``cache_directory``, ``clear_cache`` and ``cycle_acceleration`` must have their
+        default values, and ``image_params`` no key of a round primary beam: these belong to
+        the imagers without beam models. What the nodes keep between two graphs lies in
+        ``image_store`` and is removed at the end, also after an error.
+    beam_model_map : dict of int, sequence of int, or None, optional
+        Number in ``beam_models`` of the beam model of each antenna:
+        ``{antenna name: number}``, or a list in the order of the antennas of the data.
+        The names are those of ``antenna_xds``; XRADIO calls the antennas of a
+        Measurement Set v2 ``<antenna>_<station>``. A dict serves Measurement Sets with
+        different antennas, and may have more antennas than the data; a list needs the
+        same antennas in all of them.
+        ``None`` (default): all antennas have the one model of ``beam_models``.
+    beam_params : dict or None, optional
+        Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
+        of the elements of the 4x4 Mueller matrix of a baseline to apply, the others
+        being zero (default all 16; it needs 0, 5, 10 and 15, or 0 and 15 for an
+        image from two correlations); ``frequency_interpolation``, how an aperture
+        model is taken between its frequencies: ``"linear"`` (default) or
+        ``"nearest"``; and ``beyond_valid_radius``, the beam of an aperture model
+        beyond its valid radius: ``"extrapolate"`` (default), the far field of the
+        fitted aperture field, with sidelobes at the right places, but not measured
+        there (the attribute ``measurement_equation`` of the image tells how far it
+        was used), or ``"zero"``, the default of ``simulate_processing_set``. Analytic
+        models and beam polynomials always end at their own radius.
+        Where a beam model ends inside the image above about 2 per cent of its power,
+        the spectrum of a source is not reliable.
+    visibility_prediction_params : dict or None, optional
+        How the visibilities of the sky model are predicted with ``beam_models``:
+        ``{"predict": "dft"}`` or ``None`` (default), the exact sum over all pixels of the
+        sky model that are not zero. A continuum image has no other way.
+    pointing : {"pointing_table", "phase_center"}, optional
+        Where the antennas point, with ``beam_models``. ``"pointing_table"`` (default):
+        each antenna points where the pointing table of the data (``pointing_xds``)
+        tells, interpolated to the times of the visibilities; data without a pointing
+        table are refused. Where the samples of an antenna are missing for more than an
+        integration, its direction is not known, and its data get no weight: a warning
+        names the antennas and the part of the weight, and more than half of it is an
+        error. ``"phase_center"``: every antenna points at the phase centre.
+    parallactic_angle_site : {"antenna", "array"} or None, optional
+        Place whose vertical is the azimuth axis of the antennas, for their
+        parallactic angles and elevations: ``"antenna"``, each antenna stands on
+        its own horizon, or ``"array"``, all mounts are parallel to the vertical at
+        the reference position of the array, so that all antennas have one
+        parallactic angle.  ``None`` (default) is ``"array"`` for the VLA and the
+        ATCA, which are built so, and ``"antenna"`` for all other telescopes.  The
+        axis of an equatorial mount is that of the Earth.
+    data_effects : list of str or None, optional
+        Effects of measured data that the prediction of the visibilities has with
+        ``beam_models``. ``None`` (default): none, which is right for the data of
+        ``simulate_processing_set`` without its ``data_effects``. Measured data need
+        ``"aberration"`` and ``"integration_time"``, those of antennas that move while they
+        observe also ``"beam_motion"``, averaged channels ``"channel_width"``, and data of the
+        VLA after its pipeline, those of VLASS too, ``"hanning_smoothing"``. A list of these
+        names:
+
+        - ``"aberration"``: the array moves with the Earth and sees the sources in other
+          directions. This changes their distances from the phase centre, and from the axis
+          of a beam, by up to 1e-4, with another factor at each time and in each direction.
+          Without it a source 18 arcmin from the phase centre is up to 0.1 arcsec from its
+          place, and an image of two epochs with a beam of 2.5 arcsec keeps 4e-3 of a source
+          at the half power point of the antennas in its residual. The ``uvw`` in data of
+          the VLA and of ALMA do not have this scale. They get it in memory, for each
+          integration, before anything else uses them; the stored data stay as they are.
+          Data whose baselines have this scale already are refused if it differs from 1 by
+          more than 1e-5: these are then longer or shorter than the distances between the
+          antennas. The observer of the frequencies must be known: those that the array has
+          measured (``TOPO``), or converted ones (``BARY``, ``lsrk``, ``lsrd``), which have a
+          part of the effect already. Other observers are refused. The gridder has the first
+          order only, which leaves 0.28 mas at 18 arcmin in the images of the cycles, and
+          nothing in the sky model.
+        - ``"channel_width"``: a visibility is the mean over its channel. Only for channels
+          that are means over their width, for example averaged ones. Channels of the VLA and
+          of ALMA that nobody averaged, also not the correlator, have no such loss, or that of
+          ``"hanning_smoothing"``. On long baselines the mean makes a source weaker, the more
+          the farther it is from the phase centre: a mean over 2 MHz at 3 GHz takes 3e-3 of a
+          source at the half power point in the B configuration of the VLA, and 1.3e-2 at 14
+          arcmin. An average of ``n`` channels without a taper loses ``1 - 1 / n^2`` of this.
+          Smoothed channels that were averaged afterwards need this name, too (``mstransform``
+          with ``chanbin`` after the pipeline). Of their loss about 55 % is left with 2
+          channels, a quarter with 4 and 7 % with 8, because the smoothing before the mean is
+          left out. It needs the attribute ``channel_width`` of ``frequency``.
+        - ``"hanning_smoothing"``: a visibility has 1/4, 1/2 and 1/4 of those of three
+          neighbouring channels. The pipeline of the VLA smooths continuum windows in this
+          way, and line windows with a possible maser line, but none at all if the correlator
+          averaged the channels of one science window. Raw data of the VLA do not need it. The
+          correlator of ALMA smooths, too: its wide windows (TDM) are not averaged after this,
+          the others mostly are, by two or more channels. A source loses six times as much as
+          in a mean over the same width: with 2 MHz at 3 GHz 1.8e-2 at the half power point in
+          the B configuration, and 7e-2 at 14 arcmin. Nothing is left of it on baselines where
+          its delay is longer than half of the inverse of the width: the correlator does not
+          measure this. CASA flags the first and the last channel of a window, and both
+          neighbours of a flagged channel, so every channel that is left has this response. It
+          needs the attribute ``channel_width`` of ``frequency``, which the smoothing leaves as
+          it is, and cannot come with ``"channel_width"``. The noise of such channels is
+          correlated by 2/3 with that of the next one. ``hanningsmooth`` multiplies the weights
+          by 2.7, and ``statwt`` finds the same factor afterwards. This is right for one
+          channel, but 2.7 times too large for an image of many channels, and the noise that a
+          report takes from them is 1.6 times too small.
+        - ``"integration_time"``: a visibility is the mean over its integration, in which
+          the Earth turns the baselines. In 0.45 s a source at 14 arcmin loses 1.3e-5 in the
+          same data, and 4e-4 on their longest baseline; the loss grows with the square of
+          the time. It needs the attribute ``integration_time`` of ``time``. If the data have
+          ``EFFECTIVE_INTEGRATION_TIME``, the length of each integration is the median of this
+          over its samples without a flag, also for ``"beam_motion"``.
+        - ``"beam_motion"``: the antennas move over the sky while they observe, as in the
+          scans of VLASS: 1.5 arcmin in an integration change a source at the half power
+          point by 1.5e-3. The motion comes from the pointing table, at the neighbouring
+          integrations of the same Measurement Set. It is not for antennas that go from one
+          pointing to the next between two integrations: with a gap in the times they do not
+          move, and without one the motion would be wrong.
+
+        The noise tells whether channels were smoothed, whoever did it: it is correlated by 2/3
+        with that of the next channel and by 1/6 with that of the one after it, in raw channels
+        not at all. In ``SPECTRAL_WINDOW`` of a Measurement Set ``OFFLINE_HANNING_SMOOTH`` is
+        True if the pipeline smoothed (without this column see ``hanningsmooth`` in ``HISTORY``),
+        ``SDM_NUM_BIN`` is above 1 if the correlator averaged, and ``SDM_WINDOW_FUNCTION`` is
+        ``HANNING`` if it smoothed. A processing set has none of these.
+
+        The names hold for all Measurement Sets of the processing set: image windows that were
+        smoothed and windows that were not apart from each other.
+
+        The width of the channels is one number for each Measurement Set: different ones
+        (``EFFECTIVE_CHANNEL_WIDTH``) are not covered. The change of the beams within a
+        channel and an integration is that of a mean antenna for each beam model, or for each
+        size of the dishes with more than four models. In a scan of 1.5 arcmin in an
+        integration, pointing errors of 20 arcsec then leave 1e-5 of a source in the residual.
+        The PSF of a field and the primary beam do not have these means, because the cycles
+        correct it.
+
+        Such errors of the prediction, about 1e-5 of the brightest source, are a limit for
+        ``threshold``: below it the model updates clean them, which takes several times as
+        long and puts false sources into the sky model. ``sky_components`` leave the same
+        errors.
+
+        Not corrected are:
+
+        - a delay that is longer than half of the inverse of the width of a channel, if this
+          is one of the correlator (2 MHz and 11 km: from 23 arcmin on). The data have nothing
+          of the source on this baseline; the prediction has it, except with
+          ``"hanning_smoothing"``;
+        - the axes of the baselines in the data. They were turned against those of the
+          prediction by up to 3 arcsec in data of ALMA, and by less than 1 arcsec in data of
+          the VLA: this moves a source by up to 1.3e-5 of its distance from the phase centre;
+        - a phase centre that was moved after the observation: the means are those about the
+          old one, and baselines without the scale leave 1e-4 of the move;
+        - with converted frequencies the coefficients of an aperture model, which are those at
+          the converted frequency, not at the measured one: up to 3e-5 of the power beam for
+          the models of the VLA, and 1.7e-4 for that of MeerKAT at 1.4 GHz;
+        - the change of these coefficients within a channel. Where a channel of 2 MHz holds a
+          frequency of the model, it leaves up to 8e-5 of a source for the VLA in the S band
+          and 2e-4 for the VLA and MeerKAT in the L band, elsewhere less than 1e-6;
+        - the turn of the antennas about their axes: in a scan 8e-6 of a source for 1.5 arcmin
+          in an integration and a beam with asymmetric terms of 5 %, and 4e-5 at 1 degree from
+          the zenith. In a field that they follow it grows with the square of the time: for
+          the VLA at 3 GHz with 3 s and 11 km 7e-7 at 23 degrees from the zenith and 2e-5 at
+          1 degree; with 100 s, 370 m and very asymmetric beams 1e-4 and 5e-3;
+        - the bending of the light by the Sun, up to 2.5e-7 of a distance farther than 23
+          degrees from the Sun and 1.3e-6 at 10 degrees, and refraction.
+
+        The node task calls
+        :func:`~astroviper.processing_functions.visibility_prediction.data_effects.add_data_effects`
+        for this; a processing function needs data after this call. The attribute
+        ``measurement_equation`` of the image names the effects.
+    sky_components : list of dict or None, optional
+        Known sources that are subtracted from the data once, before the imaging; the
+        images do not hold them. It is for strong sources outside of the image: the sky
+        model has only the pixels of the image, and the sidelobes of such a source would
+        stop the cycles. Needs ``beam_models``, through which the sources are seen as in
+        the prediction. The components are those of ``simulate_processing_set``
+        (:mod:`~astroviper.processing_functions.simulation.sky_components`), in the frame
+        of the image. ``flux`` is the true flux density in Jy, not that behind the
+        primary beam: a scalar for a source without polarization, or the four
+        correlations of the data, ``[I + V, Q + iU, Q - iU, I - V]`` for circular feeds and
+        ``[I + Q, U + iV, U - iV, I - Q]`` for linear ones. ``stokes`` takes its place
+        with the Stokes parameters, ``[I, Q, U, V]``. Their axis of the frequency is that
+        of the image channels, for a continuum image that of the ``frequency_coords`` given
+        to the application, or has length 1; an axis of the time must have length 1.
+        ``None`` (default): nothing is subtracted.
 
     Notes
     -----
@@ -3401,8 +3648,9 @@ def image_continuum_single_field(
     ``image_params["reference_frequency"]``, one frequency in Hz shared by all
     frequency chunks. Both are required. ``image_params["frequency_coords"]``
     defines the image channel centres; selected Processing Set channels are
-    assigned to them by the shared nearest-channel rule. These parameters are
-    checked before anything is written.
+    assigned to them by the shared nearest-channel rule. With ``beam_models``
+    it gives only the band. These parameters are checked before anything is
+    written.
 
     The continuum Högbom adapter uses float32 for its temporary model-update
     arrays, independently of the gridding/image precision setting.
@@ -3410,8 +3658,26 @@ def image_continuum_single_field(
     XRADIO may normalize the output suffix to ``.img.zarr``. All subsequent
     allocation, cache access, and output use the path returned by its writer.
 
-    Continuum primary beams are selected once from antenna metadata before
-    frequency partitioning. ``image_params["primary_beam_model"]`` accepts
+    **Memory with** ``beam_models``. Before anything is written, the memory of
+    each stage is estimated, and the work is divided so that it fits into the
+    workers: fewer tasks at a time, a residual update that takes the data of an
+    image channel in several blocks, and a model update that cleans fewer
+    Stokes planes at once. A task of the residual update needs, in single
+    precision and with ``"anti_alias"``, 4 bytes for each pixel, Stokes plane
+    and Taylor term, 20 bytes for each pixel and correlation, and 43 bytes for
+    each visibility of a block. For three epochs of VLASS, 7200 x 7200 pixels,
+    I, Q, U and V and two terms these are 9.5 GB with all data of an image
+    channel in one block. The other stages need less than 5 GB: the setup, the
+    model update and the images at the end. Not counted is the list of the
+    pixels of the sky model, up to 50 bytes for each pixel, Stokes plane and
+    term. With ``weighting_scope="global"`` the process of the application
+    holds a density of the weights for each image channel while a graph makes
+    the weights, 8 bytes for each pixel. The estimate counts it if the tasks
+    run in this process.
+
+    Without ``beam_models`` continuum primary beams are selected once from
+    antenna metadata before frequency partitioning.
+    ``image_params["primary_beam_model"]`` accepts
     ``"airy"`` (default), the obscured Airy disk that cube imaging uses, or
     ``"casa_airy"``, the beam of ``tclean``, for comparisons with CASA. The
     dish and blockage diameters are those of the antennas
@@ -3438,7 +3704,10 @@ def image_continuum_single_field(
             Accumulated deconvolution and final residual statistics.
         ``cycle_control_state``, ``stopcode``, ``stopdesc`` and
         ``residual_converged``
-            Final cycle control state and convergence result.
+            Final cycle control state and convergence result. With
+            ``beam_models`` ``residual_statistics`` has the ``stop_code`` and
+            the ``stop_description`` of each Stokes plane, and ``stopdesc``
+            sums them up.
         ``timing_node_tasks``, ``timing_model_update``, ``timing_psf_fit``,
         ``timing_restore``, ``timing_graphs`` and
         ``timing_distributed_application``
@@ -3448,6 +3717,41 @@ def image_continuum_single_field(
         ``compute_resources``
             What the graphs ran on, see
             :func:`astroviper.utils.data_partitioning.get_compute_resources`.
+
+        With ``beam_models`` ``image`` is opened from ``image_store`` (``None`` with
+        FITS output). There is no ``model_xds``, ``model_uv_xds``,
+        ``residual_converged``, ``timing_psf_fit`` or ``timing_restore``, but:
+
+        ``measurement_equation``
+            What the imaging assumed and how far it used the beam models. Also an
+            attribute of the image.
+        ``taylor_terms``
+            What the Taylor terms of each image are: the reference frequency, the
+            variable, the image channels with their mean frequencies, the noise of
+            the terms, where a term is left out, the regions, and up to which
+            rotation measure the terms describe Q and U. Also an attribute of the
+            image.
+        ``taylor_normalization_xds``
+            Primary beam, noise and the weight of each image channel, on a raster
+            over the image, from
+            :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`.
+        ``chi_squared_xds``
+            ``CHI_SQUARED``, the sum of ``WEIGHT`` times the squared residual
+            visibilities, and ``N_VALID``, their number, for each residual update
+            and image channel. ``n_model_updates`` counts the model updates before
+            it. Noise alone gives 2 ``N_VALID``, if the weights are 1 / sigma^2.
+        ``stage_memory``
+            A table with a row for each stage: the number of its tasks, the most
+            that a worker has at a time, the ``estimated_bytes`` of a worker process
+            with them, and ``peak_resident_bytes``, measured. The last one is the
+            largest since the process has started, so it is never below that of an
+            earlier stage.
+        ``timing_finalization``
+            The times of the last node, which restores and writes the images.
+        ``warnings``
+            The texts of the warnings that concern the whole image: Taylor terms that
+            are left out where the beam models end, and imaging cycles that end with
+            an earlier sky model.
     """
     from astroviper.processing_functions.imaging.config_check import (
         CONTINUUM_SINGLE_FIELD,

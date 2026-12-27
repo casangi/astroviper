@@ -1,0 +1,332 @@
+"""The memory of the stages of a continuum image with beam models: against measured peaks, and
+how the work is divided with it."""
+
+import numpy as np
+import pytest
+import xarray as xr
+
+from astroviper.distributed_applications.imaging import continuum_task_memory
+from astroviper.distributed_applications.imaging.continuum_task_memory import (
+    continuum_stage_bytes,
+    divide_continuum_work,
+)
+
+GIB = 1024**3
+MB = 10**6
+GB = 10**9
+REGIONS = "point spread functions of the regions"
+STAGES = (
+    "setup",
+    "images of the setup",
+    REGIONS,
+    "residual update",
+    "model update",
+    "conclusion",
+)
+# A process of these runs before the image, and the number that the module has for it.
+PROCESS = 296 * MB
+OF_PROCESS = int(0.3 * GIB)
+
+
+def image(n_pixels, stokes="IQUV", width=38):
+    """``width`` arcmin in each direction."""
+    axis = (np.arange(n_pixels) - n_pixels // 2) * np.pi / 180 * width / 60 / n_pixels
+    return xr.Dataset(coords={"l": -axis, "m": axis, "polarization": list(stokes)})
+
+
+def config(n_terms=2, has_regions=True, **options):
+    """The parameters of a run with the default automatic mask, in a Dask cluster."""
+    return {
+        "image_params": {"n_taylor_terms": n_terms, "fft_padding": 1.2},
+        "gridder": "anti_alias",
+        "deconvolver": "mtmfs",
+        "cycle_control_params": {"psf_region_size": 1.532e-3 if has_regions else None},
+        "imaging_weights_params": {"weighting": "natural"},
+        "clean_mask_array": None,
+        "auto_mask_params": {},
+        "restore": True,
+        "restoration_output": "both",
+        "single_precision_image": True,
+        "processing_function_threads": 2,
+        "fft_backend": "scipy",
+        "kernels": None,
+        "thread_info": None,
+        "compute_resources": {"scheduler": "distributed"},
+        "n_mapping_parallelism": None,
+        "processing_set_data_group_name": "base",
+        **options,
+    }
+
+
+# The largest resident memory in MB above PROCESS of one task in each of STAGES, of runs of
+# image_continuum_single_field with few visibilities and the setting of Dask's workers
+# (MALLOC_TRIM_THRESHOLD_).
+PEAKS = [
+    (1024, "IQUV", {}, (43.9, 54.5, 36.2, 123.2, 116.9, 83.4)),
+    (2048, "IQUV", {}, (106.5, 182.9, 97.8, 475.0, 360.4, 326.7)),
+    (1024, "IQUV", {"n_terms": 3}, (44.0, 82.6, 45.5, 141.5, 143.9, 118.3)),
+    (2048, "IQUV", {"n_terms": 3}, (109.1, 183.8, 144.0, 543.5, 462.8, 462.3)),
+    (1024, "IQUV", {"has_regions": False}, (47.7, 59.4, None, 123.0, 129.7, 84.0)),
+    (2048, "IQUV", {"has_regions": False}, (139.3, 215.6, None, 474.7, 458.0, 326.7)),
+    (
+        1024,
+        "IQUV",
+        {"has_regions": False, "n_terms": 3},
+        (59.1, 103.3, None, 142.1, 166.8, 118.9),
+    ),
+    (
+        2048,
+        "IQUV",
+        {"has_regions": False, "n_terms": 3},
+        (176.0, 250.3, None, 543.8, 645.4, 462.3),
+    ),
+    (2048, "IV", {}, (103.5, 149.1, 96.2, 205.2, 207.1, 242.3)),
+    (
+        1024,
+        "IQUV",
+        {"single_precision_image": False},
+        (56.0, 80.7, 36.2, 239.6, 171.3, 159.4),
+    ),
+    (
+        1024,
+        "IQUV",
+        {"gridder": "direct_fourier_transform"},
+        (28.1, 49.7, 47.5, 69.7, 110.3, 80.1),
+    ),
+    (
+        2048,
+        "IQUV",
+        {"gridder": "direct_fourier_transform"},
+        (88.3, 179.0, 108.2, 271.0, 343.2, 323.2),
+    ),
+]
+
+
+@pytest.mark.parametrize("n_pixels, stokes, options, peaks", PEAKS)
+def test_the_estimates_are_upper_limits_near_the_peaks(
+    n_pixels, stokes, options, peaks
+):
+    img_xds = image(n_pixels, stokes)
+    estimates = continuum_stage_bytes(img_xds, config(**options), len(stokes))
+    for stage, peak in zip(STAGES, peaks, strict=True):
+        if peak is None:
+            assert stage not in estimates
+            continue
+        assert peak * MB <= estimates[stage], stage
+        assert OF_PROCESS + estimates[stage] <= 1.3 * (PROCESS + peak * MB), stage
+
+
+def measurement_set(n_time, n_baseline, n_channel):
+    """Without numbers in the memory: 52 bytes for a sample and 24 for a row. Its longest
+    baseline has 11 km, and it has the frequencies of VLASS."""
+    shape = (n_time, n_baseline, n_channel, 4)
+    dims = ("time", "baseline_id", "frequency", "polarization")
+
+    def nothing(dtype, shape=shape):
+        return np.broadcast_to(np.zeros((), dtype), shape)
+
+    roles = {
+        "correlated_data": "VISIBILITY",
+        "weight": "WEIGHT",
+        "flag": "FLAG",
+        "uvw": "UVW",
+    }
+    ms_xds = xr.Dataset(
+        {
+            "VISIBILITY": (dims, nothing("c8")),
+            "WEIGHT": (dims, nothing("f4")),
+            "FLAG": (dims, nothing(bool)),
+            "UVW": ((*dims[:2], "uvw_label"), nothing("f8", (*shape[:2], 3))),
+        },
+        coords={
+            "polarization": ["RR", "RL", "LR", "LL"],
+            "frequency": np.linspace(2e9, 4e9, n_channel, endpoint=False),
+        },
+        attrs={"data_groups": {"base": roles}},
+    )
+    position = [[0.0, 0.0, 0.0], [11e3, 0.0, 0.0], [0.0, 5e3, 0.0]]
+    antenna_xds = xr.Dataset(
+        {"ANTENNA_POSITION": (("antenna_name", "cartesian_pos_label"), position)}
+    )
+    return xr.DataTree.from_dict({"/": ms_xds, "antenna_xds": antenna_xds})
+
+
+def divided(workers, ps_xdt, img_xds, n_image_channel=16, **options):
+    """The division for some image channels, with the number of the data blocks of each, and
+    the table of the stages. ``workers`` has the threads of each one, and its memory in bytes
+    beside that of its process."""
+    n_channel = next(iter(ps_xdt.values())).sizes["frequency"] // n_image_channel
+    image_channels = [
+        {
+            "data_selection": {
+                name: {"frequency": slice(n_channel * j, n_channel * (j + 1))}
+                for name in ps_xdt
+            }
+        }
+        for j in range(n_image_channel)
+    ]
+    workers = [(n, (size + OF_PROCESS) / GIB) for n, size in workers]
+    thread_info = {
+        "n_threads": sum(n for n, _ in workers),
+        "memory_per_thread": min(size / n for n, size in workers),
+        "workers": workers,
+    }
+    settings = config(**{"thread_info": thread_info, **options})
+    division, stages = divide_continuum_work(ps_xdt, img_xds, image_channels, settings)
+    (n_blocks,) = {channel["n_data_blocks"] for channel in image_channels}
+    return division | {"n_data_blocks": n_blocks}, stages
+
+
+def test_three_epochs_of_vlass_fit_into_12_gb():
+    """One task at a time for 7200 x 7200 pixels in I, Q, U and V with two terms, and all data
+    of an image channel in one block."""
+    epoch = measurement_set(288, 351, 1024)
+    ps_xdt = {"first": epoch, "second": epoch, "third": epoch}
+    division, stages = divided([(1, 11.6 * GB)], ps_xdt, image(7200, width=72))
+    assert division["n_data_blocks"] == 1
+    assert (stages.n_tasks == 1).all() and (stages.estimated_bytes < 12 * GB).all()
+
+
+@pytest.fixture
+def simple_sizes(monkeypatch):
+    """The images of a residual update take 4 GB, and all data of an image channel 8 GB."""
+
+    def of_stages(img_xds, config, n_correlations, n_planes_at_once=None):
+        n_planes = n_planes_at_once or config["processing_function_threads"]
+        return {
+            "setup": GB,
+            "images of the setup": GB,
+            "residual update": 4 * GB,
+            "sum of two tasks": 2 * GB,
+            "model update": (3 + min(n_planes, 4)) * GB,
+            "conclusion": GB,
+        }
+
+    monkeypatch.setattr(continuum_task_memory, "continuum_stage_bytes", of_stages)
+    # 3.3 times its size in the store, 64 channels with 723 x 1000 rows.
+    ps_xdt = {"first": measurement_set(723, 1000, 16 * 64)}
+
+    def divide(workers, **options):
+        return divided(workers, ps_xdt, image(100), **options)
+
+    return divide
+
+
+@pytest.mark.parametrize(
+    "memory, n_tasks, n_blocks",
+    [
+        (97, 8, 1),
+        (66, 8, 2),
+        # Eight tasks need two rounds and six or seven need three. A block costs a task much
+        # less time than the data.
+        (42, 8, 8),
+        # Eight tasks have nothing left for data. Seven need more blocks than six.
+        (33, 6, 6),
+        # Three tasks would need 32 blocks each.
+        (13, 2, 4),
+        (8.5, 1, 2),
+    ],
+)
+def test_the_tasks_and_blocks_of_a_residual_update(
+    simple_sizes, memory, n_tasks, n_blocks
+):
+    """Eight threads that share ``memory`` GB, in one worker or in two."""
+    for n_worker in (1, 2):
+        if n_worker == 2 and n_tasks % 2:
+            continue
+        worker = (8 // n_worker, memory * GB / n_worker)
+        division, stages = simple_sizes([worker] * n_worker)
+        assert division["n_residual_update_tasks"] == n_tasks
+        assert division["n_data_blocks"] == n_blocks
+        of_stage = stages.loc["residual update"]
+        assert of_stage.n_tasks == n_tasks
+        assert of_stage.tasks_at_a_time == n_tasks / n_worker
+        assert (stages.estimated_bytes <= OF_PROCESS + worker[1]).all()
+
+
+def test_a_model_update_has_the_memory_of_a_worker(simple_sizes):
+    """With three GB, and one for each plane that it cleans at the same time."""
+    options = {"processing_function_threads": 8}
+    for memory, n_planes in ((9, 4), (6.5, 3), (5.5, 2)):
+        division, stages = simple_sizes([(2, memory * GB)], **options)
+        assert division["n_planes_at_once"] == n_planes
+        found = stages.loc["model update", "estimated_bytes"]
+        assert found == OF_PROCESS + (3 + n_planes) * GB
+
+
+def test_a_thread_without_a_worker_has_its_own_memory(simple_sizes):
+    """``thread_info`` of a user can be without ``workers``."""
+    thread_info = {"n_threads": 8, "memory_per_thread": 12.5}
+    division, stages = simple_sizes([(1, 0.0)], thread_info=thread_info)
+    assert division["n_residual_update_tasks"] == 8
+    assert (stages.tasks_at_a_time == 1).all()
+
+
+def test_a_requested_number_of_tasks(simple_sizes, caplog):
+    """The user takes the responsibility for the memory."""
+    many = {"n_mapping_parallelism": {"frequency": 40}}
+    division, stages = simple_sizes([(8, 101 * GB)], **many)
+    assert division["n_setup_tasks"] == division["n_residual_update_tasks"] == 16
+    assert not caplog.records
+    found = stages.loc["residual update"]
+    assert found.tasks_at_a_time == 8
+    # The sums of the tasks that are ready, a GB each, wait for others.
+    expected = OF_PROCESS + (8 * 12 + 4) * GB
+    np.testing.assert_allclose(found.estimated_bytes, expected, rtol=1e-3)
+    # The setup takes the data of an image channel at once.
+    division, _ = simple_sizes([(8, 40 * GB)], **many)
+    assert division["n_residual_update_tasks"] == 16
+    assert "'setup' needs 5.27 GiB for a task, and there are 4.66 GiB" in caplog.text
+
+
+def test_a_worker_that_is_too_small_is_an_error(simple_sizes):
+    with pytest.raises(ValueError, match="a worker, 4.12 GiB, is too small") as error:
+        simple_sizes([(2, 4.1 * GB)])
+    message = str(error.value)
+    # In the smallest blocks. The model update with one plane at once just fits.
+    assert (
+        "'residual update' needs 3.89 GiB for a task, and there are 3.82 GiB" in message
+    )
+    assert "model update" not in message
+    assert "n_taylor_terms" in message and "n_mapping_parallelism" in message
+
+
+@pytest.mark.parametrize(
+    "options, n_bytes",
+    [
+        # The C library keeps freed arrays, which Dask switches off in its workers.
+        ({"compute_resources": {"scheduler": "threads"}}, GIB // 4),
+        ({"kernels": "fast,fft=gpu"}, GIB // 2),
+        ({"kernels": "fast"}, 0),
+    ],
+)
+def test_what_a_process_has_beside_its_tasks(simple_sizes, options, n_bytes):
+    _, stages = simple_sizes([(1, 13 * GB)], **options)
+    found = stages.loc["conclusion", "estimated_bytes"]
+    assert found == OF_PROCESS + n_bytes + GB
+
+
+@pytest.mark.parametrize("n_pixels, peak", [(1024, 75.8), (2048, 302.3)])
+def test_the_weights_of_the_whole_band(n_pixels, peak):
+    """The process of the application has a copy of their density for each task, here for eight
+    image channels with few data. ``peak`` is measured, in MB above the process. A worker of a
+    cluster has only those of its own tasks."""
+    ps_xdt = {"first": measurement_set(6, 36, 8)}
+    params = {"weighting": "uniform", "weighting_scope": "global"}
+    estimates = {}
+    for scheduler, beside in (("threads", GIB // 4), ("distributed", 0)):
+        _, stages = divided(
+            [(1, GB)],
+            ps_xdt,
+            image(n_pixels),
+            n_image_channel=8,
+            imaging_weights_params=params,
+            compute_resources={"scheduler": scheduler},
+        )
+        of_stage = stages.loc["weights of the whole band"]
+        assert of_stage.n_tasks == 8
+        estimates[scheduler] = of_stage.estimated_bytes - OF_PROCESS - beside
+    assert peak * MB <= estimates["threads"]
+    assert OF_PROCESS + estimates["threads"] <= 1.3 * (PROCESS + peak * MB)
+    # 5 copies fewer, each with 8 bytes for a pixel.
+    assert estimates["threads"] - estimates["distributed"] == 5 * 8 * n_pixels**2
