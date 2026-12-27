@@ -194,7 +194,7 @@ def test_one_taylor_term_continuum_matches_cube_cycles_and_flat_sky(
         np.testing.assert_allclose(
             continuum,
             cube,
-            rtol=max(2 * np.finfo(continuum.dtype).eps, 1e-9),
+            rtol=(2 if single_precision_image else 4) * np.finfo(continuum.dtype).eps,
             atol=1e-10,
             equal_nan=True,
             err_msg=name,
