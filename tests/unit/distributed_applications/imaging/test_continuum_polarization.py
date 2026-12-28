@@ -469,6 +469,7 @@ def test_mtmfs_ignores_masked_structure_below_the_primary_beam_limit(
             "n_taylor_terms": 2,
         },
         cycle_control_overrides={
+            "primary_beam_limit": 0.2,
             "max_cycles": 15,
             "threshold": threshold,
             "max_iter_per_cycle": 20,
@@ -482,7 +483,6 @@ def test_mtmfs_ignores_masked_structure_below_the_primary_beam_limit(
         ],
         return_result=True,
         deconvolver="mtmfs",
-        primary_beam_limit=0.2,
         clean_mask=str(clean_mask),
     )
     image = load_image(image_store)
@@ -491,7 +491,7 @@ def test_mtmfs_ignores_masked_structure_below_the_primary_beam_limit(
         if continuum_mode == "mvc"
         else image.PRIMARY_BEAM.isel(time=0, frequency_polynomial=0, polarization=0)
     )
-    support = np.isfinite(beam) & (beam >= 0.2)
+    support = np.isfinite(beam) & (beam > 0.2)
     residual = image.SKY_RESIDUAL.isel(time=0, frequency_polynomial=0, polarization=0)
     model = abs(image.SKY_MODEL.isel(time=0, frequency_polynomial=0, polarization=0))
     assert result["n_cycles"] < 15

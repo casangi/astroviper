@@ -1023,20 +1023,10 @@ def imaging_setup_single_field(
     )
     if restoring_beam is not None:
         from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-            _correcting_transforms,
-            _cube_planes_without_data,
+            check_cube_restoring_beam,
         )
 
-        beam_name = img_xds.attrs["data_groups"][image_data_group_out_name][
-            "beam_fit_params_point_spread_function"
-        ]
-        _correcting_transforms(
-            img_xds[beam_name].values[:, :, 0],
-            restoring_beam,
-            abs(float(img_xds.l.values[1] - img_xds.l.values[0])),
-            ("frequency in Hz", img_xds.frequency.values.tolist()),
-            empty_planes=_cube_planes_without_data(img_xds, image_data_group_out_name),
-        )
+        check_cube_restoring_beam(img_xds, restoring_beam, image_data_group_out_name)
     T_psf_fit = time.time() - start
 
     import pandas as pd

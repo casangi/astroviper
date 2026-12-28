@@ -5,6 +5,7 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging.imaging_conclude.finalize_image import (
+    _divide_by_beam,
     finalize_image_products,
     multiply_taylor_polynomials,
     prepare_cube_sky,
@@ -15,6 +16,35 @@ from astroviper.processing_functions.imaging.imaging_conclude.finalize_image imp
 )
 
 PREPARE_SKY = {None: prepare_cube_sky, "mfs": prepare_mfs_sky, "mvc": prepare_mvc_sky}
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("outside", [0.0, np.nan], ids=["model", "residual"])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_beam_division_preserves_pixel_bits(dtype, outside, lazy):
+    # The common beam broadcasts across Taylor orders and polarizations.
+    data = np.arange(1, 49, dtype=dtype).reshape(2, 2, 2, 6)
+    data[0, 0, 0, :3] = [-0.0, np.nan, np.inf]
+    data[1, 1, 0, 0] = np.finfo(dtype).max
+    image = xr.DataArray(
+        data, dims=("taylor_term", "polarization", "l", "m"), attrs={"units": "Jy/beam"}
+    ).transpose("m", "polarization", "l", "taylor_term")
+    beam = xr.DataArray(
+        [[0.25, 0.5, 1.0, 0.0, -1.0, 0.24], [np.inf, np.nan, 0.75, 2.0, 0.25, 1.0]],
+        dims=("l", "m"),
+    ).transpose()
+    # Reference expression used by the public finalizer before plane-wise division.
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        ref = xr.where(
+            np.isfinite(beam) & (beam > 0) & (beam > 0.25), image / beam, outside
+        ).astype(dtype)
+        ref = ref.where(np.isfinite(ref), outside).transpose(*image.dims)
+    if lazy:
+        image = image.chunk({"taylor_term": 1, "m": 3})
+    result = _divide_by_beam(image, beam, 0.25, outside)
+    assert result.dims == image.dims and result.attrs == image.attrs
+    assert result.dtype == ref.dtype and (result.chunks is not None) == lazy
+    assert result.values.tobytes() == ref.values.tobytes()
 
 
 def image_case(mode, *, n_taylor_terms=2):
@@ -107,6 +137,73 @@ def test_finalization_exposes_flat_sky_model_and_principal_residual(mode):
     xr.testing.assert_identical(image, original)
     assert finalize_image_products(out, prepare_sky=PREPARE_SKY[mode]) is out
     assert not any(name in out for name in ("ALPHA", "ALPHA_ERROR", "BETA"))
+
+
+@pytest.mark.parametrize("mode", [None, "mfs", "mvc"], ids=["cube", "mfs", "mvc"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_clean_and_finalized_pixels_use_the_absolute_beam_cutoff(mode, dtype):
+    from astroviper.processing_functions.imaging.model_update.continuum_clean_mask import (
+        continuum_clean_support,
+    )
+    from astroviper.processing_functions.imaging.utils.clean_mask import cube_clean_mask
+
+    image, _, _ = image_case(mode)
+    image = image.astype(dtype)
+    limit = 0.2
+    # 0.19 would pass a peak-relative cutoff (0.2 * 0.8). Test the
+    # boundary and its next representable neighbor independently of that.
+    gains = np.array(
+        [0.19, limit, np.nextafter(dtype(limit), dtype(1.0)), 0.8, 0.0, np.nan],
+        dtype=dtype,
+    )
+    n = len(gains)
+    image.PRIMARY_BEAM.values[...] = 0.8
+    image.PRIMARY_BEAM.values[..., 0, :n] = gains
+    if mode == "mfs":
+        image["PRIMARY_BEAM_TAYLOR"] = xr.zeros_like(image.PRIMARY_BEAM_TAYLOR)
+        image.PRIMARY_BEAM_TAYLOR.values[:, 0] = image.PRIMARY_BEAM.values[:, 0]
+    image.SKY_MODEL.values[...] = 1
+    image.SKY_RESIDUAL.values[...] = 1
+
+    if mode is None:
+        support = cube_clean_mask(image, "residual", limit).values
+    else:
+        support = continuum_clean_support(
+            image, "residual", {"primary_beam_limit": limit}
+        )
+    expected = np.array([False, False, True, True, False, False])
+    assert (support[..., 0, :n] == expected).all()
+    public = finalize_image_products(
+        image,
+        prepare_sky=PREPARE_SKY[mode],
+        primary_beam_limit=limit,
+        deconvolver="mtmfs" if mode else "hogbom",
+    )
+    model = public.SKY_MODEL.values[..., 0, :n]
+    residual = public.SKY_RESIDUAL.values[..., 0, :n]
+    assert (model[..., ~expected] == 0).all()
+    assert np.isnan(residual[..., ~expected]).all()
+    for result in (model, residual):
+        assert np.isfinite(result[..., expected]).all()
+        term_zero = result[:, 0][..., expected]
+        np.testing.assert_allclose(
+            term_zero, np.broadcast_to(1 / gains[expected], term_zero.shape)
+        )
+
+
+@pytest.mark.parametrize("mode", [None, "mfs", "mvc"], ids=["cube", "mfs", "mvc"])
+def test_corrected_restoration_checks_the_finalized_image_cutoff(mode):
+    image, _, _ = image_case(mode)
+    public = finalize_image_products(
+        image,
+        prepare_sky=PREPARE_SKY[mode],
+        primary_beam_limit=0,
+        deconvolver="mtmfs" if mode else "hogbom",
+    )
+    before = public.copy(deep=True)
+    with pytest.raises(ValueError, match="below 1e-3"):
+        restore_finalized_image(public)
+    xr.testing.assert_identical(public, before)
 
 
 @pytest.mark.parametrize("mode", [None, "mfs", "mvc"])
@@ -539,6 +636,28 @@ def test_deferred_fallback_preserves_missing_beams_without_changing_pixels(
     xr.testing.assert_identical(finalized, original)
 
 
+def test_cube_refuses_zero_cutoff_before_creating_a_model():
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    image, _, _ = image_case(None)
+    del image["SKY_MODEL"]
+    del image.attrs["data_groups"]["model"]
+    before = image.copy(deep=True)
+    with pytest.raises(ValueError, match="below 1e-3"):
+        IMAGERS["cube_single_field"].imaging_conclude(
+            image,
+            {"primary_beam_limit": 0, "max_iter": 0},
+            model_exists=False,
+            restore=True,
+            restoration_output="both",
+            restoring_beam=None,
+            image_data_variables_keep=None,
+            processing_function_threads=1,
+            fft_backend="numpy",
+        )
+    xr.testing.assert_identical(image, before)
+
+
 @pytest.mark.parametrize(
     "mode,imager_name",
     [
@@ -568,7 +687,8 @@ def test_registered_imager_finalizes_without_restoring(mode, imager_name):
         timing = imager.imaging_conclude(image, deconvolver="mtmfs", restore=False)
         intrinsic = intrinsic.rename(taylor_term="frequency_polynomial")
         residual = residual.rename(taylor_term="frequency_polynomial")
-    assert timing is None
+    assert list(timing.columns) == ["T_correct_sky_by_primary_beam"]
+    assert timing.T_correct_sky_by_primary_beam.item() > 0
     assert image.SKY_MODEL.dims == intrinsic.dims
     np.testing.assert_allclose(image.SKY_MODEL, intrinsic, atol=1e-15)
     np.testing.assert_allclose(image.SKY_RESIDUAL, residual, atol=1e-15)

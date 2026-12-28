@@ -145,6 +145,16 @@ def test_parameters_file_fills_every_argument(tmp_path):
     assert image_params["polarization_coords"] == ["I", "V"]
 
 
+def test_cube_rejects_top_level_beam_limit_in_saved_parameters(tmp_path):
+    output = tmp_path / "cube.zarr"
+    path = _write_parameters_file(
+        tmp_path / "cube.json", {"image_store": str(output), "primary_beam_limit": 0.2}
+    )
+    with pytest.raises(TypeError, match="primary_beam_limit"):
+        image_cube_single_field(parameters_file=path)
+    assert not output.exists()
+
+
 def test_parameters_file_explicit_arguments_win(tmp_path):
     """Arguments passed by position or keyword replace the file's values whole."""
     path = _write_parameters_file(
@@ -207,7 +217,12 @@ def test_image_cube_single_field_signature_keeps_required_arguments():
     assert parameters["ps_store"].default is inspect.Parameter.empty
     assert parameters["input_checked"].default is False
     assert parameters["input_checked"].kind is inspect.Parameter.KEYWORD_ONLY
-    assert list(parameters)[-3:] == ["parameters_file", "kernels", "input_checked"]
+    assert list(parameters)[-3:] == [
+        "parameters_file",
+        "kernels",
+        "input_checked",
+    ]
+    assert "primary_beam_limit" not in parameters
 
 
 def test_read_parameters_file_json_round_trip(tmp_path):
@@ -465,7 +480,9 @@ def test_delphi_calculate_parameters_only(ps_store, tmp_path, psf_calls):
     # The controls of the PSF pass, every key written out.
     controls = arguments["cycle_control_params"]
     stand_in = sys.modules[PSF_MODULE].point_spread_function_cube_single_field(**call)
-    assert controls == noisy_cycle_control_params(stand_in, n_sigma=3.0)
+    expected = noisy_cycle_control_params(stand_in, n_sigma=3.0)
+    assert "primary_beam_limit" not in arguments
+    assert controls == expected
     np.testing.assert_allclose(
         controls["threshold"], 3.0 * np.array([[1e-3, 2e-3], [3e-3, 4e-3]])
     )

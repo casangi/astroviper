@@ -112,9 +112,8 @@ def _image_params(ps_store, polarization_coords, n_taylor_terms=1):
 def _continuum(ps_store, image_store, image_params, **kwargs):
     arguments = {
         "imaging_weights_params": {"weighting": "natural"},
-        "cycle_control_params": CONTROLS,
+        "cycle_control_params": {**CONTROLS, "primary_beam_limit": 1e-3},
         "continuum_mode": "mfs",
-        "primary_beam_limit": 0.0,
         "image_data_variables_keep": KEEP,
         "processing_set_data_group_name": "base",
         "single_precision_image": False,
@@ -174,7 +173,7 @@ def test_mfs_with_the_dft_equals_the_cube_on_one_channel(tmp_path, processing_se
                 )
             },
             imaging_weights_params={"weighting": "natural"},
-            cycle_control_params={**CONTROLS, "primary_beam_limit": 0.0},
+            cycle_control_params={**CONTROLS, "primary_beam_limit": 1e-3},
             image_data_variables_keep=KEEP,
             processing_set_data_group_name="base",
             single_precision_image=False,

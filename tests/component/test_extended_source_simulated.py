@@ -452,9 +452,11 @@ def run_image(
                     "weighting": "natural",
                     "weighting_scope": "local",
                 },
-                cycle_control_params=controls,
+                cycle_control_params={
+                    **controls,
+                    "primary_beam_limit": PRIMARY_BEAM_LIMIT,
+                },
                 continuum_mode="mfs",
-                primary_beam_limit=PRIMARY_BEAM_LIMIT,
                 **arguments,
             )
             # with the statistics of the residual its last stop test checked

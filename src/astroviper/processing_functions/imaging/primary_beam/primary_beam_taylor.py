@@ -2,6 +2,9 @@
 
 import numpy as np
 
+from astroviper.processing_functions.image_analysis.make_mask import (
+    primary_beam_support,
+)
 from astroviper.utils.data_group_tools import set_data_group_roles_xds
 from astroviper.utils.param_docs import shares_param_docs
 
@@ -50,11 +53,11 @@ def fit_primary_beam_taylor(
         names the fit in the error messages and in the ``description`` and
         ``continuum_mode`` attributes of the result.
     primary_beam_limit : float
-        Pixels whose fitted zeroth-order coefficient is below this value are
+        Pixels whose fitted zeroth-order coefficient is at or below this value are
         NaN in every Taylor term. Stored as the ``primary_beam_limit``
         attribute of the result.
     mask_below_limit : bool, optional
-        Mask fitted coefficients below the primary-beam cutoff.
+        Mask fitted coefficients at or below the primary-beam cutoff.
     usage : str
         Stored as the ``usage`` attribute of the result.
 
@@ -177,12 +180,10 @@ def fit_primary_beam_taylor(
                 fitted_coefficients.reshape((nterms, *rhs.shape[3:]))
             )
 
-    if mask_below_limit:
-        supported = np.isfinite(coefficients[:, 0]) & (
-            coefficients[:, 0] >= primary_beam_limit
-        )
-        coefficients = np.where(supported[:, None], coefficients, np.nan)
     coefficients = coefficients.astype(numerator.dtype, copy=False)
+    if mask_below_limit:
+        supported = primary_beam_support(coefficients[:, 0], primary_beam_limit)
+        coefficients = np.where(supported[:, None], coefficients, np.nan)
 
     result = numerator.copy(data=coefficients)
     result.name = "PRIMARY_BEAM_TAYLOR"
@@ -228,7 +229,7 @@ def fit_mvc_primary_beam_taylor(contributions, *, mask_below_limit=True):
     xarray.DataArray
         ``PRIMARY_BEAM_TAYLOR`` with dimensions
         ``(time, taylor_term, polarization, l, m)``. Pixels whose fitted
-        zeroth-order PB is below the configured PB limit are NaN unless
+        zeroth-order PB is at or below the configured PB limit are NaN unless
         mask_below_limit is False.
     """
     primary_beam_limit = float(contributions.attrs.get("primary_beam_limit", 0.2))

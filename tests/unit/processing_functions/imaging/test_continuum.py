@@ -78,6 +78,7 @@ from astroviper.utils.io.planes_without_fit import (
 from tests.utils.continuum_images import (
     analyze_restored_for_numerics,
     convert_mvc_cubes_to_taylor_normal_equations,
+    expected_spectral_mask,
     make_continuum_image,
     restore_continuum_for_numerics,
 )
@@ -482,23 +483,31 @@ def test_corrected_only_continuum_restoration_matches_the_both_product_path():
     expected_alpha = both.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(
         taylor_term=1
     ) / both.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(taylor_term=0)
-    np.testing.assert_array_equal(corrected_only.ALPHA, expected_alpha)
+    valid = expected_spectral_mask(
+        both.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(taylor_term=0),
+        both.SKY_RESIDUAL.isel(taylor_term=0),
+        both.PRIMARY_BEAM.isel(taylor_term=0),
+    )
+    assert valid.any()
+    np.testing.assert_array_equal(corrected_only.ALPHA, expected_alpha.where(valid))
     expected_beta = both.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(
         taylor_term=2
     ) / both.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(
         taylor_term=0
     ) - 0.5 * expected_alpha * (expected_alpha - 1.0)
-    np.testing.assert_array_equal(corrected_only.BETA, expected_beta)
+    np.testing.assert_array_equal(corrected_only.BETA, expected_beta.where(valid))
+    apparent_ratio = both.SKY_RESTORED.isel(taylor_term=1) / both.SKY_RESTORED.isel(
+        taylor_term=0
+    )
     assert not np.allclose(
-        corrected_only.ALPHA,
-        both.SKY_RESTORED.isel(taylor_term=1) / both.SKY_RESTORED.isel(taylor_term=0),
+        corrected_only.ALPHA.values[valid], apparent_ratio.values[valid]
     )
-    assert corrected_only.attrs["data_groups"]["restored"]["sky"] == (
-        "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
-    )
+    assert corrected_only.attrs["data_groups"]["primary_beam_corrected_restored"][
+        "sky"
+    ] == ("SKY_PRIMARY_BEAM_CORRECTED_RESTORED")
 
 
-def test_spectral_product_mask_uses_flat_sky_residual_per_polarization():
+def test_spectral_product_mask_uses_flat_noise_residual_per_polarization():
     """A bright residual in Stokes I must not mask a negative Stokes Q source."""
     image = make_continuum_image().reindex(polarization=["I", "Q"])
     image["SKY_MODEL"] = xr.zeros_like(image.SKY_MODEL)
@@ -600,7 +609,15 @@ def test_mfs_restoration_divides_primary_beam_taylor_polynomial_before_restore()
         taylor_term=1
     ) / result.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(taylor_term=0)
     result = analyze_restored_for_numerics(result)
-    np.testing.assert_allclose(result.ALPHA, expected_alpha, equal_nan=True)
+    valid = expected_spectral_mask(
+        result.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(taylor_term=0),
+        result.SKY_RESIDUAL.isel(taylor_term=0),
+        result.PRIMARY_BEAM.isel(taylor_term=0),
+    )
+    assert valid.any()
+    np.testing.assert_allclose(
+        result.ALPHA, expected_alpha.where(valid), equal_nan=True
+    )
 
 
 def test_mfs_taylor_division_excludes_zero_beam_at_zero_limit():
@@ -697,9 +714,11 @@ def test_mfs_restore_to_a_target_convolves_the_taylor_divided_residual(
     image = _continuum_target_image(dtype).isel(taylor_term=slice(n_taylor_terms))
     kernel_ft, transform = _target_kernel_and_transform()
     primary_beam_taylor = image.PRIMARY_BEAM_TAYLOR.astype(np.float64)
+    # Preserve the stored beam precision at the cutoff in the float64 reference.
+    limit = float(dtype(0.2))
     divided_model, divided_residual = (
         divide_taylor_polynomials(
-            image[name].astype(np.float64), primary_beam_taylor, 0.2, **options
+            image[name].astype(np.float64), primary_beam_taylor, limit, **options
         ).values
         for name, options in (
             ("SKY_MODEL", {"outside_value": 0.0}),
@@ -722,7 +741,7 @@ def test_mfs_restore_to_a_target_convolves_the_taylor_divided_residual(
     )
 
     corrected = result.SKY_PRIMARY_BEAM_CORRECTED_RESTORED
-    inside = np.broadcast_to(primary_beam_taylor.values[:, :1] >= 0.2, corrected.shape)
+    inside = np.broadcast_to(primary_beam_taylor.values[:, :1] > limit, corrected.shape)
     assert np.isfinite(corrected.values[inside]).all()
     assert np.isnan(corrected.values[~inside]).all()
     _assert_close(corrected, expected, dtype)
@@ -741,7 +760,7 @@ def test_mfs_restore_to_a_target_convolves_the_taylor_divided_residual(
         corrected.isel(taylor_term=0, drop=True)
     )
     zero = corrected.isel(taylor_term=0, drop=True)
-    valid = abs(zero) > abs(rzero).max(dim=("l", "m"), skipna=True) / 10
+    valid = expected_spectral_mask(zero, rzero, result.PRIMARY_BEAM.isel(taylor_term=0))
     expected_error = expected_error.where(valid)
     np.testing.assert_allclose(
         result.ALPHA_ERROR, expected_error, rtol=1e-6, equal_nan=True
@@ -756,7 +775,7 @@ def test_mvc_restore_to_a_target_convolves_the_divided_residual(dtype):
     model = image.SKY_MODEL.values
     residual = image.SKY_RESIDUAL.values
     primary_beam = image.PRIMARY_BEAM.values[:, None].astype(np.float64)
-    inside = np.broadcast_to(primary_beam >= 0.2, model.shape)
+    inside = np.broadcast_to(image.PRIMARY_BEAM.values[:, None] > 0.2, model.shape)
 
     def divided(planes):
         return np.divide(planes, primary_beam, out=np.zeros(model.shape), where=inside)
@@ -1016,11 +1035,10 @@ def test_continuum_restoring_beam_in_arcseconds_is_refused_on_a_direct_call():
 
 @pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
 @pytest.mark.parametrize("output", ["primary_beam_corrected", "both"])
-def test_continuum_corrected_restore_to_a_target_refuses_a_cutoff_below_1e_3(
-    continuum_mode, output
+@pytest.mark.parametrize("beam", [None, TARGET_BEAM], ids=["native", "target"])
+def test_continuum_corrected_restore_refuses_a_cutoff_below_1e_3(
+    continuum_mode, output, beam
 ):
-    """Accepted: the cutoff 1e-3, the apparent image alone and no target."""
-
     def restore(**kwargs):
         return restore_continuum_image(
             _continuum_target_image(np.float64, continuum_mode),
@@ -1032,18 +1050,15 @@ def test_continuum_corrected_restore_to_a_target_refuses_a_cutoff_below_1e_3(
         with pytest.raises(ValueError, match="below 1e-3"):
             restore(
                 restoration_output=output,
-                restoring_beam=TARGET_BEAM,
+                restoring_beam=beam,
                 primary_beam_limit=limit,
             )
         restore(
             restoration_output="apparent",
-            restoring_beam=TARGET_BEAM,
+            restoring_beam=beam,
             primary_beam_limit=limit,
         )
-        restore(restoration_output=output, primary_beam_limit=limit)
-    restore(
-        restoration_output=output, restoring_beam=TARGET_BEAM, primary_beam_limit=1e-3
-    )
+    restore(restoration_output=output, restoring_beam=beam, primary_beam_limit=1e-3)
 
 
 def _restore_memory_image(n, n_polarizations):
@@ -1098,16 +1113,16 @@ def _restore_memory_image(n, n_polarizations):
     )
 
 
-@pytest.mark.parametrize("output", ["primary_beam_corrected", "both"])
-def test_mfs_target_restoration_extra_memory_fits_two_taylor_planes_per_polarization(
-    output,
-):
+@pytest.mark.parametrize(
+    "output,limit_planes", [("primary_beam_corrected", 0.25), ("both", 1.1)]
+)
+def test_mfs_target_restoration_extra_peak_memory(output, limit_planes):
     """Bound the extra peak memory needed to publish the residual at the target beam."""
     import tracemalloc
 
     n, n_polarizations = 1024, 2
     peaks = {}
-    for restoring_beam in (None, TARGET_BEAM):
+    for label, restoring_beam in (("native", None), ("target", TARGET_BEAM)):
         image = _restore_memory_image(n, n_polarizations)
         tracemalloc.start()
         try:
@@ -1118,11 +1133,13 @@ def test_mfs_target_restoration_extra_memory_fits_two_taylor_planes_per_polariza
                 continuum_mode="mfs",
                 input_checked=True,
             )
-            peaks[restoring_beam is None] = tracemalloc.get_traced_memory()[1]
+            peaks[label] = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-    # The target publishes its transformed residual as well as the restored image.
-    assert peaks[False] - peaks[True] <= 2 * n_polarizations * n * n * 4
+    plane_bytes = n * n * np.dtype(np.float32).itemsize
+    extra_planes = (peaks["target"] - peaks["native"]) / plane_bytes
+    print(f"{output}: target minus native peak = {extra_planes:+.4f} planes")
+    assert extra_planes <= limit_planes
 
 
 @pytest.mark.parametrize("frequency_shift", [0.0, 1.0e6])
@@ -1627,6 +1644,28 @@ def test_mvc_primary_beam_taylor_fit_survives_chunk_reduction(
         assert np.isnan(fitted).all()
     else:
         np.testing.assert_allclose(fitted.values.squeeze(), expected, rtol=1.0e-12)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_fitted_mfs_beam_applies_cutoff_in_the_returned_precision(dtype):
+    limit = 0.2
+    gains = np.array(
+        [0.19, limit, np.nextafter(dtype(limit), dtype(1)), 0.8], dtype=dtype
+    )
+    dims = ("time", "taylor_term", "polarization", "l", "m")
+    contributions = xr.Dataset(
+        {
+            "MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR": (dims, gains.reshape(1, 1, 1, 1, -1)),
+            "MFS_PRIMARY_BEAM_FIT_MOMENTS": (
+                ("time", "psf_taylor_order", "polarization"),
+                np.ones((1, 1, 1)),
+            ),
+        }
+    )
+    fitted = fit_mfs_primary_beam_taylor(contributions, primary_beam_limit=limit)
+    np.testing.assert_array_equal(
+        fitted.values.ravel(), [np.nan, np.nan, gains[2], gains[3]]
+    )
 
 
 def test_mfs_primary_beam_taylor_fit_survives_chunk_reduction():

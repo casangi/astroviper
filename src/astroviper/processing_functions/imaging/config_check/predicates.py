@@ -20,17 +20,28 @@ from astroviper.utils.value_checks import require_finite_real
 # -----------------------------------------------------------------------------
 
 
-def check_primary_beam_limit(value):
+def check_primary_beam_limit(value, *, corrected_restore=False):
     """Require a finite scalar cutoff in the inclusive interval [0, 1].
 
     Parameters
     ----------
     value : float
-        Finite scalar primary-beam cutoff in [0, 1].
+        Absolute primary-beam power cutoff in [0, 1].
+    corrected_restore : bool, optional
+        Require at least 1e-3 when restoring a beam-corrected image. Near a
+        beam null, division can produce a large model component whose float32
+        convolution errors spread across the image, even with the fitted PSF
+        beam. Restoration to a target beam also convolves the corrected residual.
     """
     limit = require_finite_real("primary_beam_limit", value, scalar=True)
     if not 0 <= limit <= 1:
         raise ValueError("primary_beam_limit must lie in [0, 1].")
+    if corrected_restore and limit < 1e-3:
+        raise ValueError(
+            f"primary_beam_limit {limit} is below 1e-3: near a primary-beam null, "
+            "float32 convolution errors can spread across the corrected image. "
+            "Give primary_beam_limit >= 1e-3, or restoration_output='apparent'."
+        )
 
 
 def check_annulus_limits(value, *, name="annulus_limits"):
@@ -238,31 +249,4 @@ def check_restoring_beam_within_image(restoring_beam, image_size, cell_size):
         raise ValueError(
             f"The restoring_beam major axis ({major} rad) is not smaller "
             f"than the image ({extent} rad); give the beam in radians."
-        )
-
-
-def check_restoring_beam_primary_beam_limit(value):
-    """Require a cutoff of at least 1e-3 for a corrected restore to a target.
-
-    The restore divides the residual by the primary beam before the transform
-    to the target; near the nulls of the primary beam the quotients are large,
-    and their float32 rounding spreads over the corrected image. Inside the 0.2
-    region of an Airy beam the float32 corrected image differs from the
-    float64 one by 2e-7 of its peak without a target, at any cutoff, and with
-    one by 7e-7 at 1e-3, 4e-6 at 1e-4 and 6e-4 at 0. Callers apply the rule
-    only with a target and primary-beam correction.
-
-    Parameters
-    ----------
-    value : float
-        Primary-beam cutoff of the restore, a fraction of the beam peak.
-    """
-    limit = require_finite_real("primary_beam_limit", value, scalar=True)
-    if limit < 1e-3:
-        raise ValueError(
-            f"primary_beam_limit {limit} is below 1e-3: a primary-beam corrected "
-            "restore to a restoring_beam divides the residual by the primary beam "
-            "before taking it to the target, and the float32 rounding of the large "
-            "quotients near the nulls of the primary beam spreads over the corrected "
-            "image. Give primary_beam_limit >= 1e-3, or restoration_output='apparent'."
         )

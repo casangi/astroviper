@@ -19,6 +19,7 @@ from astroviper.distributed_applications.imaging import image_continuum_single_f
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     elliptical_gaussian_kernel,
 )
+from tests.utils.continuum_images import expected_spectral_mask
 
 
 @pytest.fixture
@@ -94,7 +95,6 @@ def _run(
             deconvolver="mtmfs",
             continuum_mode=continuum_mode,
             restore=True,
-            primary_beam_limit=0.2,
             clean_mask=str(mask_path),
             scan_intents=["OBSERVE_TARGET#ON_SOURCE"],
             processing_set_data_group_name="base",
@@ -214,12 +214,8 @@ def _assert_restoration_values(image):
     )
     rzero = image.SKY_RESIDUAL.isel(frequency_polynomial=0, drop=True)
     rone = image.SKY_RESIDUAL.isel(frequency_polynomial=1, drop=True)
-    valid = (
-        np.isfinite(zero)
-        & np.isfinite(one)
-        & (zero != 0)
-        & (abs(zero) > abs(rzero).max(dim=("l", "m")) / 10)
-    )
+    beam = image.PRIMARY_BEAM.isel(frequency_polynomial=0, drop=True)
+    valid = expected_spectral_mask(zero, rzero, beam)
     alpha = xr.where(valid, one / zero, np.nan)
     error = xr.where(valid, np.sqrt(rone**2 + (alpha * rzero) ** 2) / abs(zero), np.nan)
     xr.testing.assert_allclose(analyzed.ALPHA.isel(frequency=0, drop=True), alpha)
@@ -317,7 +313,7 @@ def test_continuum_configuration_cache_and_reduction_regression(
     )
     np.testing.assert_array_equal(
         np.isfinite(corrected),
-        (np.isfinite(correction_beam) & (correction_beam >= 0.2)).expand_dims(
+        (np.isfinite(correction_beam) & (correction_beam > 0.2)).expand_dims(
             frequency_polynomial=actual.frequency_polynomial, axis=1
         ),
     )

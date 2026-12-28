@@ -1,4 +1,4 @@
-"""Weight persistence orchestration and the XRADIO #661 integration contract."""
+"""Weight persistence orchestration and the integration contract in casangi/xradio#661."""
 
 import json
 from types import SimpleNamespace

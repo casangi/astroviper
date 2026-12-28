@@ -17,6 +17,9 @@ import numpy as np
 import toolviper.utils.logger as logger
 import toolviper.utils.parameter
 
+from astroviper.processing_functions.image_analysis.flat_noise_image import (
+    flat_noise_needs_beam,
+)
 from astroviper.utils.param_docs import shares_param_docs
 from astroviper.utils.task_records import peak_resident_bytes, with_resource_usage
 
@@ -139,6 +142,9 @@ def find_continuum(
     input_checked: bool = False,
 ) -> dict:
     """Find the continuum channels of a dirty cube as the ALMA pipeline does.
+
+    Selection uses flat-noise pixels, multiplying flat-sky input by the
+    primary beam. Untagged cubes use the historical flat-noise convention.
 
     Parameters
     ----------
@@ -335,6 +341,8 @@ def find_continuum(
             "primary_beam": data_variables["primary_beam"],
             "primary_beam_limit": primary_beam_limit,
         }
+    sky_attrs = lazy_xds[data_variables["sky"]].attrs
+    cubes[stem + ".residual"]["sky_attrs"] = sky_attrs
     cubes[stem + ".residual"]["atmosphere"] = {
         "transmission": np.asarray(atmospheric_transmission, dtype=np.float64),
         "tsky": np.asarray(atmospheric_sky_temperature, dtype=np.float64),
@@ -352,7 +360,9 @@ def find_continuum(
                 variables[name] = cubes[name]["variable"]
             image_paths.update({name: os.path.abspath(name) for name in small_images})
         read = set(variables.values())
-        if primary_beam_limit is not None:
+        if primary_beam_limit is not None or (
+            data_variables["sky"] in read and flat_noise_needs_beam(sky_attrs)
+        ):
             read.add(primary_beam)
         for variable in read:
             cube_reads[variable] = cube_reads.get(variable, 0) + 1

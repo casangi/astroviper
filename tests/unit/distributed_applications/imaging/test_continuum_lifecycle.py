@@ -66,6 +66,14 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
             "restoration_output": restoration_output,
         },
     )
+    finalization_timing = result["timing_finalization"]
+    assert finalization_timing.T_correct_sky_by_primary_beam.item() > 0
+    assert ("T_restore" in finalization_timing) == restore
+    if restore:
+        assert (
+            finalization_timing.T_restore.item()
+            == result["timing_restore"].T_restore.item()
+        )
     assert calls == ([] if prepared else ["prepare"]) + (["restore"] if restore else [])
     xr.testing.assert_identical(model, model_snapshot)
     np.testing.assert_allclose(result["image"].SKY_MODEL, model.SKY_MODEL / 0.5)
@@ -92,10 +100,17 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
     if restoration_output == "primary_beam_corrected":
         assert "SKY_RESTORED" not in result["image"]
         assert (
-            result["image"].attrs["data_groups"]["restored"]["sky"]
+            result["image"].attrs["data_groups"]["primary_beam_corrected_restored"][
+                "sky"
+            ]
             == "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
         )
-        assert "sky_flat_sky" not in result["image"].attrs["data_groups"]["restored"]
+        assert (
+            "sky_flat_sky"
+            not in result["image"].attrs["data_groups"][
+                "primary_beam_corrected_restored"
+            ]
+        )
         assert "T_restore" in result["timing_restore"]
     else:
         assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" not in result["image"]
@@ -125,10 +140,13 @@ def test_continuum_finalization_exposes_only_the_flat_sky(continuum_mode):
     assert "SKY_RESTORED" not in restored
     assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in restored
     assert (
-        restored.attrs["data_groups"]["restored"]["sky"]
+        restored.attrs["data_groups"]["primary_beam_corrected_restored"]["sky"]
         == "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
     )
-    assert "sky_flat_sky" not in restored.attrs["data_groups"]["restored"]
+    assert (
+        "sky_flat_sky"
+        not in restored.attrs["data_groups"]["primary_beam_corrected_restored"]
+    )
 
 
 @pytest.mark.parametrize("io_engine", ["chunk", "xradio"])

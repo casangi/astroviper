@@ -132,7 +132,6 @@ def model_update_cube_single_field(
 
     import pandas as pd
 
-    from astroviper.processing_functions.image_analysis.make_mask import make_mask
     from astroviper.processing_functions.imaging.config_check.common import (
         CUBE_SINGLE_FIELD,
     )
@@ -142,6 +141,9 @@ def model_update_cube_single_field(
     from astroviper.processing_functions.imaging.model_update.deconvolve import (
         deconvolve,
         validate_deconvolve_params,
+    )
+    from astroviper.processing_functions.imaging.utils.clean_mask import (
+        install_cube_clean_mask,
     )
 
     product_diagnostics = check_model_products(
@@ -161,20 +163,11 @@ def model_update_cube_single_field(
         deconvolve_params, input_checked=True
     )
 
-    # Add a primary-beam mask to the input data group if one is not present yet.
-    T_make_mask = 0.0
-    mask_name = img_xds.attrs["data_groups"][image_data_group_in_name].get("mask", None)
-    if mask_name is None:
-        start = time.time()
-        make_mask(
-            img_xds,
-            primary_beam_limit=deconvolve_params["primary_beam_limit"],
-            image_data_group_in_name=image_data_group_in_name,
-            image_data_group_out_name=image_data_group_in_name,
-            combine_mask=False,
-            overwrite=False,
-        )
-        T_make_mask = time.time() - start
+    start = time.time()
+    install_cube_clean_mask(
+        img_xds, image_data_group_in_name, deconvolve_params["primary_beam_limit"]
+    )
+    T_make_mask = time.time() - start
 
     start = time.time()
     imaging_dict = deconvolve(
@@ -264,8 +257,7 @@ def model_update_continuum_single_field(
         ``1 + gain``, no peak limit). ``gain`` (``0 < gain <= 1``) and
         ``max_iter_divergence`` are checked as in the cube deconvolver.
         Every deconvolver places its component centres on pixels where the
-        primary beam is at least ``primary_beam_limit`` (default 0) times its
-        peak and not 0 (Asp components reach past them, Gaussians with
+        finite primary-beam gain exceeds ``primary_beam_limit`` (default 0) (Asp components reach past them, Gaussians with
         ``asp_min_mask_coverage`` of their flux on them). When a clean mask is
         present, its intersection with that PB support is used; the stop
         test measures the same pixels. With ``"asp"`` the keys of

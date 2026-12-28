@@ -71,7 +71,7 @@ weighting. The cube Dask graph visualization and cube MPI setup remain supported
 uses it to determine the phase centre; the standard cube and continuum drivers
 reserve it for future field selection. Input must already be single-field.
 `mpi_cluster_setup` is retained on all drivers and ignored outside the cube MPI
-backend. `primary_beam_limit` accepts the inclusive interval `[0.0, 1.0]`.
+backend. `cycle_control_params["primary_beam_limit"]` accepts the inclusive interval `[0.0, 1.0]`.
 
 Cube and continuum restoration use the same `restoration_output` selector:
 
@@ -101,14 +101,14 @@ requires `restore=True`, and its major axis must be smaller than the image,
 `min(image_size) * min(|cell_size|)`: a larger one is arcseconds or degrees
 given as radians, or a common beam inflated by a failed PSF fit. The drivers
 check it against `image_params`, and direct calls of `restore_image` and
-`restore_continuum_image` against the image they restore. With primary-beam
-correction a target needs a restore cutoff of at least `1e-3`: the restore
-divides the residual by the primary beam before taking it to the target, and
-below that cutoff the float32 rounding of the large quotients near the nulls
-of the primary beam spreads over the corrected image. The cutoff is
-`primary_beam_limit` for continuum imaging and direct restore calls; cube
-imaging restores at `cycle_control_params['primary_beam_limit']`, or at 0.2
-for 0.
+`restore_continuum_image` against the image they restore. A corrected restore
+requires an absolute cutoff of at least `1e-3`, with either the fitted PSF beam
+or a target beam. Near a primary-beam null, dividing the model by the beam
+can amplify noise enough for float32 convolution errors to spread across the
+image. A target beam also requires convolution of the corrected residual.
+Cube, MFS and MVC use `cycle_control_params["primary_beam_limit"]` (default
+0.2) for CLEAN and flat-sky output. With restoration disabled or apparent-only
+restoration, zero keeps every finite positive response.
 `beam_fit_params_sky_restored` can be kept only with `restore=True`. Whether
 the target contains a plane's PSF beam, and whether that plane has a PSF fit,
 is known only after the PSF fit. Cube planes with zero UV sampling weight
@@ -579,7 +579,11 @@ disabled; `wideband_primary_beam_memory_mode` must be `recompute`.
 
 `ALPHA`, `ALPHA_ERROR`, and `BETA` are produced by the separate
 `processing_functions.image_analysis.spectral_products` tool, from flat-sky
-restored coefficients and the reported residual. The diagnostics have their own
+restored coefficients and the reported residual. In MFS and MVC, a pixel must
+have `abs(TT0 × PB0) > 5 × RMS(residual_TT0 × PB0)`. Here `PB0` is the
+zeroth coefficient of the physical `PRIMARY_BEAM`. The RMS uses the finite
+flat-noise residual pixels in each time and polarization plane. At detected
+pixels, `ALPHA = TT1 / TT0` uses the flat-sky coefficients. The diagnostics have their own
 XRADIO types and a singleton reference-frequency axis; they do not belong to a
 data group. Imaging keep lists reject these diagnostics. `ALPHA_ERROR` is a
 residual diagnostic, not a calibrated uncertainty.
@@ -592,7 +596,7 @@ residual diagnostic, not a calibrated uncertainty.
 - `in_place` (default): write a disposable cache in the image store and remove
   it when the run ends.
 - `in_processing_set`: the only continuum mode that retains `WEIGHT_IMAGING`
-  after a run. It requires the XRADIO #661 staged region-I/O API to write and
+  after a run. It requires the staged region-I/O API from casangi/xradio#661 to write and
   read task-local regions, register completed weights with provenance, and
   remove unpublished arrays on failure. If the installed XRADIO lacks any
   required operation, imaging raises `NotImplementedError` before opening the

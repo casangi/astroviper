@@ -38,6 +38,8 @@ def point_spread_function_cube_single_field(
     kernels: str | dict | None = None,
     input_checked=False,
     gridder="anti_alias",
+    beam_check_only=False,
+    lazy_input_data=None,
 ):
     """Make the point spread function of one frequency chunk of a single-field
     cube, with its beam fit and the weight statistics of every channel.
@@ -274,6 +276,13 @@ def point_spread_function_cube_single_field(
         ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
         anti-alias gridder's that sum times the kernel's stencil sums.
 
+    beam_check_only : bool, optional
+        Return the fitted beams and UV sampling normalizations with their time
+        and frequency coordinates for the cube driver's target-beam check.
+        Requires image_store=None.
+    lazy_input_data : dict, optional
+        Lazily selected Measurement Set v2 input supplied by the cube driver.
+
     Returns
     -------
     dict
@@ -288,6 +297,8 @@ def point_spread_function_cube_single_field(
           ``MAX_SIDELOBE_POINT_SPREAD_FUNCTION`` and the variables of
           :func:`~astroviper.processing_functions.imaging.weight_statistics.calculate_weight_statistics_single_field`.
     """
+    if beam_check_only and image_store is not None:
+        raise ValueError("The target-beam check requires image_store=None.")
     if not input_checked:
         # The node checks its workflow and I/O settings; the imaging settings
         # are checked by the imager's imaging_setup, which it hands
@@ -342,6 +353,7 @@ def point_spread_function_cube_single_field(
         instrument_polarization_basis,
         data_group,
         load_correlated_data=load_correlated_data,
+        lazy_input_data=lazy_input_data,
         processing_function_threads=processing_function_threads,
     )
     T_load = time.time() - start
@@ -389,35 +401,45 @@ def point_spread_function_cube_single_field(
         )
         timing_frames.append(timing_chan)
 
-        # The imaging weights are still in memory: take their statistics on
-        # the channel's Stokes planes.
-        start = time.time()
-        statistics_channels.append(
-            calculate_weight_statistics_single_field(
-                ps_chan, img_chan, processing_set_data_group_name
+        if beam_check_only:
+            psf_channels.append(
+                img_chan[
+                    [
+                        "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
+                        "UV_SAMPLING_NORMALIZATION",
+                    ]
+                ]
             )
-        )
-        T_weight_statistics += time.time() - start
+        else:
+            # The imaging weights are still in memory: take their statistics on
+            # the channel's Stokes planes.
+            start = time.time()
+            statistics_channels.append(
+                calculate_weight_statistics_single_field(
+                    ps_chan, img_chan, processing_set_data_group_name
+                )
+            )
+            T_weight_statistics += time.time() - start
 
-        # The beam fit labels its parameters with the beam_params_label
-        # coordinate but gives the variable the dimension beam_params; use the
-        # labelled dimension, as in the image store. The image is kept only to
-        # be written.
-        psf_chan = img_chan[
-            (["POINT_SPREAD_FUNCTION"] if image_store is not None else [])
-            + [
-                "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
-                "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
+            # The beam fit labels its parameters with the beam_params_label
+            # coordinate but gives the variable the dimension beam_params; use the
+            # labelled dimension, as in the image store. The image is kept only to
+            # be written.
+            psf_chan = img_chan[
+                (["POINT_SPREAD_FUNCTION"] if image_store is not None else [])
+                + [
+                    "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
+                    "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
+                ]
             ]
-        ]
-        if "beam_params" in psf_chan.dims:
-            psf_chan = psf_chan.rename({"beam_params": "beam_params_label"})
-        psf_channels.append(
-            psf_chan.assign_coords(
-                beam_params_label=img_chan["beam_params_label"].values
+            if "beam_params" in psf_chan.dims:
+                psf_chan = psf_chan.rename({"beam_params": "beam_params_label"})
+            psf_channels.append(
+                psf_chan.assign_coords(
+                    beam_params_label=img_chan["beam_params_label"].values
+                )
             )
-        )
-        psf_chan = None
+            psf_chan = None
         clear_cached_accessors(img_chan)
         for ms_chan in ps_chan.values():
             clear_cached_accessors(ms_chan)
@@ -454,22 +476,25 @@ def point_spread_function_cube_single_field(
 
     # The images have a single time plane; the properties are per channel and
     # Stokes plane.
-    properties = xr.merge(
-        [
-            psf_xds[
-                [
-                    "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
-                    "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
+    if beam_check_only:
+        properties = psf_xds
+    else:
+        properties = xr.merge(
+            [
+                psf_xds[
+                    [
+                        "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
+                        "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
+                    ]
                 ]
-            ]
-            .isel(time=0, drop=True)
-            .reset_coords(drop=True),
-            xr.concat(statistics_channels, dim="frequency"),
-        ],
-        join="exact",
-        compat="override",
-        combine_attrs="drop_conflicts",
-    )
+                .isel(time=0, drop=True)
+                .reset_coords(drop=True),
+                xr.concat(statistics_channels, dim="frequency"),
+            ],
+            join="exact",
+            compat="override",
+            combine_attrs="drop_conflicts",
+        )
 
     timing = pd.concat(timing_frames, ignore_index=True).sum(numeric_only=True)
     timing_df = pd.DataFrame({key: [value] for key, value in timing.items()})

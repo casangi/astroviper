@@ -27,7 +27,7 @@ def test_beam_limit_boundaries_are_shared(checker, value, mode):
     controls = {"primary_beam_limit": value}
     config = (
         {"cycle_control_params": controls}
-        if checker is check_model_update
+        if checker is not check_residual_update
         else controls
     )
     checker(config, mode=mode)
@@ -44,7 +44,7 @@ def test_beam_limits_reject_malformed_original_values(checker, value):
     controls = {"primary_beam_limit": value}
     config = (
         {"cycle_control_params": controls}
-        if checker is check_model_update
+        if checker is not check_residual_update
         else controls
     )
     with pytest.raises((TypeError, ValueError), match="primary_beam_limit"):

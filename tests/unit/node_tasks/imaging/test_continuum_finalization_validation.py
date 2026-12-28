@@ -26,7 +26,7 @@ processing = importlib.import_module(
 @pytest.mark.parametrize(
     "invalid,match",
     [
-        ({"primary_beam_limit": 1.1}, "primary_beam_limit"),
+        ({"cycle_control_params": {"primary_beam_limit": 1.1}}, "primary_beam_limit"),
         ({"restoration_output": "bogus"}, "restoration_output"),
         ({"prepared_continuum_image": "False"}, "prepared_continuum_image"),
         ({"fft_backend": "bogus"}, "fft_backend"),

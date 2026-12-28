@@ -922,6 +922,7 @@ class ImagerContinuum(Imager):
 
         Returns
         -------
-        timing_df : pandas.DataFrame or None
-            Restoration timing, or None when only finalizing the sky.
+        timing_df : pandas.DataFrame
+            One row with ``T_correct_sky_by_primary_beam`` for finalizing the
+            image products and ``T_restore`` when restoration runs.
         """

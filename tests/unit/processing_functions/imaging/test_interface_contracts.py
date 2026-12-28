@@ -888,16 +888,16 @@ def _fit_primary_beam_taylor(module, name, input_params):
         def check(result):
             assert isinstance(result, xr.Dataset)
             assert list(result.data_vars) == ["PRIMARY_BEAM_TAYLOR"]
+            if input_params and "cycle_control_params" in input_params:
+                assert (
+                    stages.calls[0]["primary_beam_limit"]
+                    == input_params["cycle_control_params"]["primary_beam_limit"]
+                )
 
         overrides = {"input_data": {"image": xr.Dataset()}}
         if input_params is not None:
             overrides["input_params"] = dict(input_params)
-        entries = (
-            {"input_params": ("primary_beam_limit",)}
-            if input_params and "primary_beam_limit" in input_params
-            else {}
-        )
-        return Case(check, overrides, entries)
+        return Case(check, overrides, {})
 
     return build
 
@@ -1099,7 +1099,10 @@ BUILDERS = {
     ("continuum_single_field", "fit_primary_beam_taylor"): _fit_primary_beam_taylor(
         MFS,
         "fit_mfs_primary_beam_taylor",
-        {"make_primary_beam_taylor": True, "primary_beam_limit": 0.3},
+        {
+            "make_primary_beam_taylor": True,
+            "cycle_control_params": {"primary_beam_limit": 0.3},
+        },
     ),
     ("continuum_single_field", "prepare_model_uv"): _mfs_prepare_model_uv,
     ("continuum_single_field", "imaging_conclude"): _mfs_imaging_conclude,

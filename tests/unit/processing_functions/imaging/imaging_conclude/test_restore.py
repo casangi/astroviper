@@ -423,7 +423,7 @@ class TestPrimaryBeamCorrectionInRestore:
         primary_beam = xds["PRIMARY_BEAM"].values
         return_df = restore_image(xds, restoration_output="both")
         corrected = xds["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"].values
-        inside = primary_beam >= 0.2
+        inside = primary_beam > 0.2
         # the true sky convolved with the beam: the restored image of the
         # model divided by the primary beam at the source, with no residual
         true_flux = model / np.where(inside, primary_beam, np.nan)
@@ -439,7 +439,7 @@ class TestPrimaryBeamCorrectionInRestore:
             corrected[inside], expected[inside], rtol=1e-5, atol=1e-6
         )
         assert np.isnan(corrected[~inside]).all()
-        assert xds.attrs["data_groups"]["restored"]["sky_primary_beam_corrected"] == (
+        assert xds.attrs["data_groups"]["primary_beam_corrected_restored"]["sky"] == (
             "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
         )
         assert list(return_df.columns) == ["T_restore", "T_correct_sky_by_primary_beam"]
@@ -513,25 +513,53 @@ class TestPrimaryBeamCorrectionInRestore:
             xds.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values,
         )
 
-    def test_zero_limit_excludes_zero_and_nonfinite_primary_beam_pixels(self):
-        """A zero cutoff cannot feed zero-beam NaNs through the model FFT."""
+    def test_native_restore_excludes_a_noisy_component_at_a_beam_null(self):
         residual, model = self._inputs()
         xds = _with_primary_beam(
             _make_restore_xds(beams=self.beams, residual=residual, model=model)
         )
-        primary_beam = xds.PRIMARY_BEAM.values
-        primary_beam[..., 0, 0] = np.nan
-
-        restore_image(
-            xds,
-            restoration_output="both",
-            primary_beam_limit=0.0,
-        )
+        xds.PRIMARY_BEAM.values[..., 0, :3] = [np.nan, 0.0, 1.8e-10]
+        reference = xds.copy(deep=True)
+        xds.SKY_MODEL.values[..., 0, 2] = 0.03
+        for image in (xds, reference):
+            restore_image(
+                image,
+                restoration_output="primary_beam_corrected",
+                primary_beam_limit=1e-3,
+            )
         corrected = xds.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values
-        supported = np.isfinite(primary_beam) & (primary_beam > 0.0)
-
+        supported = xds.PRIMARY_BEAM.values > 1e-3
         assert np.isfinite(corrected[supported]).all()
         assert np.isnan(corrected[~supported]).all()
+        np.testing.assert_array_equal(
+            corrected, reference.SKY_PRIMARY_BEAM_CORRECTED_RESTORED
+        )
+
+    def test_zero_cutoff_preserves_array_and_plane_output_buffers(self):
+        image = _with_primary_beam(_make_restore_xds())
+        model = image.SKY_MODEL.values
+        original = model.copy()
+        with pytest.raises(ValueError, match="below 1e-3"):
+            restore_image_arrays(
+                image.SKY_RESIDUAL.values,
+                model,
+                image.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values,
+                self.delta,
+                primary_beam=image.PRIMARY_BEAM.values,
+                primary_beam_limit=0,
+                output="both",
+                consume_model=True,
+            )
+        plane = (0, 0, 0)
+        with pytest.raises(ValueError, match="below 1e-3"):
+            primary_beam_corrected_plane(
+                image.PRIMARY_BEAM.values[plane],
+                0,
+                model[plane],
+                image.SKY_RESIDUAL.values[plane],
+                out=model[plane],
+            )
+        np.testing.assert_array_equal(model, original)
 
     def test_limit_dtype_and_missing_beam(self):
         residual, model = self._inputs(dtype=np.float64)
@@ -553,7 +581,7 @@ class TestPrimaryBeamCorrectionInRestore:
         )
         restore_image(xds, restoration_output="both")
         primary_beam = xds["PRIMARY_BEAM"].values
-        inside = primary_beam >= 0.2
+        inside = primary_beam > 0.2
         expected = (model + residual) / primary_beam
         np.testing.assert_allclose(
             xds["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"].values[inside],
@@ -639,9 +667,16 @@ def test_cube_restoration_selector_matches_both_products(
             else:
                 np.testing.assert_array_equal(image[name], reference[name])
             assert image[name].dtype == dtype
-    assert image.attrs["data_groups"]["restored"]["sky"] == (
-        "SKY_RESTORED" if apparent else "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
-    )
+    groups = image.attrs["data_groups"]
+    assert ("restored" in groups) == apparent
+    assert ("primary_beam_corrected_restored" in groups) == corrected
+    if apparent:
+        assert groups["restored"]["sky"] == "SKY_RESTORED"
+    if corrected:
+        assert (
+            groups["primary_beam_corrected_restored"]["sky"]
+            == "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
+        )
     if not apparent or not consume_model:
         xr.testing.assert_identical(image.SKY_MODEL, model)
 
@@ -721,7 +756,7 @@ def _divided(plane, primary_beam_plane, outside, dtype=np.float64):
         plane,
         primary_beam_plane,
         out=np.full(plane.shape, outside, dtype=dtype),
-        where=primary_beam_plane >= 0.2,
+        where=primary_beam_plane > 0.2,
     )
 
 
@@ -829,7 +864,7 @@ def test_target_restore_matches_the_float64_construction(
                 np.nan,
             ),
             "SKY_PRIMARY_BEAM_CORRECTED_RESTORED": np.where(
-                (primary_beam_plane >= 0.2) & finite,
+                (primary_beam_plane > 0.2) & finite,
                 model_part
                 + convolved(
                     _divided(residual_zero, primary_beam_plane, 0.0), transform
@@ -935,7 +970,7 @@ def test_point_source_in_the_residual_keeps_its_peak(output, dtype):
 def test_a_nan_residual_pixel_is_the_only_nonfinite_pixel(output, dtype, consume_model):
     xds = _target_inputs(dtype)
     xds.SKY_RESIDUAL.values[0, 0, 0, 10, 50] = np.nan
-    inside = xds.PRIMARY_BEAM.values >= 0.2
+    inside = xds.PRIMARY_BEAM.values > 0.2
     restored = _restored(xds, output, consume_model, TARGET)
     expected = np.zeros(inside.shape, dtype=bool)
     expected[0, 0, 0, 10, 50] = True
@@ -949,23 +984,18 @@ def test_a_nan_residual_pixel_is_the_only_nonfinite_pixel(output, dtype, consume
 
 @pytest.mark.parametrize("output", ["primary_beam_corrected", "both"])
 def test_an_overflowing_quotient_is_the_only_nonfinite_pixel(output):
-    """At ``primary_beam_limit=0`` (with a target it passes only with
-    ``input_checked=True``) a residual of 10 over a primary beam of 1e-38
-    overflows ``R / P`` in single precision. That pixel is left out of the
-    transform and NaN, as a non-finite residual pixel; the rest of the
-    corrected plane stays finite."""
+    """A residual whose quotient overflows float32 is excluded from the transform."""
     xds = _target_inputs(np.float32)
-    xds.PRIMARY_BEAM.values[0, 0, 0, 30, 30] = 1e-38
-    xds.SKY_RESIDUAL.values[0, 0, 0, 30, 30] = 10.0
-    expected = ~(xds.PRIMARY_BEAM.values > 0)
+    xds.PRIMARY_BEAM.values[0, 0, 0, 30, 30] = 0.002
+    xds.SKY_RESIDUAL.values[0, 0, 0, 30, 30] = 1e36
+    expected = ~(xds.PRIMARY_BEAM.values > 1e-3)
     expected[0, 0, 0, 30, 30] = True
     with np.errstate(over="ignore"):
         restore_image(
             xds,
             restoration_output=output,
             restoring_beam=TARGET,
-            primary_beam_limit=0.0,
-            input_checked=True,
+            primary_beam_limit=1e-3,
         )
     corrected = xds.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values
     np.testing.assert_array_equal(np.isnan(corrected), expected)
@@ -1084,7 +1114,7 @@ def test_target_equal_within_the_tolerance_scales_the_residual(
             np.testing.assert_array_equal(
                 restored["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"][0, 0, q], expected
             )
-            assert np.isfinite(expected[primary_beam_plane >= 0.2]).all()
+            assert np.isfinite(expected[primary_beam_plane > 0.2]).all()
         if output != "primary_beam_corrected":
             expected = convolve_with_clean_beam(model[0, 0, q], kernel_ft, 1)
             expected += residual[0, 0, q] * ratio
@@ -1263,28 +1293,23 @@ def test_restoring_beam_in_arcseconds_is_refused_on_a_direct_call():
 
 
 @pytest.mark.parametrize("output", ["primary_beam_corrected", "both"])
-def test_a_corrected_restore_to_a_target_refuses_a_cutoff_below_1e_3(output):
-    """Accepted: the cutoff 1e-3, the apparent image alone and no target."""
+@pytest.mark.parametrize("beam", [None, TARGET], ids=["native", "target"])
+def test_a_corrected_restore_refuses_a_cutoff_below_1e_3(output, beam):
     for limit in (0.0, 1e-4, np.nextafter(1e-3, 0.0)):
         with pytest.raises(ValueError, match="below 1e-3"):
             restore_image(
                 _target_inputs(np.float32),
                 restoration_output=output,
-                restoring_beam=TARGET,
+                restoring_beam=beam,
                 primary_beam_limit=limit,
             )
         restore_image(
-            _target_inputs(np.float32), restoring_beam=TARGET, primary_beam_limit=limit
-        )
-        restore_image(
-            _target_inputs(np.float32),
-            restoration_output=output,
-            primary_beam_limit=limit,
+            _target_inputs(np.float32), restoring_beam=beam, primary_beam_limit=limit
         )
     restore_image(
         _target_inputs(np.float32),
         restoration_output=output,
-        restoring_beam=TARGET,
+        restoring_beam=beam,
         primary_beam_limit=1e-3,
     )
 

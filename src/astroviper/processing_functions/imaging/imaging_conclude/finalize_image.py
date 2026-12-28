@@ -1,7 +1,7 @@
 """Public flat-sky image products shared by cube, MFS, and MVC workflows."""
 
 import copy
-import time
+from time import perf_counter
 
 import numpy as np
 import xarray as xr
@@ -28,12 +28,35 @@ def _role(image, group, role):
 
 
 def _divide_by_beam(image, beam, limit, outside):
-    supported = np.isfinite(beam) & (beam > 0) & (beam >= limit)
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        result = xr.where(supported, image / beam, outside).astype(image.dtype)
-    result = result.where(np.isfinite(result), outside).transpose(*image.dims)
-    result.attrs = dict(image.attrs)
-    return result
+    """Divide into a new image using only one spatial plane of scratch."""
+
+    from astroviper.processing_functions.image_analysis.make_mask import (
+        primary_beam_support,
+    )
+
+    def divide_planes(values, beams):
+        beams = np.broadcast_to(beams, values.shape)
+        divided = np.empty_like(values)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            for index in np.ndindex(values.shape[:-2]):
+                response, target = beams[index], divided[index]
+                np.divide(values[index], response, out=target)
+                inside = primary_beam_support(response, limit)
+                inside &= np.isfinite(target)
+                np.copyto(target, outside, where=~inside)
+        return divided
+
+    # Put l and m last even for transposed input. Xarray aligns the beam by
+    # name and runs the same plane loop within each block of a lazy image.
+    divided = xr.apply_ufunc(
+        divide_planes,
+        image.transpose(..., "l", "m"),
+        beam,
+        dask="parallelized",
+        output_dtypes=[image.dtype],
+    ).transpose(*image.dims)
+    divided.attrs = dict(image.attrs)
+    return divided
 
 
 def multiply_taylor_polynomials(image, beam):
@@ -336,8 +359,8 @@ def restore_finalized_image(
     image_data_group_in_residual_name, image_data_group_in_model_name : str, optional
         Groups containing the finalized inputs.
     image_data_group_out_restore_name : str, optional
-        Group for the requested restored image. With both, a separate
-        primary_beam_corrected_restored group registers the flat-sky product.
+        Group for the apparent restored image. The corrected image uses
+        ``primary_beam_corrected_restored``.
     apparent_inputs : dict or None, optional
         Temporary apparent inputs from finalize_image_products. Entries are
         consumed during restoration and are not retained in the result. When
@@ -368,6 +391,7 @@ def restore_finalized_image(
         _cube_planes_without_data,
         _residual_to_beam,
         _restored_beam_variable,
+        _restored_sky_groups,
         restore_image_arrays,
     )
     from astroviper.utils.io.planes_without_fit import (
@@ -380,18 +404,23 @@ def restore_finalized_image(
         raise ValueError("Restoration requires finalized flat-sky image products")
     if restoration_output not in ("apparent", "primary_beam_corrected", "both"):
         raise ValueError("Unsupported restoration_output")
+    sky_groups = _restored_sky_groups(
+        restoration_output, image_data_group_out_restore_name
+    )
+    if restoration_output in ("primary_beam_corrected", "both"):
+        from astroviper.processing_functions.imaging.config_check.predicates import (
+            check_primary_beam_limit,
+        )
+
+        check_primary_beam_limit(
+            img_xds.attrs["primary_beam_limit"], corrected_restore=True
+        )
     if restoring_beam is not None:
         from astroviper.processing_functions.imaging.config_check.predicates import (
             check_restoring_beam,
             check_restoring_beam_within_image,
         )
 
-        if restoration_output in ("primary_beam_corrected", "both"):
-            from astroviper.processing_functions.imaging.config_check.predicates import (
-                check_restoring_beam_primary_beam_limit,
-            )
-
-            check_restoring_beam_primary_beam_limit(img_xds.attrs["primary_beam_limit"])
         check_restoring_beam(restoring_beam)
         check_restoring_beam_within_image(
             restoring_beam,
@@ -401,7 +430,7 @@ def restore_finalized_image(
                 img_xds.m.values[1] - img_xds.m.values[0],
             ],
         )
-    start = time.time()
+    start = perf_counter()
     out = img_xds.copy(deep=False)
     out.attrs = copy.deepcopy(img_xds.attrs)
     rg, mg = image_data_group_in_residual_name, image_data_group_in_model_name
@@ -436,15 +465,10 @@ def restore_finalized_image(
         # Keeping them on the imager too pins the residual through both FFTs.
         cube_owner.update(img_xds)
         cube_owner.attrs = img_xds.attrs.copy()
-    restored_names = []
-    if restoration_output in ("primary_beam_corrected", "both"):
-        restored_names.append("SKY_PRIMARY_BEAM_CORRECTED_RESTORED")
-    if restoration_output in ("apparent", "both"):
-        restored_names.append("SKY_RESTORED")
     # Finish flat-noise restoration first in the cube imager: its temporary
     # model can become the output, and its residual is released before the
     # flat-sky output and convolution scratch are allocated.
-    order = reversed(restored_names) if consume_cube_inputs else restored_names
+    order = reversed(sky_groups) if consume_cube_inputs else sky_groups
     for name in order:
         is_apparent = name == "SKY_RESTORED"
         consume_model = False
@@ -547,13 +571,8 @@ def restore_finalized_image(
         for k, v in out.attrs["data_groups"][rg].items()
         if k not in ("sky", "date", "description", "beam_fit_params_sky")
     }
-    for name in restored_names:
+    for name, group_name in sky_groups.items():
         is_corrected = name == "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
-        group_name = (
-            "primary_beam_corrected_restored"
-            if is_corrected and restoration_output == "both"
-            else image_data_group_out_restore_name
-        )
         group = {
             **shared,
             "sky": name,
@@ -570,7 +589,7 @@ def restore_finalized_image(
     for coordinate in img_xds.coords:
         if coordinate in out.coords:
             out[coordinate].attrs = copy.deepcopy(img_xds[coordinate].attrs)
-    return out, pd.DataFrame({"T_restore": [time.time() - start]})
+    return out, pd.DataFrame({"T_restore": [perf_counter() - start]})
 
 
 def public_continuum_layout(img_xds):
@@ -701,7 +720,9 @@ def conclude_image(
     image_data_group_out_restore_name="restored",
     defer_beam_fallback=False,
 ):
-    """Finalize the imager-owned dataset in place and return its optional restore timing."""
+    """Finalize the imager-owned dataset in place and time finalization and restoration separately."""
+    import pandas as pd
+
     apparent_inputs = (
         {} if restore and restoration_output in ("apparent", "both") else None
     )
@@ -732,6 +753,7 @@ def conclude_image(
                     abs(float(img_xds.l.values[1] - img_xds.l.values[0])),
                 )
 
+    start = perf_counter()
     result = finalize_image_products(
         img_xds,
         prepare_sky=prepare_sky,
@@ -742,7 +764,7 @@ def conclude_image(
         image_data_group_in_model_name=image_data_group_in_model_name,
         apparent_inputs=apparent_inputs,
     )
-    timing = None
+    finalization_seconds = perf_counter() - start
     if restore:
         consume_cube_inputs = continuum_mode is None and result is not img_xds
         result, timing = restore_finalized_image(
@@ -759,6 +781,9 @@ def conclude_image(
             consume_cube_inputs=consume_cube_inputs,
             cube_owner=img_xds if consume_cube_inputs else None,
         )
+    else:
+        timing = pd.DataFrame(index=[0])
+    timing["T_correct_sky_by_primary_beam"] = finalization_seconds
     if continuum_mode is not None:
         result = public_continuum_layout(result)
 

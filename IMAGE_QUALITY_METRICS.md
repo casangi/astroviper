@@ -57,19 +57,22 @@ middle channel.
 
 `calculate_primary_beam_annulus_statistics(img_xds, annulus_limits, mask_union)`
 measures every `(time, frequency, polarization)` plane of the image of the data
-group (default `restored`) in the pixels where the plane's own primary beam
+group (by default `restored` if present, otherwise
+`primary_beam_corrected_restored`) in the pixels where the plane's own primary beam
 lies strictly between the two levels, compared in double precision as in
 CASA's mask expressions, and where the image is finite. The pipeline measures
 the restored image of its last `tclean` run without primary beam correction
 (`.image`, or `.image.tt0` for multi-term imaging; `cleanbox.py:33-36, 155-162`).
 
-In memory, the cube imager's `restored` group names that image, its primary
-beam and its mask, unless `restoration_output="primary_beam_corrected"`, which
-keeps only the corrected image. In an image store the `restored` group names
-only the restored image, the primary beam is in the `residual` group, and the
-mask is written only when `image_data_variables_keep` asks for it; to measure a
-stored image, a caller adds a data group that names the restored image, the
-primary beam and the mask.
+The metric reads `sky_convention` from the group's sky variable and measures
+flat-noise pixels. For the default `restoration_output="primary_beam_corrected"`,
+it multiplies the flat-sky pixels by the group's power primary beam before
+clipping. Apparent and legacy untagged pixels are already flat-noise.
+The `restored` group names the apparent image and
+`primary_beam_corrected_restored` names the corrected image. A group is
+published only when its image is requested.
+On a reopened cube, both groups carry the primary beam and clean mask roles
+when those variables were saved.
 
 The selected pixels are clipped with Chauvenet's criterion and reduced to
 CASA's statistics: `n_pixels` [`npts`]; `rms`, the square root of the mean
@@ -90,7 +93,7 @@ statistics.
 
 The mask must be a clean mask. Without a user or automatic clean mask the cube
 imager's `mask` role names a primary beam mask, true wherever the primary beam
-is above `primary_beam_limit` times its peak, while the pipeline measures the
+gain is finite and exceeds `cycle_control_params["primary_beam_limit"]`. The pipeline measures the
 whole annulus of an image cleaned without a clean mask (`cleanmask` `''` or
 `'pb'`); callers leave the role out for such an image.
 

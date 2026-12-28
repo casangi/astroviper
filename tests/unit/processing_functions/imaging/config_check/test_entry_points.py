@@ -85,6 +85,7 @@ def test_node_tasks_check_their_workflow_settings_before_reading_data(kind):
         for n, p in inspect.signature(function).parameters.items()
         if p.default is inspect.Parameter.empty
     }
+    arguments["cycle_control_params"] = {}
     arguments["io_engine"] = "bogus"
     with pytest.raises(ValueError, match="io_engine"):
         function(**arguments)

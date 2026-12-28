@@ -230,12 +230,9 @@ def test_mtmfs_restoration_uses_principal_residual_copy(dtype):
         )
     assert "ALPHA" not in result
     result = analyze_restored_for_numerics(result)
-    np.testing.assert_allclose(result.ALPHA, coefficients[1] / coefficients[0])
-    np.testing.assert_allclose(
-        result.ALPHA_ERROR,
-        abs(coefficients[1] / coefficients[0]) * np.sqrt(2.0),
-        rtol=1e-6,
-    )
+    # A spatially uniform residual alone is everywhere at one RMS.
+    assert result.ALPHA.isnull().all()
+    assert result.ALPHA_ERROR.isnull().all()
     for term, coefficient in enumerate(coefficients):
         np.testing.assert_allclose(
             result.SKY_RESIDUAL.isel(taylor_term=term), coefficient / 0.5, rtol=1e-6
@@ -250,11 +247,8 @@ def test_restoration_creates_alpha_error_and_beta(dtype):
     nl, nm = image.sizes["l"], image.sizes["m"]
     image = image.drop_dims("taylor_term").assign_coords(taylor_term=np.arange(3))
     dims = ("time", "taylor_term", "polarization", "l", "m")
-    residual = np.empty((1, 3, 1, nl, nm), dtype=dtype)
-    residual[:, 0] = 2.0
-    residual[:, 1] = 1.0
-    residual[:, 2] = 3.0
-    residual[0, :, 0, 0, 0] = (0.1, 1.0, 3.0)
+    residual = np.full((1, 3, 1, nl, nm), 0.1, dtype=dtype)
+    residual[0, :, 0, nl // 2, nm // 2] = (2.0, 1.0, 3.0)
     image["SKY_RESIDUAL"] = (dims, residual)
     image["SKY_MODEL"] = (dims, np.zeros_like(residual))
 
@@ -268,13 +262,13 @@ def test_restoration_creates_alpha_error_and_beta(dtype):
     assert result.ALPHA.dtype == dtype
     assert result.ALPHA_ERROR.dtype == dtype
     assert result.BETA.dtype == dtype
-    np.testing.assert_allclose(result.ALPHA.values[0, 0, 1:, 1:], 0.5)
+    np.testing.assert_allclose(result.ALPHA.values[0, 0, nl // 2, nm // 2], 0.5)
     np.testing.assert_allclose(
-        result.ALPHA_ERROR.values[0, 0, 1:, 1:],
+        result.ALPHA_ERROR.values[0, 0, nl // 2, nm // 2],
         0.5 * np.sqrt(2.0),
         rtol=1e-6,
     )
-    np.testing.assert_allclose(result.BETA.values[0, 0, 1:, 1:], 1.625)
+    np.testing.assert_allclose(result.BETA.values[0, 0, nl // 2, nm // 2], 1.625)
     assert np.isnan(result.ALPHA.values[0, 0, 0, 0])
     assert np.isnan(result.ALPHA_ERROR.values[0, 0, 0, 0])
     assert np.isnan(result.BETA.values[0, 0, 0, 0])
@@ -634,15 +628,16 @@ def test_native_mtmfs_adds_its_components_to_the_model(n_taylor_terms, dtype):
 def test_native_mtmfs_cleans_the_support_the_stop_test_measures(
     monkeypatch, params, limit
 ):
-    """Without a mask, MT-MFS cleans the pixels where the primary beam is at
-    least primary_beam_limit (default 0) times its peak and not 0, exactly
+    """Without a mask, MT-MFS cleans the pixels where the primary beam has
+    a finite gain above the absolute primary_beam_limit (default 0), exactly
     those the stop test measures."""
     image, _ = _native_mtmfs_continuum_image(2, (8, 8), np.float64, "primary_beam")
-    primary_beam = np.linspace(1.0, 0.0, 64).reshape(8, 8)  # ends on 0
+    primary_beam = np.linspace(0.8, 0.0, 64).reshape(8, 8)
+    primary_beam[0, 1:4] = (0.19, 0.2, 0.5)
     primary_beam[7, 6] = np.nan
     image["PRIMARY_BEAM"] = (("l", "m"), primary_beam)
     with np.errstate(invalid="ignore"):
-        expected = (primary_beam >= limit) & (primary_beam != 0)
+        expected = (primary_beam > limit) & (primary_beam != 0)
     masks = []
 
     def native_clean(residual, psf, model, **kwargs):
@@ -667,7 +662,7 @@ def test_native_mtmfs_cleans_the_support_the_stop_test_measures(
         image, "mtmfs", {"max_iter": 5, "gain": 0.1, "scales": [0.0], **params}
     )
 
-    assert expected.sum() == {0.0: 62, 0.2: 51, 0.5: 32}[limit]
+    assert expected.any() and not expected.all()
     assert len(masks) == 4
     for mask in masks:
         np.testing.assert_array_equal(mask, expected)
@@ -680,7 +675,7 @@ def test_cube_deconvolvers_clean_the_support_the_stop_test_measures(
     monkeypatch, deconvolver
 ):
     """With a clean mask, Högbom and Asp clean its pixels where the primary
-    beam is at least primary_beam_limit times its peak, exactly those the
+    beam exceeds the absolute primary_beam_limit, exactly those the
     stop test measures."""
     image, _, _ = make_single_term_continuum_image()
     primary_beam = np.linspace(1.0, 0.0, 25 * 21).reshape(25, 21)
@@ -688,7 +683,7 @@ def test_cube_deconvolvers_clean_the_support_the_stop_test_measures(
     image["MASK"] = xr.ones_like(image.SKY_RESIDUAL, dtype=bool)
     image.attrs["data_groups"]["residual"]["mask"] = "MASK"
     params = {"max_iter": 1, "primary_beam_limit": 0.2}
-    expected = primary_beam >= 0.2
+    expected = primary_beam > 0.2
     masks = []
 
     def cube_backend(cube, *args, **kwargs):
@@ -1340,7 +1335,7 @@ def test_restoration_rejects_remaining_invalid_layouts(fault, message):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_pb_correction_cutoff_includes_exact_boundary(dtype):
+def test_pb_correction_cutoff_excludes_exact_boundary(dtype):
     limit = dtype(0.25)
     values = np.array(
         [np.nextafter(limit, dtype(0)), limit, np.nextafter(limit, dtype(1)), np.nan],
@@ -1366,7 +1361,7 @@ def test_pb_correction_cutoff_includes_exact_boundary(dtype):
         result.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(time=0, polarization=0).values
     )
     np.testing.assert_array_equal(finite[:, :, 0::4], False)
-    np.testing.assert_array_equal(finite[:, :, 1::4], True)
+    np.testing.assert_array_equal(finite[:, :, 1::4], False)
     np.testing.assert_array_equal(finite[:, :, 2::4], True)
     np.testing.assert_array_equal(finite[:, :, 3::4], False)
 

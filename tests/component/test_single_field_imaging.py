@@ -504,6 +504,7 @@ def _image_params(ps_xdt):
 def _check_imaging_dict(
     imaging_dict,
     expected,
+    img_av_xds,
     rtol=1e-5,
     atol=1e-8,
     loose_fields=frozenset(),
@@ -515,7 +516,9 @@ def _check_imaging_dict(
     given as an ``(imaging, model_update)`` tuple. Integer fields (max_iter, iter_done,
     masksum), string fields (stokes, stop_description) and the stop code are
     compared exactly; every other (floating-point) field -- scalar or per-cycle
-    history list -- is compared with ``np.allclose`` at ``rtol``/``atol``.
+    history list -- in the reference record is compared with ``np.allclose``
+    at ``rtol``/``atol``. The final flat-noise RMS is checked against the
+    saved residual and primary beam for each plane.
 
     Fields named in ``loose_fields`` are instead compared by MAGNITUDE at
     ``loose_rtol`` with a peak-scaled ``atol`` (``loose_rtol * max|expected|``).
@@ -534,13 +537,28 @@ def _check_imaging_dict(
     assert set(actual) == set(expected), (
         f"imaging_dict planes {sorted(actual)} != expected {sorted(expected)}"
     )
+    flat_noise = img_av_xds["SKY_RESIDUAL"] * img_av_xds["PRIMARY_BEAM"]
+    mean_square = (flat_noise.where(np.isfinite(flat_noise)) ** 2).mean(
+        dim=("l", "m"), skipna=True, dtype=np.float64
+    )
+    expected_rms = (
+        np.sqrt(mean_square).transpose("time", "polarization", "frequency").values
+    )
     for key, exp_fields in expected.items():
         got = actual[key]
+        required_fields = exp_fields.keys() | {"final_flat_noise_rms"}
         # the per-cycle statistics of the residual, the times of the cycle and
         # the component counts are not pinned
-        assert set(exp_fields) <= set(got) and set(got) - set(exp_fields) <= (
+        assert required_fields <= set(got) and set(got) - required_fields <= (
             UNPINNED_RECORD_FIELDS
-        ), f"plane {key}: fields {sorted(got)} != expected {sorted(exp_fields)}"
+        ), f"plane {key}: fields {sorted(got)} != expected {sorted(required_fields)}"
+        np.testing.assert_allclose(
+            got["final_flat_noise_rms"],
+            expected_rms[key],
+            rtol=1e-12,
+            atol=0,
+            err_msg=f"plane {key} final_flat_noise_rms",
+        )
         for field, exp_val in exp_fields.items():
             val = got[field]
             if field == "stop_code":
@@ -862,11 +880,15 @@ def _compare_to_truth(
     ):
         # The archived references contain apparent-sky values even outside the
         # beam cutoff. The public cube has no recoverable residual there.
-        supported = truth_xds.PRIMARY_BEAM >= PRIMARY_BEAM_LIMIT
+        supported = np.isfinite(truth_xds.PRIMARY_BEAM) & (
+            truth_xds.PRIMARY_BEAM > PRIMARY_BEAM_LIMIT
+        )
 
         def comparison_view(image):
             if image.attrs.get("public_image_convention") == "flat_sky":
-                beam_support = image.PRIMARY_BEAM >= PRIMARY_BEAM_LIMIT
+                beam_support = np.isfinite(image.PRIMARY_BEAM) & (
+                    image.PRIMARY_BEAM > PRIMARY_BEAM_LIMIT
+                )
                 for name in ("SKY_MODEL", "SKY_RESIDUAL"):
                     if name not in image:
                         continue
@@ -1033,6 +1055,27 @@ def test_single_field_imaging_niter0(plot_saver, processing_function_threads):
     print("imaging_dict (global channel numbering):")
     print_imaging_dict(imaging_dict["deconvolution"])
     _check_image_statistics(imaging_dict, img_av_xds, expect_mask=False)
+
+    # Cycle control measures the apparent dirty residual before publication.
+    # With the default cutoff the two brightest Q pixels in channels 0 and 1
+    # lie outside the mask. The archived v9 apparent image retains those pixels.
+    record = imaging_dict["deconvolution"]
+    apparent = apparent_model_and_residual_for_numerics(truth_xds)
+    for plane, fields in record.items():
+        index = dict(time=plane.time, frequency=plane.chan, polarization=plane.pol)
+        beam = truth_xds.PRIMARY_BEAM.isel(index).values
+        inside = np.isfinite(beam) & (beam > PRIMARY_BEAM_LIMIT)
+        residual = np.abs(apparent.SKY_RESIDUAL.isel(index).values)
+        assert fields["masksum"] == [np.count_nonzero(inside)]
+        np.testing.assert_allclose(
+            fields["peakres"], [residual[inside].max()], rtol=TRUTH_RTOL
+        )
+    # The public flat-sky image blanks these pixels. Pin the full-plane peaks
+    # from the v9 reference independently of that output convention.
+    for channel, peak in enumerate((0.121046065865332, 0.11798320767823187)):
+        np.testing.assert_allclose(
+            record[(0, 1, channel)]["peakres_nomask"], [peak], rtol=TRUTH_RTOL
+        )
 
     _compare_to_truth(
         img_av_xds,
@@ -1293,7 +1336,7 @@ def test_single_field_imaging_niter100(plot_saver, processing_function_threads):
     print("imaging_dict (global channel numbering):")
     print_imaging_dict(imaging_dict["deconvolution"])
     _check_imaging_dict(
-        imaging_dict["deconvolution"], EXPECTED_DECONVOLVE_DICT_NITER100
+        imaging_dict["deconvolution"], EXPECTED_DECONVOLVE_DICT_NITER100, img_av_xds
     )
     _check_image_statistics(imaging_dict, img_av_xds, expect_mask=True)
 
@@ -1355,7 +1398,7 @@ def test_single_field_imaging_max_cycles0(plot_saver, processing_function_thread
     primary_beam_limit = _CONFIGS["max_cycles0"]["cycle_control_params"][
         "primary_beam_limit"
     ]
-    masksums = (primary_beam >= primary_beam_limit * np.nanmax(primary_beam)).sum(
+    masksums = (np.isfinite(primary_beam) & (primary_beam > primary_beam_limit)).sum(
         axis=(-2, -1)
     )
     for key, fields in deconv.items():
@@ -1437,6 +1480,7 @@ def test_single_field_imaging_multi_cycle(
         _check_imaging_dict(
             imaging_dict["deconvolution"],
             expected_dict,
+            img_av_xds,
             loose_fields=loose_fields,
             loose_rtol=MULTI_CYCLE_SINGLE_DICT_RTOL,
         )

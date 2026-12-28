@@ -40,6 +40,9 @@ from astroviper.node_tasks.imaging.find_continuum_ultra import (
     reduce_find_continuum_channel_rows,
     write_region_masks,
 )
+from astroviper.processing_functions.image_analysis.flat_noise_image import (
+    flat_noise_needs_beam,
+)
 from astroviper.processing_functions.imaging.find_continuum_ultra.numerics import (
     channels_of_ranges,
 )
@@ -95,6 +98,8 @@ class FindContinuumUltraLayout(NamedTuple):
     tile_shape: tuple  # (l, m) of the residual's read units
     value_dtypes: dict  # {"sky": ..., "primary_beam": ...} dtype names
     read_unit_planes: int  # channels of a read unit within a task
+    flat_sky: bool
+    beam_tile_rows: int  # height of one spatial read unit of the primary beam
 
 
 class PassRecord(NamedTuple):
@@ -266,6 +271,8 @@ def plan_find_continuum_ultra_layout(
         channel_range=[start, stop],
         tile_shape=tuple(sky.chunks[-2:]),
         value_dtypes={role: array.dtype.name for role, array in arrays.items()},
+        flat_sky=flat_noise_needs_beam(sky.attrs),
+        beam_tile_rows=arrays["primary_beam"].chunks[-2],
         read_unit_planes=min(
             sky.chunks[1], max(map(len, chunks["data_chunks"].values()))
         ),
@@ -279,11 +286,12 @@ def plan_find_continuum_ultra_layout(
             1,
             sky.dtype.itemsize,
             arrays["primary_beam"].dtype.itemsize,
-            False,
+            layout.flat_sky,
             1,
             False,
             0.0,
             layout.read_unit_bytes,
+            beam_tile_rows=layout.beam_tile_rows,
         ),
         layout.memory_per_thread_bytes,
     )
@@ -426,11 +434,12 @@ def run_first_round_pass(
             window_xds.sizes["m"],
             planes,
             *_itemsizes(layout),
-            compute_masks,
+            compute_masks or layout.flat_sky,
             0,
             compute_moments,
             0.0,
             layout.read_unit_bytes,
+            beam_tile_rows=None if compute_masks else layout.beam_tile_rows,
         ),
         layout,
     )
@@ -567,7 +576,8 @@ def run_spectrum_pass(
     if scaled_mad:
         regions["SCALED_MAD_REGION"] = spectrum_regions.scaled_mad_region
     levels = spectrum_regions.scaled_mad_primary_beam_levels
-    read_primary_beam = scaled_mad and levels is not None
+    normalize_by_beam_level = scaled_mad and levels is not None
+    read_primary_beam = layout.flat_sky or normalize_by_beam_level
     pass_kind = "spectrum"
     planes_per_batch, task_bytes = plan_planes_per_batch(
         lambda planes: find_continuum_ultra_task_bytes(
@@ -581,6 +591,7 @@ def run_spectrum_pass(
             False,
             _gather_fraction(regions),
             layout.read_unit_bytes,
+            beam_tile_rows=None if normalize_by_beam_level else layout.beam_tile_rows,
         ),
         layout,
     )
@@ -719,11 +730,12 @@ def run_selection_moments_pass(
             window_xds.sizes["m"],
             planes,
             *_itemsizes(layout),
-            False,
+            layout.flat_sky,
             len(regions),
             True,
             _gather_fraction(regions),
             layout.read_unit_bytes,
+            beam_tile_rows=layout.beam_tile_rows,
         ),
         layout,
     )
@@ -977,7 +989,7 @@ def _itemsizes(layout):
 
 def _variables_read(layout, read_primary_beam):
     """The data variables a pass reads."""
-    roles = _ROLES if read_primary_beam else _ROLES[:1]
+    roles = _ROLES if read_primary_beam or layout.flat_sky else _ROLES[:1]
     return ", ".join(sorted(layout.variables[role] for role in roles))
 
 

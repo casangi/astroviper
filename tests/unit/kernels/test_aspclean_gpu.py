@@ -146,9 +146,10 @@ TOOL = REPO / "src/astroviper/_kernels/fast/aspclean/tools/check_device_blocks.p
 #: package's import of its extension by module path, so that a build without
 #: it skips its tests; then #499's AArch64 floating-point state, b5084819;
 #: then #499's macOS and packaging changes to the build files, 1500efaf;
-#: then the cube driver's workers on run_threads, e627a735).
+#: then the cube driver's workers on run_threads, e627a735, and the fast
+#: cleaner's snapshot-byte counters, 2c5ef0f6).
 #: Its device-only files (the tool's DEVICE_ONLY) are listed, not compared.
-BASE = "e627a735"
+BASE = "2c5ef0f6"
 ENTRIES = fast_suite.ENTRIES
 DEV = {entry: getattr(dev, entry) for entry in ENTRIES}
 

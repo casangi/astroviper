@@ -15,6 +15,10 @@ import re
 
 import numpy as np
 
+from astroviper.processing_functions.image_analysis.flat_noise_image import (
+    flat_noise_image,
+    flat_noise_needs_beam,
+)
 from astroviper.processing_functions.image_analysis.statistics.chauvenet import (
     chauvenet_sample,
 )
@@ -633,12 +637,12 @@ def find_continuum_cube_reductions(
     channel_index : numpy.ndarray
         Channel index (as in the requests) of every frequency of ``img_xds``.
     primary_beam : str, optional
-        Data variable of ``img_xds`` holding the primary beam; needed with
-        ``primary_beam_limit``.
+        Data variable of ``img_xds`` holding the primary beam, required for flat-sky
+        pixels or a primary beam limit.
     primary_beam_limit : float, optional
         Pixels where the primary beam is below this level are masked in every
         cube, as in the cubes ``tclean`` makes with ``pblimit``. ``None``
-        (default): the cubes as they are.
+        (default) applies no additional mask.
 
     Returns
     -------
@@ -661,8 +665,15 @@ def find_continuum_cube_reductions(
         name: np.asarray(img_xds[variable].transpose(..., "l", "m").values)[0, :, 0]
         for name, variable in variables.items()
     }
+    attrs = {name: img_xds[variable].attrs for name, variable in variables.items()}
     beam = None
-    if primary_beam_limit is not None:
+    if primary_beam_limit is not None or any(
+        flat_noise_needs_beam(metadata) for metadata in attrs.values()
+    ):
+        if primary_beam is None:
+            raise ValueError(
+                "A primary beam variable is required for masking or flat-sky input"
+            )
         beam = np.asarray(img_xds[primary_beam].transpose(..., "l", "m").values)[
             0, :, 0
         ]
@@ -696,10 +707,17 @@ def find_continuum_cube_reductions(
         needed = [k for k, s in enumerate(selections) if s is None or s[position]]
         if not needed:
             continue
-        outside = None if beam is None else beam[position] < primary_beam_limit
-        planes = {}
+        outside = (
+            None if primary_beam_limit is None else beam[position] < primary_beam_limit
+        )
+        planes, native_planes = {}, {}
         for name in set().union(*(cube_names[k] for k in needed)):
-            planes[name] = raw[name][position].astype(np.float64)
+            native_planes[name] = flat_noise_image(
+                raw[name][position],
+                None if beam is None else beam[position],
+                sky_attrs=attrs[name],
+            )
+            planes[name] = native_planes[name].astype(np.float64)
             if outside is not None:
                 planes[name][outside] = np.nan
         finite = {name: np.isfinite(plane) for name, plane in planes.items()}
@@ -730,7 +748,7 @@ def find_continuum_cube_reductions(
                         shape,
                     )
                 partials[k].add_plane(
-                    channel, raw[request["image"]][position], valid, scratch=scratch
+                    channel, native_planes[request["image"]], valid, scratch=scratch
                 )
             elif kind == "profile":
                 gathered[k].append(_profile_value(plane[valid], request["function"]))
@@ -739,7 +757,7 @@ def find_continuum_cube_reductions(
                     channel_statistics(plane[valid], overwrite_input=True)
                 )
             else:
-                values = raw[request["image"]][position]
+                values = native_planes[request["image"]]
                 if k not in stacks:
                     n = int(
                         channel_index.size

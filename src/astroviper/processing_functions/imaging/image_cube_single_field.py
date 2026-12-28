@@ -172,12 +172,10 @@ def image_cube_single_field(
           ``threshold_per_cycle`` in the same way. ``0`` disables it. Reserved:
           accepted but not yet implemented.
         - ``primary_beam_limit`` [CASA ``pblimit`` / ``pbmask``] : Primary beam
-          mask cutoff as a fraction of the peak primary beam, in ``[0, 1]``.
-          Pixels where the primary beam is below this fraction are excluded
-          from cleaning. A masking cutoff, distinct from ``threshold``. Cube
-          imaging reads this key (default 0). Continuum imaging instead takes
-          the top-level ``primary_beam_limit`` (default 0.2) and injects it into
-          cycle control so cleaning and PB correction use one cutoff.
+          gain must be finite and strictly above this absolute cutoff in ``[0, 1]``
+          for cleaning and flat-sky output in cube, MFS and MVC imaging. The default
+          is 0.2. A corrected restore requires at least 1e-3. With restoration
+          disabled or apparent-only, zero admits every finite, positive response.
         - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the
           selected peak flux subtracted from the residual image at each
           deconvolution iteration (``0 < gain <= 1``).
@@ -381,11 +379,15 @@ def image_cube_single_field(
         Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``
         (flat noise), ``"primary_beam_corrected"`` (default) gives
         ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.
+        Each product is registered as ``sky`` in its own group: ``restored`` for
+        apparent images and ``primary_beam_corrected_restored`` for corrected images.
         Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space
         ``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens
         before convolution: channel-wise division for cubes, coupled triangular
         polynomial division for MFS, and common-beam division for MVC. MVC reconstructs
         apparent coefficients using the frequency-dependent beam polynomial.
+        Stokes Q, U, and V receive only a scalar primary-beam correction, which
+        leaves instrumental polarization leakage uncorrected.
         Only requested restored products are allocated. Spectral diagnostics require
         the separate ``spectral_products`` analysis tool.
     restoring_beam : list of float or None, optional
@@ -402,12 +404,13 @@ def image_cube_single_field(
         are left untransformed. For all other planes, a missing native beam
         or a target that cannot contain it raises ValueError. Imaging checks
         this immediately after the PSF fit, before any model update; standalone
-        restoration checks the supplied metadata before convolution. With
-        primary-beam correction a restore cutoff below 1e-3 is
-        refused (``primary_beam_limit``; in cube imaging that of
-        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
-        the target, the float32 rounding of the residual divided by the primary
-        beam, large near its nulls, would spread over the corrected image. The
+        restoration checks the supplied metadata before convolution. When a target
+        beam is supplied, the cube imaging driver makes one extra preflight pass
+        over the weights of all selected channels to check their PSF fits before
+        creating the output image. With
+        primary-beam correction, both native and target beams require a cutoff
+        of at least 1e-3. Near a primary-beam null, division can amplify noise
+        enough for float32 convolution errors to spread across the image. The
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
         ``tclean``'s ``restoringbeam='common'``, see
         :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
@@ -490,9 +493,8 @@ def image_cube_single_field(
         the bool plane loaded from it
         (:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values
         greater than 0.5) for the layers below. It selects the pixels of every
-        residual plane that the model update cleans: in cube imaging in place
-        of the primary-beam mask of ``primary_beam_limit``, in continuum
-        imaging within it. Asp measures the noise of its significance test
+        residual plane eligible for CLEAN within the primary-beam cutoff in
+        both cube and continuum imaging. Asp measures the noise of its significance test
         (``asp_scale_significance``) outside the pixels it cleans. Without
         ``auto_mask_params``, ``None`` keeps the primary-beam mask.
     auto_mask_params : dict or None, optional

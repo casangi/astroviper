@@ -112,6 +112,121 @@ def workflow_arguments(tmp_path, observation, mode, restore):
 
 
 @pytest.mark.parametrize(
+    "limit,user_mask,max_iter",
+    [(None, False, 80), (0.0, False, 80), (0.95, True, 80), (0.95, True, 0)],
+)
+def test_cube_clean_and_saved_products_share_beam_limit(
+    tmp_path, observation, limit, user_mask, max_iter, monkeypatch
+):
+    arguments = workflow_arguments(tmp_path, observation, "cube", restore=False)
+    arguments["cycle_control_params"]["max_iter"] = max_iter
+    arguments["image_data_variables_keep"] += ["mask", "sky_model", "sky_residual"]
+    if limit is not None:
+        arguments["cycle_control_params"]["primary_beam_limit"] = limit
+    selected = np.ones(arguments["image_params"]["image_size"], dtype=bool)
+    if user_mask:
+        selected[:32] = False
+        mask_path = tmp_path / "mask.npy"
+        np.save(mask_path, selected)
+        arguments["clean_mask"] = str(mask_path)
+    from astroviper.processing_functions.imaging.imaging_conclude import finalize_image
+
+    expected_limit = 0.2 if limit is None else limit
+    finalize = finalize_image.finalize_image_products
+    finalized_limits = []
+
+    def check_working_model(img_xds, **kwargs):
+        finalized_limits.append(kwargs["primary_beam_limit"])
+        beam = img_xds.PRIMARY_BEAM.values
+        eligible = np.isfinite(beam) & (beam > 0) & (beam > expected_limit) & selected
+        np.testing.assert_array_equal(img_xds.MASK.values, eligible)
+        assert np.all(img_xds.SKY_MODEL.values[~eligible] == 0)
+        return finalize(img_xds, **kwargs)
+
+    monkeypatch.setattr(finalize_image, "finalize_image_products", check_working_model)
+    with dask.config.set(scheduler="synchronous"):
+        result = applications.imaging.image_cube_single_field(
+            deconvolver="hogbom", **arguments
+        )
+    recorded = result["report_arguments"]["parameters"]
+    assert "primary_beam_limit" not in recorded
+    assert recorded["cycle_control_params"].get("primary_beam_limit") == limit
+    assert arguments["cycle_control_params"].get("primary_beam_limit") == limit
+    assert finalized_limits and all(
+        value == expected_limit for value in finalized_limits
+    )
+    image = load_image(arguments["image_store"])
+    beam = image.PRIMARY_BEAM.values
+    assert np.any((beam > 0) & (beam < 0.2))
+    inside = np.isfinite(beam) & (beam > 0) & (beam > expected_limit)
+    np.testing.assert_array_equal(image.MASK.values, inside & selected)
+    np.testing.assert_array_equal(np.isfinite(image.SKY_RESIDUAL.values), inside)
+    assert np.all(image.SKY_MODEL.values[~(inside & selected)] == 0)
+    assert np.any(image.SKY_MODEL.values != 0) == (max_iter > 0)
+
+
+@pytest.mark.parametrize("mode", ["mfs", "mvc"])
+@pytest.mark.parametrize("limit", [None, 0.0, 0.65])
+def test_continuum_finalizer_receives_cycle_control_beam_limit(
+    tmp_path, observation, mode, limit, monkeypatch
+):
+    from astroviper import processing_functions
+
+    arguments = workflow_arguments(tmp_path, observation, mode, restore=False)
+    controls = arguments["cycle_control_params"]
+    if limit is not None:
+        controls["primary_beam_limit"] = limit
+    original_controls = controls.copy()
+    expected_limit = 0.2 if limit is None else limit
+    update = processing_functions.imaging.residual_update_continuum_single_field
+    map_limits = []
+
+    def record_map_limit(*args, **kwargs):
+        map_limits.append(kwargs["primary_beam_limit"])
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(
+        processing_functions.imaging,
+        "residual_update_continuum_single_field",
+        record_map_limit,
+    )
+    with dask.config.set(scheduler="synchronous"):
+        applications.imaging.image_continuum_single_field(
+            **arguments, continuum_mode=mode, deconvolver="mtmfs"
+        )
+    assert map_limits and all(value == expected_limit for value in map_limits)
+    image = load_image(arguments["image_store"])
+    assert image.attrs["primary_beam_limit"] == expected_limit
+    assert controls == original_controls
+
+
+@pytest.mark.parametrize("mode", ["cube", "mfs", "mvc"])
+@pytest.mark.parametrize("checked", [False, True])
+@pytest.mark.parametrize("controls", [{}, {"primary_beam_limit": 0.2}])
+def test_driver_rejects_top_level_beam_limit_before_io(
+    tmp_path, mode, checked, controls
+):
+    output = tmp_path / "image.zarr"
+    driver = (
+        applications.imaging.image_cube_single_field
+        if mode == "cube"
+        else applications.imaging.image_continuum_single_field
+    )
+    with pytest.raises(TypeError, match="primary_beam_limit"):
+        driver(
+            ps_store=str(tmp_path / "missing.ps.zarr"),
+            image_store=str(output),
+            image_params={"n_taylor_terms": 1},
+            imaging_weights_params={},
+            primary_beam_limit=0.2,
+            cycle_control_params=controls,
+            input_checked=checked,
+            **({} if mode == "cube" else {"continuum_mode": mode}),
+        )
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
     "gridder,n_terms", [("anti_alias", 2), ("direct_fourier_transform", 3)]
 )
 def test_mfs_writes_visibility_normalization_moments(
@@ -244,20 +359,27 @@ def test_off_axis_workflow_public_outputs(
             for groups in restored_groups
         ]
         assert all(groups == saved_groups for groups in retained_groups)
-        expected_sky = (
-            "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
-            if output == "primary_beam_corrected"
-            else "SKY_RESTORED"
-        )
-        assert saved_groups["restored"]["sky"] == expected_sky
-        assert ("primary_beam_corrected_restored" in saved_groups) == (output == "both")
         from astroviper.processing_functions.image_analysis.image_statistics import (
             get_image_masksum,
         )
 
-        assert (
-            get_image_masksum(image, "restored").shape == image[expected_sky].shape[:3]
-        )
+        expected = {}
+        if output in ("apparent", "both"):
+            expected["restored"] = ("SKY_RESTORED", "flat_noise")
+        if output in ("primary_beam_corrected", "both"):
+            expected["primary_beam_corrected_restored"] = (
+                "SKY_PRIMARY_BEAM_CORRECTED_RESTORED",
+                "flat_sky",
+            )
+        assert saved_groups.keys() == expected.keys()
+        for name, (sky, convention) in expected.items():
+            assert saved_groups[name]["sky"] == sky
+            assert (
+                saved_groups[name]["beam_fit_params_sky"]
+                == "BEAM_FIT_PARAMS_SKY_RESTORED"
+            )
+            assert image[sky].attrs["sky_convention"] == convention
+            assert get_image_masksum(image, name).shape == image[sky].shape[:3]
     else:
         assert not saved_groups
         assert not restored_groups
@@ -344,7 +466,7 @@ def test_unavailable_weight_persistence_fails_before_input_or_output_io(
     )
     with pytest.raises(
         NotImplementedError,
-        match=r"in_processing_set.*xradio #661.*create_data_variable",
+        match=r"in_processing_set.*casangi/xradio#661.*create_data_variable",
     ):
         applications.imaging.image_continuum_single_field(
             deconvolver="mtmfs",
@@ -525,7 +647,7 @@ def test_beam_and_psf_retention_is_default_but_optional(
 
 
 @pytest.mark.parametrize("mode", ["cube", "mfs", "mvc"])
-def test_impossible_target_stops_at_first_psf_fit(
+def test_impossible_target_is_rejected_after_psf_fits_before_cleaning(
     tmp_path, observation, mode, monkeypatch
 ):
     import importlib
@@ -541,11 +663,11 @@ def test_impossible_target_stops_at_first_psf_fit(
             "astroviper.processing_functions.imaging.imaging_setup.fit_point_spread_function_continuum"
         )
     original_fit = fit_module.point_spread_function_gaussian_fit
-    fits = []
+    fitted_frequencies = []
 
     def fitted(image, *args, **kwargs):
         result = original_fit(image, *args, **kwargs)
-        fits.append(True)
+        fitted_frequencies.append(image.frequency.item())
         image.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[...] = [3e-5, 2e-5, 0.0]
         return result
 
@@ -574,7 +696,13 @@ def test_impossible_target_stops_at_first_psf_fit(
             applications.imaging.image_continuum_single_field(
                 deconvolver="mtmfs", continuum_mode=mode, **arguments
             )
-    assert fits == [True]
+    if mode == "cube":
+        np.testing.assert_array_equal(
+            sorted(fitted_frequencies),
+            sorted(arguments["image_params"]["frequency_coords"]),
+        )
+    else:
+        assert len(fitted_frequencies) == 1
 
 
 @pytest.mark.usefixtures("requires_xradio_staged_weight_io")

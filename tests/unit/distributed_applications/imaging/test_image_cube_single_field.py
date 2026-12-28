@@ -72,9 +72,9 @@ PC = np.array([PHASE_CENTER.ra.rad, PHASE_CENTER.dec.rad])
 N_ANTENNA = 8
 
 
-def _simulate_point_source(tmp_path, n_channels=2):
-    """1 Jy unpolarised point source at the phase centre, 8 VLA antennas,
-    ``n_channels`` channels 0.4 GHz apart from 3 GHz."""
+def _simulate_point_source(tmp_path, n_channels=2, freq_delta=0.4e9, spectrum=(1.0,)):
+    """Unpolarised point source (default 1 Jy) at the phase centre, 8 VLA antennas,
+    ``n_channels`` channels separated by ``freq_delta`` Hz starting at 3 GHz."""
     result = distributed_applications.simulation.simulate_processing_set(
         ps_store=str(tmp_path / "point.ps.zarr"),
         antenna_xds=read_telescope_layout(
@@ -87,12 +87,12 @@ def _simulate_point_source(tmp_path, n_channels=2):
         },
         frequency_params={
             "freq_start": 3e9,
-            "freq_delta": 0.4e9,
+            "freq_delta": freq_delta,
             "n_channels": n_channels,
             "channel_width": 1e7,
         },
         polarization=["RR", "LL"],
-        point_source_flux=np.array([1.0, 0, 0, 1.0])[None, None, None, :],
+        point_source_flux=np.asarray(spectrum)[None, None, :, None] * [1.0, 0, 0, 1.0],
         point_source_ra_dec=PC[None, None, :],
         phase_center_ra_dec=PC[None, :],
         beam_models=[airy_disk_model("vla_nvss")],
@@ -273,7 +273,7 @@ def _assert_restored_without_model_update(img, chan):
     residual = img.SKY_RESIDUAL.values[:, chan]
     primary_beam = img.PRIMARY_BEAM.values[:, chan]
     corrected = img.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values[:, chan]
-    inside = primary_beam >= 0.2
+    inside = primary_beam > 0.2
     assert (img.SKY_MODEL.values[:, chan] == 0).all()
     np.testing.assert_allclose(
         img.SKY_RESTORED.values[:, chan], residual * primary_beam, equal_nan=True
@@ -932,7 +932,14 @@ def threaded_dask():
 
 
 def _image_first_round(
-    tmp_path, n_channels=3, offset=SECOND_WINDOW_OFFSET, n_tasks=3, **kwargs
+    tmp_path,
+    n_channels=3,
+    offset=SECOND_WINDOW_OFFSET,
+    n_tasks=3,
+    freq_delta=0.4e9,
+    primary_beam_limit=0.2,
+    spectrum=(1.0,),
+    **kwargs,
 ):
     """The dirty cube of the point source in two spectral windows of
     ``n_channels`` channels (the second ``offset`` Hz above the first and
@@ -940,7 +947,9 @@ def _image_first_round(
     node tasks (by default three, the second straddling the windows), a chunk
     per channel, tiles of 32 px and the primary beam below its limit in the
     corners."""
-    ps_store = _simulate_point_source(tmp_path, n_channels=n_channels)
+    ps_store = _simulate_point_source(
+        tmp_path, n_channels=n_channels, freq_delta=freq_delta, spectrum=spectrum
+    )
     frequencies = _add_shifted_execution_block(ps_store, offset)
     return distributed_applications.imaging.image_cube_single_field(
         ps_store=ps_store,
@@ -957,6 +966,7 @@ def _image_first_round(
         instrument_polarization_basis="circular",
         imaging_weights_params={"weighting": "natural"},
         cycle_control_params={
+            "primary_beam_limit": primary_beam_limit,
             "max_iter": 0,
             "max_cycles": 0,
             "threshold": 0.0,
@@ -965,7 +975,6 @@ def _image_first_round(
             "max_iter_per_cycle": -1,
             "min_psf_fraction": 0.05,
             "max_psf_fraction": 0.8,
-            "primary_beam_limit": 0.2,
         },
         image_data_variables_keep=["sky_residual", "primary_beam"],
         processing_set_data_group_name="base",
@@ -994,23 +1003,24 @@ def test_find_continuum_first_round(
     monkeypatch.setattr(
         find_continuum_node_tasks, "FIRST_ROUND_WINDOWS_IN_MEMORY", windows_in_memory
     )
-    result = _image_first_round(tmp_path)
+    limit = 0.15
+    result = _image_first_round(tmp_path, primary_beam_limit=limit)
 
     _assert_imaged(result)
     image_store = str(tmp_path / "cube.img.zarr")
     store = str(tmp_path / "cube_find_continuum_first_round.zarr")
     assert result["find_continuum_first_round"] == {
         "store": store,
-        "primary_beam_limit": 0.2,
+        "primary_beam_limit": limit,
         "complete": True,
         "moments_complete": [True, True],
     }
     for index, window in enumerate(WINDOW_RANGES):
         assert validate_find_continuum_first_round(
-            store, image_store, 0.2, window
+            store, image_store, limit, window
         ) == FirstRoundStoreInputs(store, index, True, "image_cube_single_field")
     with pytest.raises(ValueError, match=r"holds channels .* not \[2, 5\)"):
-        validate_find_continuum_first_round(store, image_store, 0.2, [2, 5])
+        validate_find_continuum_first_round(store, image_store, limit, [2, 5])
     assert not find_continuum_node_tasks._FIRST_ROUND_MOMENTS
     assert not os.path.exists(find_continuum_first_round_partials_path(store))
 
@@ -1054,7 +1064,11 @@ def test_find_continuum_first_round(
     planes = slice(stokes_i, stokes_i + 1)
     sky = img_xds[group["sky"]].values[:, :, planes]
     beam = img_xds[group["primary_beam"]].values[:, :, planes]
-    limit_mask, spectrum_mask = primary_beam_masks(beam, 0.2)
+    assert img_xds[group["sky"]].attrs["sky_convention"] == "flat_sky"
+    flat_sky = sky
+    sky = flat_sky * beam
+    assert not np.allclose(flat_sky, sky, equal_nan=True)
+    limit_mask, spectrum_mask = primary_beam_masks(beam, limit)
     assert not limit_mask.all() and spectrum_mask.any()
     assert (spectrum_mask != limit_mask).any()
 
@@ -1111,6 +1125,104 @@ def test_find_continuum_first_round(
         assert np.isfinite(integral).any() and np.isnan(integral).any()
         np.testing.assert_array_equal(maps[1][window], maximum)
         np.testing.assert_allclose(maps[0][window], integral, rtol=1e-12)
+
+
+def test_continuum_selection_on_published_cube(tmp_path, threaded_dask):
+    """All three paths exclude the simulated emission line from the continuum."""
+    from astroviper.distributed_applications.imaging import (
+        find_continuum,
+        find_continuum_ultra,
+    )
+    from astroviper.distributed_applications.imaging.find_continuum.casa_image_tasks import (
+        parse_channel_selection,
+    )
+    from astroviper.processing_functions.imaging.find_continuum_ultra.numerics import (
+        channels_of_ranges,
+    )
+
+    n_channels = 24
+    line_channels = [10, 11, 12]
+    # Give the 1 Jy continuum a small, repeatable channel-to-channel scatter.
+    spectrum = np.random.default_rng(42).normal(1.0, 0.01, n_channels)
+    spectrum[line_channels] += 8.0
+    imaged = _image_first_round(
+        tmp_path, n_channels=n_channels, freq_delta=1e6, spectrum=spectrum
+    )
+    _assert_imaged(imaged)
+    original = tmp_path / "cube.img.zarr"
+    reference = tmp_path / "reference.img.zarr"
+    shutil.copytree(original, reference)
+    store = zarr.open_group(reference, mode="r+", use_consolidated=False)
+    roles = store.attrs["data_groups"]["residual"]
+    sky = store[roles["sky"]]
+    assert sky.attrs["sky_convention"] == "flat_sky"
+    published = sky[:]
+    apparent = published * store[roles["primary_beam"]][:]
+    assert not np.allclose(apparent, published, equal_nan=True)
+    np.testing.assert_allclose(
+        apparent[0, :n_channels, 0, apparent.shape[-2] // 2, apparent.shape[-1] // 2],
+        spectrum,
+        rtol=1e-3,
+    )
+    sky[:] = apparent
+    sky.attrs.update(sky_convention="flat_noise", primary_beam_convention="flat_noise")
+    zarr.consolidate_metadata(reference)
+    params = dict(
+        channel_range=[0, n_channels],
+        atmospheric_transmission=np.full(n_channels, 0.92),
+        atmospheric_sky_temperature=np.full(n_channels, 27.0),
+        n_mapping_parallelism={"frequency": 2},
+    )
+    classic = find_continuum(
+        input_image_store=str(reference),
+        work_directory=str(tmp_path / "classic_reference"),
+        **params,
+    )
+    actual = find_continuum(
+        input_image_store=str(original),
+        work_directory=str(tmp_path / "classic"),
+        **params,
+    )
+    assert actual["channel_selection"] == classic["channel_selection"]
+    assert actual["moment_difference_snr"] == classic["moment_difference_snr"]
+    selected = parse_channel_selection(actual["channel_selection"], n_channels)
+    assert selected is not None
+    assert not np.isin(line_channels, selected).any()
+    assert np.any(selected < min(line_channels)) and np.any(
+        selected > max(line_channels)
+    )
+
+    def ultra(cube, directory, **options):
+        return find_continuum_ultra(
+            input_image_store=str(cube),
+            work_directory=str(tmp_path / directory),
+            thread_info={"n_threads": 2, "memory_per_thread": 4.0},
+            **params,
+            **options,
+        )
+
+    expected = ultra(reference, "ultra_reference")
+    for result in (
+        ultra(original, "streamed"),
+        ultra(
+            original,
+            "cached",
+            first_round_store=imaged["find_continuum_first_round"]["store"],
+        ),
+    ):
+        np.testing.assert_array_equal(
+            channels_of_ranges(result["continuum_channel_ranges"]), selected
+        )
+        np.testing.assert_array_equal(
+            result["continuum_channel_ranges"], expected["continuum_channel_ranges"]
+        )
+        for name in ("mean_spectrum", "spectrum"):
+            np.testing.assert_array_equal(
+                result["diagnostics"][name], expected["diagnostics"][name]
+            )
+    np.testing.assert_array_equal(
+        zarr.open_group(original, mode="r")[roles["sky"]][:], published
+    )
 
 
 def test_find_continuum_first_round_shard_waves_one_window_at_a_time(

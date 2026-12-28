@@ -196,7 +196,7 @@ def test_complete_workflow_requires_each_configuration_group(missing):
                 "primary_beam_limit": 0.2,
                 "cycle_control_params": {"primary_beam_limit": 0.3},
             },
-            "conflicts",
+            "Set primary_beam_limit in cycle_control_params",
         ),
         ({"fft_backend": "SciPy"}, "fft_backend"),
     ],

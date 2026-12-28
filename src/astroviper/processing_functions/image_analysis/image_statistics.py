@@ -166,16 +166,80 @@ def image_residual_entropy(
     bin moves inward. The histogram is filled in blocks of rows: no array of
     the size of the image is allocated.
     """
-    data_group = image_xds.attrs["data_groups"][data_group_name]
-    residual = image_xds[data_group["sky"]].values
-    if mask is None:
-        mask_name = data_group.get("mask", None)
-        if mask_name is not None and mask_name in image_xds:
-            mask = image_xds[mask_name].values
+    entropy, snr, _ = image_residual_diagnostics(
+        image_xds,
+        data_group_name,
+        spatial_bins=spatial_bins,
+        flux_bins=flux_bins,
+        max_snr=max_snr,
+        mask=mask,
+    )
+    return entropy, snr
+
+
+def image_residual_diagnostics(
+    image_xds,
+    data_group_name,
+    *,
+    spatial_bins,
+    flux_bins,
+    max_snr,
+    mask=None,
+    flat_noise=False,
+    compute_entropy=True,
+):
+    """Measure residual entropy, peak-to-RMS ratio and whole-plane RMS.
+
+    Parameters
+    ----------
+    image_xds : xarray.Dataset
+        Residual cube. Converting flat-sky pixels requires their primary beam.
+    data_group_name : str
+        Group identifying the sky, primary beam and optional clean mask.
+    spatial_bins, flux_bins : int
+        Spatial bins per axis and flux bins per unit RMS.
+    max_snr : float
+        Peak-to-RMS limit for entropy, as in ``image_residual_entropy``.
+    mask : numpy.ndarray, optional
+        Override the group's clean mask for the peak search.
+    flat_noise : bool, optional
+        Convert each block to flat noise using the sky convention and beam.
+    compute_entropy : bool, optional
+        False computes only RMS, skipping the peak search and histogram.
+
+    Returns
+    -------
+    entropy, snr, rms : numpy.ndarray
+        Values per (time, frequency, polarization). RMS covers all finite
+        pixels. Empty planes and skipped or undefined diagnostics give NaN.
+    """
+    from astroviper.processing_functions.image_analysis.flat_noise_image import (
+        flat_noise_image,
+    )
+
+    group = image_xds.attrs["data_groups"][data_group_name]
+    sky = image_xds[group["sky"]]
+    residual = sky.values
+    if mask is None and group.get("mask") in image_xds:
+        mask = image_xds[group["mask"]].transpose(*sky.dims).values
+    beam = (
+        image_xds.get(group.get("primary_beam", "PRIMARY_BEAM")) if flat_noise else None
+    )
+    if beam is not None:
+        beam = beam.transpose(*sky.dims).values
+
+    def residual_rows(index, rows):
+        block = residual[index][rows]
+        if flat_noise:
+            response = beam[index][rows] if beam is not None else None
+            return flat_noise_image(block, response, sky_attrs=sky.attrs)
+        return block
+
     plane_shape = residual.shape[:-2]
     n_l, n_m = residual.shape[-2:]
     entropy = np.full(plane_shape, np.nan, dtype=float)
     snr = np.full(plane_shape, np.nan, dtype=float)
+    plane_rms = np.full(plane_shape, np.nan, dtype=float)
 
     l_bin = (np.arange(n_l) * spatial_bins) // n_l
     m_bin = (np.arange(n_m) * spatial_bins) // n_m
@@ -190,30 +254,34 @@ def image_residual_entropy(
     rows_per_block = max(1, (1 << 20) // n_m)
 
     for index in np.ndindex(plane_shape):
-        plane = residual[index]
         sum_squares = 0.0
         peak = 0.0
         n_finite = 0
         for start in range(0, n_l, rows_per_block):
-            rows = plane[start : start + rows_per_block]
+            rows = residual_rows(index, slice(start, start + rows_per_block))
             finite = np.isfinite(rows)
-            values = rows[finite].astype(float)
+            values = rows[finite].astype(float, copy=False)
             n_finite += values.size
             sum_squares += float(np.dot(values, values))
+            if not compute_entropy:
+                continue
             if mask is not None:
                 searched = mask[index][start : start + rows_per_block][finite]
                 values = values[searched.astype(bool)]
             if values.size:
                 peak = max(peak, float(values.max()), -float(values.min()))
-        if n_finite == 0 or sum_squares <= 0.0:
+        if n_finite == 0:
             continue
         rms = np.sqrt(sum_squares / n_finite)
+        plane_rms[index] = rms
+        if not compute_entropy or rms == 0:
+            continue
         snr[index] = peak / rms
         if snr[index] > max_snr:
             continue
         counts = np.zeros(spatial_bins * spatial_bins * n_flux, dtype=np.int64)
         for start in range(0, n_l, rows_per_block):
-            rows = plane[start : start + rows_per_block]
+            rows = residual_rows(index, slice(start, start + rows_per_block))
             finite = np.isfinite(rows)
             flux = np.floor(rows[finite] * (flux_bins / rms)).astype(np.int64)
             np.clip(flux, -edge, edge - 1, out=flux)
@@ -225,7 +293,7 @@ def image_residual_entropy(
         fraction = counts[counts > 0] / n_finite
         entropy[index] = float(-(fraction * np.log(fraction)).sum())
 
-    return entropy, snr
+    return entropy, snr, plane_rms
 
 
 # ----------------------------------------------------------------------------

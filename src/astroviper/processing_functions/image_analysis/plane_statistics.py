@@ -120,7 +120,7 @@ def calculate_plane_statistics(
         ``n_pixels_masked`` 0). The mask actually applied is recorded in the
         ``mask_source`` attr.
     primary_beam_limit : float, optional
-        Cutoff (fraction of the peak primary beam) for the primary-beam
+        Absolute gain cutoff for the primary-beam
         fallback mask, matching the cycle control's ``primary_beam_limit``.
         Default 0.2. ``None`` disables the fallback.
 
@@ -241,6 +241,10 @@ def calculate_plane_statistics(
                 "mask_source": mask_source,
             },
         )
+        if "sky_convention" in img_xds[variable_name].attrs:
+            results[key].attrs["sky_convention"] = img_xds[variable_name].attrs[
+                "sky_convention"
+            ]
     return results
 
 

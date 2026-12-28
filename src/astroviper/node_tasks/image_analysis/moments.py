@@ -280,7 +280,7 @@ def moments(
         image).
     image_data_group_in_role : str, default "sky"
         Role of ``image_data_group_in_name`` whose data variable is collapsed,
-        e.g. ``"sky_primary_beam_corrected"`` of the imager's ``"restored"``
+        e.g. ``"sky"`` of the imager's ``"primary_beam_corrected_restored"``
         group.  Only the default ``"sky"`` falls back to ``"SKY"``.
     moments_data_variables : list of str, optional
         Lowercase keys of the moment variables to write

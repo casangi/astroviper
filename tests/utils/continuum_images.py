@@ -382,6 +382,14 @@ def restore_continuum_for_numerics(image, **kwargs):
     ), timing
 
 
+def expected_spectral_mask(restored_zero, residual_zero, beam_zero):
+    """Calculate the five-RMS detection mask independently on each spatial plane."""
+    noise = (residual_zero * beam_zero).transpose(..., "l", "m").values
+    rms = np.sqrt(np.nanmean(np.square(noise, dtype=np.float64), axis=(-2, -1)))
+    signal = (restored_zero * beam_zero).transpose(..., "l", "m")
+    return abs(signal) > 5 * rms[..., None, None]
+
+
 def analyze_restored_for_numerics(image):
     """Explicitly request diagnostics, returning fixture-axis views for algebra."""
     from astroviper.processing_functions.image_analysis import spectral_products
@@ -390,19 +398,12 @@ def analyze_restored_for_numerics(image):
     )
 
     public = public_continuum_layout(image)
-    group = (
-        "primary_beam_corrected_restored"
-        if "primary_beam_corrected_restored" in public.attrs["data_groups"]
-        else "restored"
-    )
     products = (
         ("ALPHA", "ALPHA_ERROR", "BETA")
         if public.sizes["frequency_polynomial"] >= 3
         else ("ALPHA", "ALPHA_ERROR")
     )
-    analyzed = spectral_products(
-        public, image_data_group_in_name=group, products=products
-    )
+    analyzed = spectral_products(public, products=products)
     for name in products:
         image[name] = analyzed[name].isel(frequency=0, drop=True)
     return image

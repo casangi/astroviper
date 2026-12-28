@@ -2,6 +2,9 @@ import numpy as np
 import xarray as xr
 
 from astroviper.processing_functions import fft
+from astroviper.processing_functions.image_analysis.make_mask import (
+    primary_beam_support,
+)
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
@@ -18,6 +21,22 @@ FWHM_factor = 2.0 * np.sqrt(2.0 * np.log(2.0))
 # -----------------------------------------------------------------------------
 # Runtime restoration product roles
 # -----------------------------------------------------------------------------
+
+
+def _restored_sky_groups(restoration_output, apparent_group):
+    """Map the selected public sky variables to their data groups."""
+    groups = {}
+    if restoration_output in ("primary_beam_corrected", "both"):
+        groups["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"] = (
+            "primary_beam_corrected_restored"
+        )
+    if restoration_output in ("apparent", "both"):
+        if apparent_group == "primary_beam_corrected_restored":
+            raise ValueError(
+                "The primary_beam_corrected_restored group is reserved for corrected images"
+            )
+        groups["SKY_RESTORED"] = apparent_group
+    return groups
 
 
 def resolve_restoration_product(img_xds, data_group_name, role):
@@ -355,10 +374,10 @@ def primary_beam_corrected_plane(
     the model is divided by the primary beam where it is a pixel value and
     then convolved with the clean beam, so a model that represents the
     apparent sky ``I P`` gives the true sky convolved with the clean beam,
-    ``I * B``, exactly. Pixels where the primary beam is below
+    ``I * B``, exactly. Pixels where the primary beam is at or below
     ``primary_beam_limit`` are blanked with NaN, and the model is taken as
     zero there before the convolution. Non-finite and non-positive beam
-    values are always blanked, including when ``primary_beam_limit`` is zero.
+    values are always blanked.
 
     CASA's ``pbcor`` divides the restored image instead, ``(M * B + R) / P``,
     which differs from this wherever the primary beam changes across the
@@ -369,7 +388,7 @@ def primary_beam_corrected_plane(
     primary_beam_plane : numpy.ndarray
         The primary beam power of the plane.
     primary_beam_limit : float
-        Cutoff of the primary beam power below which the plane is blanked.
+        Absolute primary-beam power cutoff in [1e-3, 1].
     model_plane, residual_plane : numpy.ndarray
         Model and residual of the plane.
     kernel_ft : numpy.ndarray, optional
@@ -392,11 +411,12 @@ def primary_beam_corrected_plane(
         The corrected plane, at the dtype of the residual plane (``out`` when
         given).
     """
-    inside = (
-        np.isfinite(primary_beam_plane)
-        & (primary_beam_plane > 0.0)
-        & (primary_beam_plane >= primary_beam_limit)
+    from astroviper.processing_functions.imaging.config_check.predicates import (
+        check_primary_beam_limit,
     )
+
+    check_primary_beam_limit(primary_beam_limit, corrected_restore=True)
+    inside = primary_beam_support(primary_beam_plane, primary_beam_limit)
     if out is None:
         out = np.empty(residual_plane.shape, dtype=residual_plane.dtype)
     # the model divided by the primary beam inside the cutoff, zero outside
@@ -487,7 +507,7 @@ def divide_taylor_polynomials(
 
     ``I_t = (J_t - sum(A_p I_(t-p), p=1..t)) / A_0``.
 
-    Pixels whose zeroth-order beam is non-finite, non-positive, or below
+    Pixels whose zeroth-order beam is non-finite or at or below
     ``limit`` receive ``outside_value`` in every output coefficient. Restored
     residuals use NaN; models use zero so masked model pixels do not
     contaminate the clean-beam FFT.
@@ -562,7 +582,7 @@ def divide_taylor_polynomials(
     beam_values = np.asarray(primary_beam.values)
     intrinsic = np.empty_like(apparent_values)
     beam_zero = beam_values[:, 0]
-    supported = np.isfinite(beam_zero) & (beam_zero > 0.0) & (beam_zero >= float(limit))
+    supported = primary_beam_support(beam_zero, limit)
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         for order in range(apparent.sizes["taylor_term"]):
             coefficient = apparent_values[:, order].copy()
@@ -651,62 +671,72 @@ def _correcting_transforms(
     )
 
     covariance, area_ratio, state = correcting_covariance(beam, restoring_beam)
-    transforms, not_contained, no_fit = {}, [], []
+    _check_target_planes(beam, restoring_beam, state, plane_coordinate, empty_planes)
+    transforms = {}
     for index in np.ndindex(beam.shape[:2]):
         if empty_planes is not None and empty_planes[index]:
             continue
-        if state[index] == "no fit":
-            no_fit.append(index)
-        elif state[index] == "not contained":
-            not_contained.append(index)
-        elif covariance[index].any() or area_ratio[index] != 1.0:
+        if covariance[index].any() or area_ratio[index] != 1.0:
             transforms[index] = (
                 covariance[index] / pixel_size**2,
                 float(area_ratio[index]),
             )
-    if not_contained or no_fit:
-        name, values = plane_coordinate or ("plane index", range(beam.shape[1]))
-        growth = [
-            ((time_index, values[plane_index]), factor)
-            for (time_index, plane_index), factor in _growth_factors(
-                beam, restoring_beam, not_contained
-            )
-        ]
-        without_fit = [
-            (time_index, values[plane_index]) for time_index, plane_index in no_fit
-        ]
-        raise ValueError(
-            f"restoring_beam {list(map(float, restoring_beam))} rad cannot be "
-            f"achieved for these (time index, {name}) planes. "
-            "Not contained by the target (growth factor that would "
-            f"contain them): {growth}. Without a PSF fit: {without_fit}."
-        )
     return transforms
 
 
-def _growth_factors(beam, restoring_beam, planes):
-    """``(time, plane)`` with the uniform growth of the target that would
-    contain the plane's PSF beam, ``sqrt(max eig(S_T^-1 S_p))``."""
+def check_cube_restoring_beam(image, restoring_beam, data_group_name):
+    """Check the target against all fitted, nonempty time/frequency planes."""
     from astroviper.processing_functions.image_analysis.common_beam import (
-        growth_factor,
+        correcting_covariance,
     )
 
-    if not planes:
-        return []
-    growth = growth_factor(np.array([beam[index] for index in planes]), restoring_beam)
-    return [
-        (index, round(float(factor), 6))
-        for index, factor in zip(planes, growth, strict=True)
-    ]
-
-
-def _primary_beam_inside(primary_beam_plane, primary_beam_limit):
-    """Pixels where the primary beam is finite, positive and not below the cutoff."""
-    return (
-        np.isfinite(primary_beam_plane)
-        & (primary_beam_plane > 0.0)
-        & (primary_beam_plane >= primary_beam_limit)
+    group = image.attrs["data_groups"][data_group_name]
+    beam = image[group["beam_fit_params_point_spread_function"]].values[:, :, 0]
+    _, _, state = correcting_covariance(beam, restoring_beam)
+    _check_target_planes(
+        beam,
+        restoring_beam,
+        state,
+        ("frequency in Hz", image.frequency.values),
+        _cube_planes_without_data(image, data_group_name),
+        time_coords=image.time.values,
     )
+
+
+def _check_target_planes(
+    beam, target, state, plane_coordinate, empty_planes, *, time_coords=None
+):
+    from astroviper.processing_functions.image_analysis.common_beam import growth_factor
+
+    usable = True if empty_planes is None else ~empty_planes
+    missing = np.argwhere((state == "no fit") & usable)
+    outside = np.where((state == "not contained") & usable)
+    if not len(missing) and not len(outside[0]):
+        return
+
+    axis, coords = plane_coordinate or ("plane index", range(beam.shape[1]))
+
+    def location(time, plane):
+        label = (
+            f"time index {time}"
+            if time_coords is None
+            else f"time {time_coords[time]} (index {time})"
+        )
+        return f"({label}, {axis} {coords[plane]})"
+
+    message = f"restoring_beam {list(map(float, target))} rad cannot be achieved."
+    if len(outside[0]):
+        factors = growth_factor(beam[outside], target)
+        worst = int(np.argmax(factors))
+        plane = location(outside[0][worst], outside[1][worst])
+        message += f" Maximum growth factor for both target axes: {float(factors[worst])} at {plane}."
+    if len(missing):
+        message += (
+            " Without a PSF fit: "
+            + ", ".join(location(*index) for index in missing)
+            + "."
+        )
+    raise ValueError(message)
 
 
 def _restore_plane_to_beam(
@@ -727,7 +757,7 @@ def _restore_plane_to_beam(
     The apparent plane is ``M (*) B_T + R (*) K``: the model convolved with
     the target's clean beam (``kernel_ft``, ``None`` for a zero model) plus
     the residual taken to the target. The corrected plane is ``(M / P) (*)
-    B_T + (R / P) (*) K``, NaN where the primary beam is below
+    B_T + (R / P) (*) K``, NaN where the primary beam is at or below
     ``primary_beam_limit``: the residual, like the model, is divided by the
     primary beam before it is convolved, AstroVIPER's convention
     (:func:`primary_beam_corrected_plane`; CASA's ``pbcor`` divides the
@@ -781,7 +811,7 @@ def _restore_plane_to_beam(
             model_plane,
             primary_beam_plane,
             out=corrected_plane,
-            where=_primary_beam_inside(primary_beam_plane, primary_beam_limit),
+            where=primary_beam_support(primary_beam_plane, primary_beam_limit),
         )
         if kernel_ft is not None and corrected_plane.any():
             corrected_plane[...] = convolve_with_clean_beam(
@@ -792,7 +822,7 @@ def _restore_plane_to_beam(
             residual_plane,
             primary_beam_plane,
             out=quotient,
-            where=_primary_beam_inside(primary_beam_plane, primary_beam_limit),
+            where=primary_beam_support(primary_beam_plane, primary_beam_limit),
         )
         if covariance_pixels.any():
             blank = ~np.isfinite(quotient)
@@ -890,7 +920,8 @@ def restore_image_arrays(
         time, plane, ``l`` and ``m`` sizes, and one polarization or as many.
         Required for a primary-beam-corrected output.
     primary_beam_limit : float, optional
-        Beam cutoff below which corrected pixels are set to NaN.
+        Absolute beam cutoff at or below which corrected pixels are set to NaN.
+        Corrected restoration requires a cutoff of at least 1e-3.
     output : {"apparent", "primary_beam_corrected", "both"}, optional
         Restored products to calculate.
     consume_model : bool, optional
@@ -949,6 +980,11 @@ def restore_image_arrays(
     make_apparent = output in {"apparent", "both"}
     make_corrected = output in {"primary_beam_corrected", "both"}
     if make_corrected:
+        from astroviper.processing_functions.imaging.config_check.predicates import (
+            check_primary_beam_limit,
+        )
+
+        check_primary_beam_limit(primary_beam_limit, corrected_restore=True)
         if primary_beam is None:
             raise ValueError(
                 "primary_beam is required for a primary-beam-corrected output."
@@ -1175,8 +1211,8 @@ def restore_image(
     With ``restoration_output="primary_beam_corrected"`` only the corrected
     image is made; ``"both"`` also retains the apparent image. The corrected
     image is stored as
-    ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (role ``sky_primary_beam_corrected``
-    of the restored group): the model and the residual are divided by the
+    ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (role ``sky`` of the
+    ``primary_beam_corrected_restored`` group): the model and the residual are divided by the
     primary beam before the convolution, ``(SKY_MODEL / P) * B + SKY_RESIDUAL
     / P``, which is exact for the model part (see
     :func:`primary_beam_corrected_plane`; CASA's ``pbcor`` divides the
@@ -1214,8 +1250,8 @@ def restore_image(
     img_xds : xarray.Dataset
         Image dataset with dims ``(time, frequency, polarization, l, m)``
         containing the residual and model data groups (and the residual group's
-        beam-fit parameters).  Changed in place: the restored sky variable is
-        added and ``attrs["data_groups"]`` gains the restored group. It also
+        beam-fit parameters). Changed in place. Each requested restored sky
+        variable is added with its own data group. It also
         gains the restored beam, ``BEAM_FIT_PARAMS_SKY_RESTORED`` unless
         ``image_data_group_out_modified`` names another variable (role
         ``beam_fit_params_sky`` of the restored group): the beams the restore
@@ -1232,8 +1268,8 @@ def restore_image(
         Key of the model input data group.  Supplies the model sky (``"sky"``
         role) that is convolved with the clean beam.  Default ``"model"``.
     image_data_group_out_restore_name : str, optional
-        Key under which the restored output data group is registered.  Default
-        ``"restored"``.
+        Group for the apparent restored image (default ``"restored"``). The
+        corrected image uses ``"primary_beam_corrected_restored"``.
     image_data_group_out_modified : dict, optional
         Role overrides layered on top of the residual group to form the restored
         group.  Default ``{"sky": "SKY_RESTORED"}`` so the restored sky is stored
@@ -1295,19 +1331,19 @@ def restore_image(
         are left untransformed. For all other planes, a missing native beam
         or a target that cannot contain it raises ValueError. Imaging checks
         this immediately after the PSF fit, before any model update; standalone
-        restoration checks the supplied metadata before convolution. With
-        primary-beam correction a restore cutoff below 1e-3 is
-        refused (``primary_beam_limit``; in cube imaging that of
-        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
-        the target, the float32 rounding of the residual divided by the primary
-        beam, large near its nulls, would spread over the corrected image. The
+        restoration checks the supplied metadata before convolution. When a target
+        beam is supplied, the cube imaging driver makes one extra preflight pass
+        over the weights of all selected channels to check their PSF fits before
+        creating the output image. With
+        primary-beam correction, both native and target beams require a cutoff
+        of at least 1e-3. Near a primary-beam null, division can amplify noise
+        enough for float32 convolution errors to spread across the image. The
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
         ``tclean``'s ``restoringbeam='common'``, see
         :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
     primary_beam_limit : float, optional
-        Primary beam (power) cutoff below which the corrected image is blanked
-        with NaN, as a fraction of the beam peak.  Default ``0.2`` (the CASA
-        ``pblimit`` default).
+        Absolute primary-beam power cutoff (default 0.2). Corrected restoration
+        requires at least 1e-3 and blanks pixels at or below the cutoff.
     primary_beam_key : str, optional
         Role key of the primary beam in the residual data group.  Default
         ``"primary_beam"``.
@@ -1363,6 +1399,9 @@ def restore_image(
     )
 
     check_restoration_output(restoration_output)
+    sky_groups = _restored_sky_groups(
+        restoration_output, image_data_group_out_restore_name
+    )
     if img_xds.attrs.get("public_image_convention") == "flat_sky":
         from astroviper.processing_functions.imaging.imaging_conclude.finalize_image import (
             restore_finalized_image,
@@ -1375,7 +1414,10 @@ def restore_image(
         if primary_beam_key != "primary_beam":
             raise ValueError("Finalized images use their registered primary_beam role")
         if not overwrite and (
-            image_data_group_out_restore_name in img_xds.attrs.get("data_groups", {})
+            any(
+                name in img_xds.attrs.get("data_groups", {})
+                for name in sky_groups.values()
+            )
             or any(
                 name in img_xds
                 for name in ("SKY_RESTORED", "SKY_PRIMARY_BEAM_CORRECTED_RESTORED")
@@ -1404,17 +1446,17 @@ def restore_image(
             check_primary_beam_limit,
             check_restoration_output,
             check_restoring_beam,
-            check_restoring_beam_primary_beam_limit,
             check_restoring_beam_within_image,
         )
 
         check_restoration_output(restoration_output)
         fft.check_fft_backend(fft_backend)
-        check_primary_beam_limit(primary_beam_limit)
+        check_primary_beam_limit(
+            primary_beam_limit,
+            corrected_restore=restoration_output in ("primary_beam_corrected", "both"),
+        )
         if restoring_beam is not None:
             check_restoring_beam(restoring_beam)
-            if restoration_output in ("primary_beam_corrected", "both"):
-                check_restoring_beam_primary_beam_limit(primary_beam_limit)
             check_restoring_beam_within_image(
                 restoring_beam,
                 [img_xds.sizes["l"], img_xds.sizes["m"]],
@@ -1424,14 +1466,13 @@ def restore_image(
                 ],
             )
 
-    make_apparent = restoration_output in ("apparent", "both")
-    correct = restoration_output in ("primary_beam_corrected", "both")
+    make_apparent = "SKY_RESTORED" in sky_groups
+    correct = "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in sky_groups
+    primary_sky = (
+        "SKY_RESTORED" if make_apparent else "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
+    )
     if image_data_group_out_modified is None:
-        image_data_group_out_modified = {
-            "sky": "SKY_RESTORED"
-            if make_apparent
-            else "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
-        }
+        image_data_group_out_modified = {"sky": primary_sky}
     # The output-variable check of overwrite=False then covers the beam.
     image_data_group_out_modified = {
         "beam_fit_params_sky": "BEAM_FIT_PARAMS_SKY_RESTORED",
@@ -1466,11 +1507,11 @@ def restore_image(
             img_xds, image_data_group_in_residual_name, primary_beam_key
         )
 
-    # The restored output inherits the residual roles and replaces only sky.
+    # The restored outputs inherit the residual roles and share their clean beam.
     _, restored_group = create_data_groups_in_and_out(
         img_xds,
         data_group_in_name=image_data_group_in_residual_name,
-        data_group_out_name=image_data_group_out_restore_name,
+        data_group_out_name=sky_groups[primary_sky],
         data_group_out_modified=image_data_group_out_modified,
         overwrite=overwrite,
     )
@@ -1479,8 +1520,7 @@ def restore_image(
     groups_naming_beam = [
         name
         for name, group in img_xds.attrs["data_groups"].items()
-        if name != image_data_group_out_restore_name
-        and restored_beam_name in group.values()
+        if name not in sky_groups.values() and restored_beam_name in group.values()
     ]
     if groups_naming_beam:
         raise ValueError(
@@ -1496,7 +1536,10 @@ def restore_image(
             if make_apparent
             else restored_sky_name
         )
-        restored_group["sky_primary_beam_corrected"] = corrected_sky_name
+        if make_apparent and not overwrite and corrected_sky_name in img_xds:
+            raise ValueError(
+                f"Output data variable {corrected_sky_name} already exists"
+            )
 
     residual_da = img_xds[residual_sky_name]
     # ``.values`` are views into the dataset; only written to when the model
@@ -1535,9 +1578,10 @@ def restore_image(
     # Store the restored sky, preserving the residual's dims, coords and attrs.
     if make_apparent:
         img_xds[restored_sky_name] = residual_da.copy(data=products["apparent"])
+        img_xds[restored_sky_name].attrs["sky_convention"] = "flat_noise"
     if correct:
         img_xds[corrected_sky_name] = residual_da.copy(data=corrected)
-        img_xds[corrected_sky_name].attrs["type"] = "sky"
+        img_xds[corrected_sky_name].attrs.update(type="sky", sky_convention="flat_sky")
 
     if consume and model_sky_name != restored_sky_name:
         # The model buffer now lives on as the restored sky; drop the stale
@@ -1558,17 +1602,20 @@ def restore_image(
     img_xds[restored_group["beam_fit_params_sky"]] = _restored_beam_variable(
         img_xds[beam_name], restored_beams
     )
-    if correct:
-        description += (
-            " Primary beam corrected restored image "
-            f"(primary_beam_limit {primary_beam_limit})."
+    if make_apparent:
+        modify_data_groups_xds(
+            img_xds,
+            image_data_group_out_restore_name,
+            restored_group.copy(),
+            description=description,
         )
-    modify_data_groups_xds(
-        img_xds,
-        image_data_group_out_restore_name,
-        restored_group,
-        description=description,
-    )
+    if correct:
+        modify_data_groups_xds(
+            img_xds,
+            sky_groups["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"],
+            {**restored_group, "sky": corrected_sky_name},
+            description=f"{description} Primary beam corrected (primary_beam_limit {primary_beam_limit}).",
+        )
 
     timing = {"T_restore": [float(array_timing["apparent"])]}
     if correct:
@@ -1661,6 +1708,9 @@ def check_continuum_restore_configuration(config, img_xds):
 
     check_deconvolver(deconvolver, mode=CONTINUUM_SINGLE_FIELD)
     config = {**config, "restore": config.get("restore", True)}
+    config["cycle_control_params"] = {
+        "primary_beam_limit": config.pop("primary_beam_limit")
+    }
     if config["continuum_mode"] is None:
         del config["continuum_mode"]
     check_driver_workflow(config, mode=CONTINUUM_SINGLE_FIELD)
@@ -1705,13 +1755,15 @@ def restore_continuum_image(
     image_data_group_in_residual_name, image_data_group_in_model_name : str, optional
         Groups identifying the input model and residual.
     image_data_group_out_restore_name : str, optional
-        Group for the requested restored product.
+        Group for the apparent restored image. The corrected image uses
+        ``"primary_beam_corrected_restored"``.
     processing_function_threads : int, optional
         Thread count for the restoration FFTs. Pass a positive integer
         (default 1). The SciPy and pyFFTW backends use this count. The
         NumPy backend runs these transforms with one thread.
     primary_beam_limit : float, optional
-        Valid-sky primary-beam cutoff.
+        Absolute primary-beam power cutoff (default 0.2). Corrected restoration
+        requires at least 1e-3 and blanks pixels at or below the cutoff.
     primary_beam_key : str, optional
         Primary-beam role. The public contract uses primary_beam.
     deconvolver : str, optional
@@ -1723,11 +1775,15 @@ def restore_continuum_image(
         Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``
         (flat noise), ``"primary_beam_corrected"`` (default) gives
         ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.
+        Each product is registered as ``sky`` in its own group: ``restored`` for
+        apparent images and ``primary_beam_corrected_restored`` for corrected images.
         Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space
         ``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens
         before convolution: channel-wise division for cubes, coupled triangular
         polynomial division for MFS, and common-beam division for MVC. MVC reconstructs
         apparent coefficients using the frequency-dependent beam polynomial.
+        Stokes Q, U, and V receive only a scalar primary-beam correction, which
+        leaves instrumental polarization leakage uncorrected.
         Only requested restored products are allocated. Spectral diagnostics require
         the separate ``spectral_products`` analysis tool.
     restoring_beam : array_like or None, optional
@@ -1744,12 +1800,13 @@ def restore_continuum_image(
         are left untransformed. For all other planes, a missing native beam
         or a target that cannot contain it raises ValueError. Imaging checks
         this immediately after the PSF fit, before any model update; standalone
-        restoration checks the supplied metadata before convolution. With
-        primary-beam correction a restore cutoff below 1e-3 is
-        refused (``primary_beam_limit``; in cube imaging that of
-        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
-        the target, the float32 rounding of the residual divided by the primary
-        beam, large near its nulls, would spread over the corrected image. The
+        restoration checks the supplied metadata before convolution. When a target
+        beam is supplied, the cube imaging driver makes one extra preflight pass
+        over the weights of all selected channels to check their PSF fits before
+        creating the output image. With
+        primary-beam correction, both native and target beams require a cutoff
+        of at least 1e-3. Near a primary-beam null, division can amplify noise
+        enough for float32 convolution errors to spread across the image. The
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
         ``tclean``'s ``restoringbeam='common'``, see
         :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
@@ -1772,7 +1829,7 @@ def restore_continuum_image(
     Returns
     -------
     pandas.DataFrame
-        One-row restoration timing frame.
+        Separate elapsed times for image product finalization and restoration.
         Spectral diagnostics are calculated only by the separate analysis tool.
     """
 

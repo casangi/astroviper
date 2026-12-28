@@ -190,7 +190,8 @@ def run(simulated_store, tmp_path_factory):
             beam_name, beam_axis = "PRIMARY_BEAM", "frequency_polynomial"
         with xr.open_zarr(output) as stored:
             image = stored[["SKY_RESIDUAL", "SKY_MODEL", beam_name]].load()
-        support = image[beam_name].isel({beam_axis: 0}, drop=True) >= 0.2
+        beam = image[beam_name].isel({beam_axis: 0}, drop=True)
+        support = np.isfinite(beam) & (beam > 0.2)
         assert support.any(dim=("l", "m")).all()
         residual = image.SKY_RESIDUAL.isel(
             time=0, frequency_polynomial=0, polarization=0

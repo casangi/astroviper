@@ -70,6 +70,10 @@ CHAIN = {
     # distributed applications and their graph builders
     (f"{DA}/imaging/image_cube_single_field.py", "image_cube_single_field"): KEYWORD,
     (
+        f"{DA}/imaging/image_cube_single_field.py",
+        "_check_cube_target_before_output",
+    ): _dict("input_params"),
+    (
         f"{DA}/imaging/image_continuum_single_field.py",
         "image_continuum_single_field",
     ): KEYWORD,

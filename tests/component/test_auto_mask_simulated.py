@@ -114,7 +114,6 @@ def run_continuum(
     deconvolver,
     n_taylor_terms=1,
     cycle_control_params=CONTINUUM_CYCLE_CONTROL,
-    primary_beam_limit=0.2,
 ):
     source_store, _ = simulated
     ps_store = str(directory / "input.ps.zarr")
@@ -142,7 +141,6 @@ def run_continuum(
             continuum_mode=continuum_mode,
             instrument_polarization_basis="circular",
             restore=True,
-            primary_beam_limit=primary_beam_limit,
             scan_intents=["OBSERVE_TARGET#ON_SOURCE"],
             processing_set_data_group_name="base",
             image_data_variables_keep=[
@@ -227,13 +225,16 @@ def test_continuum_masks_the_sources_by_itself(
 def test_continuum_mask_stays_inside_primary_beam_limit(tmp_path, simulated):
     limit = 0.7
     _, image = run_continuum(
-        simulated, tmp_path, "mfs", "hogbom", primary_beam_limit=limit
+        simulated,
+        tmp_path,
+        "mfs",
+        "hogbom",
+        cycle_control_params={**CONTINUUM_CYCLE_CONTROL, "primary_beam_limit": limit},
     )
     mask = image.MASK.values[0, 0, 0].astype(bool)
     assert mask.any()
     assert (
-        image.PRIMARY_BEAM.isel(frequency_polynomial=0).values[0, 0][mask].min()
-        >= limit
+        image.PRIMARY_BEAM.isel(frequency_polynomial=0).values[0, 0][mask].min() > limit
     )
 
 

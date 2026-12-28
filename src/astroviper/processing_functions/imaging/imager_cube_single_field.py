@@ -1,5 +1,8 @@
 """The imager of a single-field cube."""
 
+from astroviper.processing_functions.image_analysis.make_mask import (
+    DEFAULT_PRIMARY_BEAM_LIMIT,
+)
 from astroviper.processing_functions.imaging.imager_cube_base import ImagerCube
 
 
@@ -8,6 +11,15 @@ class ImagerCubeSingleField(ImagerCube):
 
     name = "cube_single_field"
     field_layout = "single_field"
+
+    @staticmethod
+    def check_restoring_beam(image, restoring_beam):
+        """Validate one target against the assembled cube PSF fits and weights."""
+        from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+            check_cube_restoring_beam,
+        )
+
+        check_cube_restoring_beam(image, restoring_beam, "residual")
 
     @staticmethod
     def imaging_setup(
@@ -288,7 +300,7 @@ class ImagerCubeSingleField(ImagerCube):
     def auto_mask(
         img_xds,
         auto_mask_params,
-        primary_beam_limit=0.0,
+        primary_beam_limit=DEFAULT_PRIMARY_BEAM_LIMIT,
         planes_stopped=None,
         threshold_reached=None,
         processing_function_threads=1,
@@ -375,6 +387,21 @@ class ImagerCubeSingleField(ImagerCube):
         input_checked: bool = False,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_cube_base.ImagerCube.imaging_conclude`: the zero model and the restore."""
+        primary_beam_limit = cycle_control_params.get(
+            "primary_beam_limit", DEFAULT_PRIMARY_BEAM_LIMIT
+        )
+        if not input_checked and restore:
+            from astroviper.processing_functions.imaging.config_check.predicates import (
+                check_primary_beam_limit,
+                check_restoration_output,
+            )
+
+            check_restoration_output(restoration_output)
+            check_primary_beam_limit(
+                primary_beam_limit,
+                corrected_restore=restoration_output
+                in ("primary_beam_corrected", "both"),
+            )
         if not model_exists:
             # No model update ran. Make what one without components would have
             # left, so that every channel of a node task holds the same
@@ -382,29 +409,19 @@ class ImagerCubeSingleField(ImagerCube):
             # model update could run, the mask it would have made.
             import xarray as xr
 
-            from astroviper.processing_functions.image_analysis.make_mask import (
-                make_mask,
+            from astroviper.processing_functions.imaging.utils.clean_mask import (
+                install_cube_clean_mask,
             )
             from astroviper.utils.data_group_tools import (
                 create_data_groups_in_and_out,
                 modify_data_groups_xds,
             )
 
-            if (
+            if img_xds.attrs["data_groups"]["residual"].get("mask") is not None or (
                 cycle_control_params["max_iter"] > 0
                 and cycle_control_params["max_cycles"] != 0
-                and img_xds.attrs["data_groups"]["residual"].get("mask") is None
             ):
-                make_mask(
-                    img_xds,
-                    primary_beam_limit=cycle_control_params.get(
-                        "primary_beam_limit", 0.0
-                    ),
-                    image_data_group_in_name="residual",
-                    image_data_group_out_name="residual",
-                    combine_mask=False,
-                    overwrite=False,
-                )
+                install_cube_clean_mask(img_xds, "residual", primary_beam_limit)
             residual_group, model_group = create_data_groups_in_and_out(
                 img_xds,
                 data_group_in_name="residual",
@@ -421,18 +438,11 @@ class ImagerCubeSingleField(ImagerCube):
             conclude_image,
         )
 
-        if not input_checked and restore:
-            from astroviper.processing_functions.imaging.config_check.predicates import (
-                check_restoration_output,
-            )
-
-            check_restoration_output(restoration_output)
         return conclude_image(
             img_xds,
             restore=restore,
             restoration_output=restoration_output,
-            primary_beam_limit=cycle_control_params.get("primary_beam_limit", 0.0)
-            or 0.2,
+            primary_beam_limit=primary_beam_limit,
             restoring_beam=restoring_beam,
             processing_function_threads=processing_function_threads,
             fft_backend=fft_backend,

@@ -214,7 +214,7 @@ def test_continuum_public_api_matches_shared_imaging_names_and_defaults():
     assert parameters["n_mapping_parallelism"].default is None
     assert "n_chunks" not in parameters
     assert "primary_beam_correction" not in parameters
-    assert "primary_beam_limit" in parameters
+    assert "primary_beam_limit" not in parameters
     assert "continuum_mode" in parameters
     assert parameters["mvc_model_update_approximation"].default == "local_beam_moments"
     assert "wideband_primary_beam_memory_mode" in parameters
@@ -734,7 +734,6 @@ def _run_tw_hydra_continuum(
     restore=False,
     restoration_output="primary_beam_corrected",
     restoring_beam=None,
-    primary_beam_limit=0.2,
     primary_beam_params=None,
     single_precision_image=False,
     io_engine="xradio",
@@ -790,7 +789,6 @@ def _run_tw_hydra_continuum(
             restore=restore,
             restoration_output=restoration_output,
             restoring_beam=restoring_beam,
-            primary_beam_limit=primary_beam_limit,
             primary_beam_params=primary_beam_params,
             continuum_mode=continuum_mode,
             mvc_model_update_approximation=mvc_model_update_approximation,
@@ -2157,15 +2155,17 @@ def test_tw_hydra_restoration_and_pbcor_apply_the_primary_beam_limit(
             "cell_size": np.array([-1.0, 1.0]) * np.pi / (180 * 3600),
         },
         restore=True,
-        primary_beam_limit=0.2,
     )
 
     assert "SKY_RESTORED" not in image
     assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in image
-    assert image.attrs["data_groups"]["restored"]["sky"] == (
+    assert image.attrs["data_groups"]["primary_beam_corrected_restored"]["sky"] == (
         "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
     )
-    assert "sky_flat_sky" not in image.attrs["data_groups"]["restored"]
+    assert (
+        "sky_flat_sky"
+        not in image.attrs["data_groups"]["primary_beam_corrected_restored"]
+    )
     pbcor_finite = np.isfinite(image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values)
     assert np.any(pbcor_finite)
     assert np.any(~pbcor_finite)
@@ -2175,7 +2175,9 @@ def test_tw_hydra_restoration_and_pbcor_apply_the_primary_beam_limit(
         pbcor_finite.shape,
     )
     assert primary_beam.shape == pbcor_finite.shape
-    assert not np.any(pbcor_finite[primary_beam < 0.2])
+    np.testing.assert_array_equal(
+        pbcor_finite, np.isfinite(primary_beam) & (primary_beam > 0.2)
+    )
 
 
 @pytest.mark.parametrize(
@@ -2270,7 +2272,6 @@ def test_tw_hydra_mvc_global_cleaning_restoration_and_pbcor(tmp_path, tw_hydra_s
             "cell_size": np.array([-1.0, 1.0]) * np.pi / (180 * 3600),
         },
         restore=True,
-        primary_beam_limit=0.2,
         single_precision_image=True,
     )
 
@@ -2298,7 +2299,9 @@ def test_tw_hydra_mvc_global_cleaning_restoration_and_pbcor(tmp_path, tw_hydra_s
         "m",
     )
     assert image.PRIMARY_BEAM.dtype == np.dtype(np.float32)
-    assert image.attrs["data_groups"]["restored"]["primary_beam"] == ("PRIMARY_BEAM")
+    assert image.attrs["data_groups"]["primary_beam_corrected_restored"][
+        "primary_beam"
+    ] == ("PRIMARY_BEAM")
     assert "SKY_RESTORED" not in image
     assert image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.dims == (
         "time",
@@ -2307,10 +2310,13 @@ def test_tw_hydra_mvc_global_cleaning_restoration_and_pbcor(tmp_path, tw_hydra_s
         "l",
         "m",
     )
-    assert image.attrs["data_groups"]["restored"]["sky"] == (
+    assert image.attrs["data_groups"]["primary_beam_corrected_restored"]["sky"] == (
         "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
     )
-    assert "sky_flat_sky" not in image.attrs["data_groups"]["restored"]
+    assert (
+        "sky_flat_sky"
+        not in image.attrs["data_groups"]["primary_beam_corrected_restored"]
+    )
     assert np.isfinite(image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values).any()
     assert not np.isfinite(image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values).all()
 
@@ -3153,7 +3159,7 @@ def test_broad_image_channels_are_independent_of_task_partition(
         }
         if mode in ("cube", "cube_exact_psf"):
             beam = image.PRIMARY_BEAM.transpose(*image.SKY_RESIDUAL.dims).values
-            supported = np.isfinite(beam) & (beam >= beam_limit)
+            supported = np.isfinite(beam) & (beam > beam_limit)
             assert supported.any()
             residual = arrays["SKY_RESIDUAL"]
             assert np.isfinite(residual[supported]).all()
