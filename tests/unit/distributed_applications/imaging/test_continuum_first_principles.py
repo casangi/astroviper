@@ -378,6 +378,7 @@ def _image_alma_point_source(
             primary_beam_params={"beam_model": case["beam"]},
             imaging_weights_params={"weighting": "natural"},
             cycle_control_params={
+                "primary_beam_limit": primary_beam_limit,
                 "max_iter": clean_iteration_budget,
                 "max_cycles": max_cycles,
                 "threshold": case["flux_jy"] * 1e-8,
@@ -396,7 +397,6 @@ def _image_alma_point_source(
             n_mapping_parallelism={"frequency": 2},
             restore=True,
             restoration_output="both",
-            primary_beam_limit=primary_beam_limit,
             overwrite=True,
             **continuum_configuration,
         )
@@ -1048,7 +1048,7 @@ def test_alma_centre_point_source_noise_sweep(
 # 5. Off-axis point source: primary-beam sweep
 # -----------------------------------------------------------------------------
 # Flat, noiseless 1 Jy source at offsets 0 to 42 arcsec. Check peak/total flux,
-# alpha and beam-support blanking in both skies. Four Taylor terms; both
+# alpha in both skies and beam-support blanking in flat sky. Four Taylor terms; both
 # methods' flat-noise spectra include chromatic primary-beam attenuation.
 # Stop at 42 arcsec to avoid testing total flux from a clipped restoring beam.
 #
@@ -1143,10 +1143,24 @@ def test_alma_flat_spectrum_off_axis_sweep(
                 f"{convention} peak is not at the simulated source pixel {pixel}"
             )
     flat = _restored_image(image, "flat_sky")
-    if not np.isnan(flat.isel(time=0, polarization=0, l=0, m=0)).all():
-        failures.append(
-            "flat-sky correction does not blank the corner outside beam support"
-        )
+    # Follow a diameter through the beam, including the pixels on either
+    # side of the cutoff. The simulated channels have equal imaging weights.
+    radius_arcsec = np.abs(np.rad2deg(flat.l.values)) * 3600
+    channel_beams = _analytic_alma_beam(
+        {**case, "radius_arcsec": radius_arcsec[:, None]}
+    )
+    if continuum_configuration["continuum_mode"] == "mfs":
+        # Flat-sky division uses the fitted zeroth-order physical beam.
+        design = np.vander((case["frequencies"] - 100e9) / 100e9, 4, increasing=True)
+        beam = np.linalg.lstsq(design, channel_beams.T, rcond=None)[0][0]
+    else:
+        # MVC averages the clipped channel beams over all channel weights.
+        beam = np.where(channel_beams > beam_limit, channel_beams, 0.0).mean(axis=1)
+    supported = beam > beam_limit
+    diameter = flat.isel(time=0, polarization=0, m=flat.sizes["m"] // 2).values
+    assert np.isfinite(diameter[:, supported]).all()
+    assert np.isnan(diameter[:, ~supported]).all()
+    assert flat.isel(time=0, polarization=0, l=0, m=0).isnull().all()
     assert not failures, "\n".join(failures)
 
 
