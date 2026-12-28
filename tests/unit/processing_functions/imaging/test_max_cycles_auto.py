@@ -341,8 +341,8 @@ NY, NX = 16, 20
 
 def _dirty_dataset(with_mask=False, seed=0):
     """Two Stokes planes of noise inside the primary beam and strong emission
-    outside it, where the clean mask (the primary beam at or above 0.2 of its
-    peak) ends. Plane 1 lies wholly below the cutoff."""
+    outside it. The clean mask selects finite gains above 0.2. Plane 1 lies
+    wholly below that cutoff."""
     rng = np.random.default_rng(seed)
     dims = ("time", "frequency", "polarization", "l", "m")
     inside = np.zeros((NY, NX), dtype=bool)
@@ -457,7 +457,7 @@ class TestResolveAutoMaxCycles:
             25.0, _sensitivity(), 0.2
         )
         assert limit == controller["max_cycles"] == expected
-        # plane 1 has no pixel at or above the cutoff: left out
+        # Plane 1 has no gain above the cutoff.
         assert controller["max_cycles_auto"] == {(0, 0, 0): expected, (0, 0, 1): None}
         # neither the dataset nor the processing set is modified
         assert "MASK" not in xds
@@ -465,8 +465,7 @@ class TestResolveAutoMaxCycles:
         xr.testing.assert_identical(ps_xdt["ms_0"].to_dataset(), ms_xds)
 
     def test_mask_of_the_residual_group(self):
-        """The mask of the residual group has pixels in plane 1, below the
-        primary beam cutoff: that plane gets a limit as well."""
+        """The supplied mask cannot give a cycle budget to a plane below the cutoff."""
         xds, _ = _dirty_dataset(with_mask=True)
         controller, _ = self._resolve(xds, _weighted_processing_set(xds))
         # P0 is the peak inside that mask: noise only
@@ -474,9 +473,9 @@ class TestResolveAutoMaxCycles:
             axis=(-2, -1)
         )
         assert controller["max_cycles_auto"] == {
-            (0, 0, pol): NOISY_CYCLE_SAFETY
-            * predicted_imaging_cycles(peaks[pol], _sensitivity(), 0.2)
-            for pol in range(2)
+            (0, 0, 0): NOISY_CYCLE_SAFETY
+            * predicted_imaging_cycles(peaks[0], _sensitivity(), 0.2),
+            (0, 0, 1): None,
         }
 
     def test_no_plane_needs_the_weights(self):
@@ -853,6 +852,9 @@ class TestImagingCycleLoop:
     def test_asp_records_the_history_of_every_model_update(self):
         params = {"max_cycles": 3, "threshold": 0.01, "record_iteration_history": True}
         img, _, record = _image(params, deconvolver="asp")
+        # Iteration history records the apparent model, not the published
+        # flat-sky model.
+        apparent_model = (img["SKY_MODEL"] * img["PRIMARY_BEAM"]).values
         cleaned = 0
         for key, entry in record.items():
             n_updates = len(entry["start_peakres"])
@@ -872,7 +874,7 @@ class TestImagingCycleLoop:
             if not sum(n_components):
                 continue
             cleaned += 1
-            model = img["SKY_MODEL"].values[key.time, key.chan, key.pol]
+            model = apparent_model[key.time, key.chan, key.pol]
             last = next(h for h in reversed(entry["iteration_model_flux"]) if len(h))
             assert last[-1] == pytest.approx(model.sum(), rel=1e-9)
         assert cleaned
@@ -926,11 +928,11 @@ def _spy_on_the_loop(monkeypatch, on_record=None, on_model_update=None):
     registry = importlib.import_module(f"{imaging}.imager_registry")
     model_update = importlib.import_module(f"{imaging}.model_update.model_update")
     utils = importlib.import_module(f"{imaging}.utils")
-    restore = importlib.import_module(f"{imaging}.imaging_conclude.restore")
+    finalization = importlib.import_module(f"{imaging}.imaging_conclude.finalize_image")
     imager = registry.IMAGERS["cube_single_field"]
     original_record = utils.build_residual_imaging_dict
     original_mu = model_update.model_update_cube_single_field
-    original_restore = restore.restore_image
+    original_restore = finalization.restore_finalized_image
     seen = {key: [] for key in ("events", "residuals", "records", "models", "restored")}
 
     class SpyImager(imager):
@@ -966,14 +968,13 @@ def _spy_on_the_loop(monkeypatch, on_record=None, on_model_update=None):
     monkeypatch.setitem(registry.IMAGERS, "cube_single_field", SpyImager)
     monkeypatch.setattr(utils, "build_residual_imaging_dict", record)
     monkeypatch.setattr(model_update, "model_update_cube_single_field", mu)
-    monkeypatch.setattr(restore, "restore_image", restore_image)
+    monkeypatch.setattr(finalization, "restore_finalized_image", restore_image)
     return seen
 
 
-def _masked_peak(img_xds, pol=0):
-    """Largest absolute value of the written residual inside the clean mask."""
-    residual = img_xds["SKY_RESIDUAL"].values[0, 0, pol]
-    return np.abs(np.where(img_xds["MASK"].values[0, 0, pol], residual, 0.0)).max()
+def _masked_peak(residual, mask, pol=0):
+    """Largest absolute value of the apparent residual inside the clean mask."""
+    return np.abs(np.where(mask[0, 0, pol], residual[0, 0, pol], 0.0)).max()
 
 
 def _diverged(imaging_dict):
@@ -1014,7 +1015,8 @@ class TestTheStopTestIsOnTheFreshResidual:
         assert seen["events"].count("MU") == timing["n_cycles"].iloc[0] == 3
         assert seen["events"].count("RU") == 4
         assert stokes_i["peakres"][:3] == [0.0, 0.0, 0.0]
-        assert stokes_i["peakres"][3] == _masked_peak(img) > 0.01
+        apparent_peak = _masked_peak(seen["residuals"][-1], img["MASK"].values)
+        assert stokes_i["peakres"][3] == apparent_peak > 0.01
 
     @pytest.mark.parametrize(
         ("controls", "spies", "code", "n_model_updates"),
@@ -1153,15 +1155,29 @@ class TestTheStopTestIsOnTheFreshResidual:
             restore=True,
         )
         assert seen["events"] == ["RU", "check", "MU"] * 3 + ["RU", "check", "restore"]
-        np.testing.assert_array_equal(img["SKY_RESIDUAL"].values, seen["residuals"][-1])
-        np.testing.assert_array_equal(seen["restored"][0], seen["residuals"][-1])
-        np.testing.assert_array_equal(img["SKY_MODEL"].values, seen["models"][-1])
+        last_residual = seen["residuals"][-1]
+        last_model = seen["models"][-1]
+        beam = img["PRIMARY_BEAM"].values
+        supported = (
+            np.isfinite(beam) & (beam > 0) & (beam > img.attrs["primary_beam_limit"])
+        )
+        flat_residual = np.full_like(last_residual, np.nan)
+        flat_model = np.zeros_like(last_model)
+        np.divide(last_residual, beam, where=supported, out=flat_residual)
+        np.divide(last_model, beam, where=supported, out=flat_model)
+        np.testing.assert_array_equal(img["SKY_RESIDUAL"].values, flat_residual)
+        np.testing.assert_array_equal(seen["restored"][0], flat_residual)
+        np.testing.assert_array_equal(img["SKY_MODEL"].values, flat_model)
         # every model update starts from the peak its stop test saw, and the
-        # record closes with the peak of the residual written
+        # record closes with the apparent peak before flat-sky finalization.
         stokes_i = record[STOKES_I]
         tested = [rd[STOKES_I]["peakres"][0] for rd in seen["records"]]
         assert [abs(peak) for peak in stokes_i["start_peakres"]] == tested[:-1]
-        assert stokes_i["peakres"][-1] == tested[-1] == _masked_peak(img)
+        assert (
+            stokes_i["peakres"][-1]
+            == tested[-1]
+            == _masked_peak(last_residual, img["MASK"].values)
+        )
 
 
 class TestThePerCycleThresholdOfTheFreshResidual:
@@ -1241,26 +1257,35 @@ class TestTheRecordOfTheStopTest:
         assert xds.attrs["data_groups"] == data_groups
 
     @pytest.mark.parametrize("primary_beam_limit", [0.0, 0.2])
-    def test_the_mask_is_the_one_make_mask_makes(self, primary_beam_limit):
-        from astroviper.processing_functions.image_analysis.make_mask import (
-            make_mask,
-        )
+    def test_absolute_beam_support_in_a_chunk_without_a_unit_peak(
+        self, primary_beam_limit
+    ):
         from astroviper.processing_functions.imaging.utils.cycle_control import (
             _clean_mask,
         )
 
         xds, _ = _dirty_dataset()
-        xds["PRIMARY_BEAM"].values[0, 0, 0, 0, :4] = (np.nan, 0.0, -0.5, 0.2)
-        mask = _clean_mask(xds, "residual", primary_beam_limit)
-        make_mask(
-            xds,
-            primary_beam_limit=primary_beam_limit,
-            image_data_group_in_name="residual",
-            image_data_group_out_name="residual",
-            overwrite=True,
+        beam = xds["PRIMARY_BEAM"].values
+        beam *= 0.7
+        beam[0, 0, 0, 0, :6] = (np.nan, np.inf, 0.0, -0.5, 0.19, 0.2)
+        expected = np.isfinite(beam) & (beam > 0) & (beam > primary_beam_limit)
+        np.testing.assert_array_equal(
+            _clean_mask(xds, "residual", primary_beam_limit), expected
         )
-        assert mask.dtype == bool
-        np.testing.assert_array_equal(mask, xds["MASK"].values)
+
+    def test_intersection_preserves_floating_mask_values_inside_the_beam(self):
+        from astroviper.processing_functions.imaging.utils.clean_mask import (
+            install_cube_clean_mask,
+        )
+
+        xds, _ = _dirty_dataset(with_mask=True)
+        original = xds.MASK.astype(float) * 0.75
+        xds["MASK"] = original
+        install_cube_clean_mask(xds, "residual", 0.2)
+        np.testing.assert_array_equal(
+            xds.MASK, original.where(xds.PRIMARY_BEAM > 0.2, 0)
+        )
+        assert original.values[0, 0, 1].max() == 0.75
 
     def test_the_mask_of_the_residual_group(self):
         from astroviper.processing_functions.imaging.utils.cycle_control import (
@@ -1270,6 +1295,7 @@ class TestTheRecordOfTheStopTest:
         xds, _ = _dirty_dataset(with_mask=True)
         record = build_residual_imaging_dict(xds, "residual", self.PARAMS)
         residual = xds["SKY_RESIDUAL"].values[0, 0]
-        for pol, key in enumerate((STOKES_I, STOKES_Q)):
-            assert record[key]["peakres"] == [np.abs(residual[pol, 3:8, 4:16]).max()]
-            assert record[key]["masksum"] == [5 * 12]
+        assert record[STOKES_I]["peakres"] == [np.abs(residual[0, 3:8, 4:16]).max()]
+        assert record[STOKES_I]["masksum"] == [5 * 12]
+        assert record[STOKES_Q]["peakres"] == [0.0]
+        assert record[STOKES_Q]["masksum"] == [0]

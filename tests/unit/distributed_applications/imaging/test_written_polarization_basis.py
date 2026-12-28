@@ -1,16 +1,15 @@
-"""The polarization basis of the kept uv grids and normalizations written.
+"""Cube and MFS publish gridder normalizations in the image's Stokes basis.
 
-In memory the uv grids and the gridders' normalizations stay in the
-correlation basis they were made in; the image stores of the cube and MFS
-applications hold them in the Stokes basis of the image, and the continuum's
-working state keeps the correlation basis. Small simulated processing sets
-(8 VLA antennas, 4 times, 2 channels, no noise) of one polarized point source.
+The gridder works in the input correlation basis. MFS keeps its visibility
+and UV-sampling grids internal. Each case simulates one polarized point
+source with 8 VLA antennas, 4 times, 2 channels and no noise.
 """
 
 import dask
 import numpy as np
 import pytest
 import xarray as xr
+from xradio.image import check_image, load_image
 from xradio.measurement_set import open_processing_set
 
 import astroviper.distributed_applications as distributed_applications
@@ -130,17 +129,20 @@ def _image_params(ps_store, stokes, **extra):
     }
 
 
-def _stokes(values, correlations, real):
-    """``values``, with its correlations on axis 2, in the Stokes basis."""
+def _stokes_normalization(values, correlations):
+    """Real part of the Stokes transform of the normalization on axis 2."""
     matrix, in_labels, _ = select_transform_matrix(frozenset(correlations), "stokes")
     ordered = np.take(values, [correlations.index(label) for label in in_labels], 2)
     stokes = np.moveaxis(np.tensordot(matrix, np.moveaxis(ordered, 2, 0), 1), 0, 2)
-    return stokes.real if real else stokes
+    return stokes.real
 
 
 @pytest.mark.parametrize("basis, correlations, stokes", CASES)
+@pytest.mark.parametrize(
+    "single_precision_image", [False, True], ids=["double", "single"]
+)
 def test_cube_writes_kept_normalizations_in_the_stokes_basis(
-    tmp_path, processing_sets, made, basis, correlations, stokes
+    tmp_path, processing_sets, made, basis, correlations, stokes, single_precision_image
 ):
     """Every channel's kept normalizations are written as the Stokes
     transform (its real part) of the sums of each correlation."""
@@ -160,29 +162,30 @@ def test_cube_writes_kept_normalizations_in_the_stokes_basis(
                 "uv_sampling_normalization",
             ],
             processing_set_data_group_name="base",
-            single_precision_image=False,
+            single_precision_image=single_precision_image,
             n_mapping_parallelism={"frequency": 2},
         )
-    written = xr.open_zarr(image_store)
+    written = load_image(image_store)
+    issues = check_image(written)
+    assert not issues, str(issues)
     assert list(written.polarization.values) == stokes
     for name in ("VISIBILITY_NORMALIZATION", "UV_SAMPLING_NORMALIZATION"):
+        assert written[name].dtype == np.float64
+        assert written[name].dims == ("time", "frequency", "polarization")
         for frequency in written.frequency.values:
             np.testing.assert_allclose(
                 written[name].sel(frequency=[frequency]).values,
-                _stokes(made[name, float(frequency)], correlations, real=True),
+                _stokes_normalization(made[name, float(frequency)], correlations),
                 rtol=1e-14,
                 atol=0,
             )
 
 
 @pytest.mark.parametrize("basis, correlations, stokes", CASES)
-def test_mfs_writes_kept_grids_and_normalizations_in_the_stokes_basis(
+def test_mfs_publishes_stokes_normalizations_and_keeps_working_grids_internal(
     tmp_path, processing_sets, made, basis, correlations, stokes
 ):
-    """The kept uv grids are written as the Stokes transform of the grids of
-    each correlation, the normalizations as its real part, and the image
-    returned holds the same; the static state returned for later cycles keeps
-    the correlation basis."""
+    """The saved and returned images share the same Stokes normalizations."""
     ps_store = processing_sets[basis]
     image_store = str(tmp_path / "mfs.img.zarr")
     with dask.config.set(scheduler="synchronous"):
@@ -198,9 +201,7 @@ def test_mfs_writes_kept_grids_and_normalizations_in_the_stokes_basis(
             continuum_mode="mfs",
             image_data_variables_keep=[
                 "sky_residual",
-                "visibility",
                 "visibility_normalization",
-                "uv_sampling",
                 "uv_sampling_normalization",
             ],
             processing_set_data_group_name="base",
@@ -208,26 +209,66 @@ def test_mfs_writes_kept_grids_and_normalizations_in_the_stokes_basis(
             n_mapping_parallelism={"frequency": 1},
         )
     written = xr.open_zarr(image_store)
-    assert list(written.polarization.values) == stokes
-    for name in (
-        "VISIBILITY",
-        "VISIBILITY_NORMALIZATION",
-        "UV_SAMPLING",
-        "UV_SAMPLING_NORMALIZATION",
-    ):
-        expected = _stokes(
-            made[name, None], correlations, real=name.endswith("_NORMALIZATION")
-        )
+    returned = result["image"]
+    working_grids = {"VISIBILITY", "UV_SAMPLING"}
+    for name in working_grids:
+        assert (name, None) in made
+    for image in (written, returned):
+        assert list(image.polarization.values) == stokes
+        assert working_grids.isdisjoint(image.data_vars)
+    for name in ("VISIBILITY_NORMALIZATION", "UV_SAMPLING_NORMALIZATION"):
+        expected = _stokes_normalization(made[name, None], correlations)
         np.testing.assert_allclose(
             written[name].values,
             expected,
             rtol=1e-13,
             atol=1e-13 * np.abs(expected).max(),
         )
-        np.testing.assert_array_equal(
-            result["image"][name].values, written[name].values
+        np.testing.assert_array_equal(returned[name].values, written[name].values)
+    assert list(result["static_xds"].polarization.values) == correlations
+
+
+def test_multicycle_mfs_writes_requested_uv_sampling_normalization(
+    tmp_path, processing_sets, made
+):
+    ps_store = processing_sets["linear"]
+    image_store = str(tmp_path / "multicycle.img.zarr")
+    reference = 3.2e9
+    stokes = ["I", "Q"]
+    with dask.config.set(scheduler="synchronous"):
+        result = distributed_applications.imaging.image_continuum_single_field(
+            ps_store=ps_store,
+            image_store=image_store,
+            image_params=_image_params(
+                ps_store, stokes, n_taylor_terms=2, reference_frequency=reference
+            ),
+            instrument_polarization_basis="linear",
+            imaging_weights_params={"weighting": "natural"},
+            cycle_control_params={
+                **NOT_DECONVOLVED,
+                "max_cycles": 2,
+                "max_iter": 8,
+                "max_iter_per_cycle": 2,
+            },
+            continuum_mode="mfs",
+            deconvolver="mtmfs",
+            image_data_variables_keep=["uv_sampling_normalization"],
+            processing_set_data_group_name="base",
+            single_precision_image=False,
+            n_mapping_parallelism={"frequency": 2},
         )
-    static_xds = result["static_xds"]
-    assert list(static_xds.polarization.values) == correlations
-    for name in ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION"):
-        np.testing.assert_array_equal(static_xds[name].values, made[name, None])
+
+    assert result["n_cycles"] == 2
+    written = load_image(image_store)
+    name = "UV_SAMPLING_NORMALIZATION"
+    assert name in written
+    assert "UV_SAMPLING" not in written and "UV_SAMPLING" not in result["static_xds"]
+    assert written.attrs["data_groups"]["residual"]["uv_sampling_normalization"] == name
+    assert written[name].dims == ("time", "frequency", "polarization")
+    np.testing.assert_array_equal(written.frequency, [reference])
+    np.testing.assert_array_equal(written.polarization, stokes)
+    # Every Taylor PSF is divided by the same zeroth-order weight sum.
+    expected = _stokes_normalization(made[name, None][:, :1], ["XX", "YY"])
+    np.testing.assert_allclose(written[name], expected, rtol=1e-13, atol=1e-13)
+    issues = check_image(written)
+    assert not issues, str(issues)

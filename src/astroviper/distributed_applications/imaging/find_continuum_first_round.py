@@ -251,7 +251,8 @@ def create_find_continuum_first_round_store(
     :func:`~astroviper.processing_functions.imaging.utils.spectral_windows.window_rest_frequency`)
     and ``SKY_MOMENT_MAXIMUM`` (``(window, l, m)``, NaN until drained).
     Attributes ``find_continuum_first_round``:
-    ``version``, ``written_by``, ``run_id``, ``primary_beam_limit``,
+    ``version``, ``reduction_sky_convention`` (``flat_noise``), ``written_by``,
+    ``run_id``, ``primary_beam_limit``,
     ``spectrum_primary_beam_level``, ``variables``, ``polarization_index``,
     ``value_dtypes``, ``tile_shape``, ``merge_tile_shape``, ``windows``,
     ``rest_frequency``, ``complete`` and ``moments_complete`` (per window)
@@ -308,6 +309,7 @@ def create_find_continuum_first_round_store(
         )
     group.attrs["find_continuum_first_round"] = {
         "version": FIND_CONTINUUM_FIRST_ROUND_VERSION,
+        "reduction_sky_convention": "flat_noise",
         "written_by": written_by,
         "run_id": run_id,
         "primary_beam_limit": float(primary_beam_limit),
@@ -599,6 +601,7 @@ def validate_find_continuum_first_round(
         cube[variables["sky"]].chunks[-2:],
         variables,
         channel_range,
+        sky_convention=cube[variables["sky"]].attrs.get("sky_convention", "flat_noise"),
     )
     ranges = [window["channel_range"] for window in first_round["windows"]]
     window_range = [int(channel) for channel in channel_range]

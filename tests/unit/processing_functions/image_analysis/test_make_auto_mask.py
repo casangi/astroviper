@@ -307,6 +307,20 @@ class TestMaskOfOnePlane:
         assert plane_mask(xds)[40, 80]
         assert not plane_mask(xds)[:, 90:].any()
 
+    def test_cube_uses_absolute_beam_response_for_automatic_mask(self):
+        from astroviper.processing_functions.imaging.imager_cube_single_field import (
+            ImagerCubeSingleField,
+        )
+
+        beam = np.full((N, N), 0.5)
+        beam[:, 70:] = 0.19
+        beam[:, 80:] = 0.2
+        residual = noise_plane() + gaussian((40, 40), 40.0) + gaussian((40, 80), 1000.0)
+        xds = image(residual, primary_beam=beam)
+        ImagerCubeSingleField.auto_mask(xds, {})
+        assert plane_mask(xds)[40, 40]
+        assert not plane_mask(xds)[:, 70:].any()
+
     def test_without_pruning_emission_beyond_the_limit_smooths_in(self):
         """As in CASA, only pruning clips to the limit before the smoothing."""
         primary_beam = np.ones((N, N))

@@ -151,7 +151,7 @@ def test_html_report_of_a_monitored_single_task_run(processing_set, tmp_path):
     assert "w term</th>" in text and "not corrected" in text
     assert "The beam spans" in text and "pixels" in text
     assert "samples lies on the uv grid" in text or "lie beyond the uv grid" in text
-    assert "brightest local maxima of the restored image" in text
+    assert "ranked by peak SNR using a flat-noise residual RMS" in text
     assert "Every imaging cycle of the deconvolved planes" in text
     assert "The first residual, which is the dirty image" in text
     assert "Making this report took" in text
@@ -186,7 +186,7 @@ def test_html_report_of_a_monitored_single_task_run(processing_set, tmp_path):
         key in result["image_statistics"] for key in ("sky_residual", "sky_restored")
     )
     files = tmp_path / "cube_report_files"
-    for key in ("sky_residual", "sky_model", "sky_restored_primary_beam_corrected"):
+    for key in ("sky_residual", "sky_model", "sky_primary_beam_corrected_restored"):
         assert (files / f"moment_maximum_{key}.img.zarr").exists(), key
 
     assert "cpu_percent" in result["timing_node_tasks"]
@@ -213,8 +213,54 @@ def test_html_report_of_a_monitored_single_task_run(processing_set, tmp_path):
     )
 
 
+def test_final_convergence_uses_flat_noise_and_image_statistics_use_flat_sky(
+    processing_set, tmp_path
+):
+    from astroviper.processing_functions.image_analysis.image_statistics import (
+        image_residual_entropy,
+    )
+    from astroviper.processing_functions.imaging.utils import deconvolution_per_channel
+
+    store = str(tmp_path / "cube.img.zarr")
+    # Include source-dominated planes in the entropy comparison.
+    controls = {**CYCLE_CONTROL_PARAMS, "entropy_max_snr": 100.0}
+    result = _image(processing_set, store, cycle_control_params=controls, report="html")
+    image = xr.open_zarr(store)
+    residual = image.SKY_RESIDUAL
+    apparent = residual * image.PRIMARY_BEAM
+    stats = result["image_statistics"]["sky_residual"]
+    summary = deconvolution_per_channel(result)
+    assert stats.attrs["sky_convention"] == "flat_sky"
+    sky_rms = np.sqrt((residual**2).mean(("l", "m"))).values
+    noise_rms = np.sqrt((apparent**2).mean(("l", "m"))).values
+    np.testing.assert_allclose(stats.rms, sky_rms)
+    np.testing.assert_allclose(summary["residual_rms"], noise_rms[0])
+    assert not np.allclose(sky_rms, noise_rms)
+
+    sky_entropy, _ = image_residual_entropy(image, "residual", max_snr=100.0)
+    noise_entropy, _ = image_residual_entropy(
+        image.assign(SKY_RESIDUAL=apparent), "residual", max_snr=100.0
+    )
+    np.testing.assert_allclose(stats.entropy, sky_entropy)
+    np.testing.assert_allclose(summary["entropy"], noise_entropy[0])
+    assert not np.allclose(sky_entropy, noise_entropy, equal_nan=True)
+    text = _text(result["report"])
+    assert "Every per-plane statistic of the residual (flat-sky)" in text
+    assert "entropy and RMS of the final flat-noise residual" in text
+
+
 def test_no_report(processing_set, tmp_path):
-    result = _image(processing_set, str(tmp_path / "cube.img.zarr"))
+    from astroviper.processing_functions.imaging.utils import deconvolution_per_channel
+
+    store = str(tmp_path / "cube.img.zarr")
+    result = _image(processing_set, store)
+    summary = deconvolution_per_channel(result)
+    image = xr.open_zarr(store)
+    apparent = image.SKY_RESIDUAL * image.PRIMARY_BEAM
+    np.testing.assert_allclose(
+        summary["residual_rms"], np.sqrt((apparent**2).mean(("l", "m")))[0]
+    )
+    assert np.isnan(summary["entropy"]).all()
     assert result["report"] is None
     assert "entropy" not in result["image_statistics"]["sky_residual"]
     assert not (tmp_path / "cube_report_files").exists()
@@ -260,20 +306,16 @@ def test_pdf_report_of_fits_output(processing_set, tmp_path):
     with open(result["report"], "rb") as file:
         assert file.read(4) == b"%PDF"
     files = tmp_path / "cube_report_files"
-    for key in ("sky_residual", "sky_model", "sky_restored_primary_beam_corrected"):
+    for key in ("sky_residual", "sky_model", "sky_primary_beam_corrected_restored"):
         assert (files / f"moment_maximum_{key}.img.zarr").exists(), key
 
 
 def test_report_of_a_run_with_a_restoring_beam(processing_set, tmp_path):
-    """A 250" circle contains the PSF beam of channel 1 (213" x 189") but not
-    that of channel 0 (290" x 106"): the restored image is labelled with it in
-    every plane, and the report names channel 0 with the growth the circle
-    would need, the ratio of the major axes. The report keeps the PSF beams
-    for it, although the point spread function is not kept."""
+    """A feasible target is recorded and the report confirms containment."""
     import html
 
     image_store = str(tmp_path / "cube.img.zarr")
-    restoring_beam = [250 * ARCSEC, 250 * ARCSEC, 0.0]
+    restoring_beam = [300 * ARCSEC, 300 * ARCSEC, 0.0]
     result = _image(
         processing_set,
         image_store,
@@ -291,11 +333,11 @@ def test_report_of_a_run_with_a_restoring_beam(processing_set, tmp_path):
         restored_beam, np.broadcast_to(restoring_beam, restored_beam.shape)
     )
     psf_major = stored["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].values[0, :, 0, 0]
-    assert psf_major[0] > restoring_beam[0] > psf_major[1]
+    assert (psf_major < restoring_beam[0]).all()
     text = html.unescape(_text(result["report"]))
-    assert 'Every plane was restored to the beam 250" x 250"' in text
-    assert text.count("<td>not contained</td>") == 1
-    assert f"<td>{psf_major[0] / restoring_beam[0]:.10g}</td>" in text
+    assert 'Every plane was restored to the beam 300" x 300"' in text
+    assert "The restoring beam contains the PSF beam of every channel." in text
+    assert "<td>not contained</td>" not in text
 
 
 def test_report_after_the_run(processing_set, tmp_path):
@@ -335,7 +377,10 @@ def test_report_after_the_run(processing_set, tmp_path):
     assert "The samples beyond the uv grid were not counted" in text
     assert "The point spread function was not kept" in text
     assert "No restoring beam: beam_fit_params_sky_restored was not written" in text
-    assert "No model: sky_model was not written." in text
+    assert "No model: sky_model was not written." not in text
+    assert (
+        tmp_path / "dirty_report_files" / "moment_maximum_sky_model.img.zarr"
+    ).exists()
     assert "it needs restore=True and restoration_output=" in text
     # the stop test of the dirty image is recorded; the entropy only with a report
     assert "Per channel: the cycle control stop code" in text
@@ -434,7 +479,7 @@ def _restoring_beam_section(
 @pytest.mark.parametrize("output_image_format", ["zarr", "fits"])
 def test_restoring_beam_section(tmp_path, output_image_format):
     """The restoring beam, the ratios of its axes to those of the PSF fits, and
-    the channels whose residual was left uncorrected: one without a fit, and
+    the channels with an unavailable or incompatible fit: one without a fit, and
     one whose 2" x 1" beam the 1.5" circle does not contain (it would have to
     grow by 2 / 1.5)."""
     psf_beams = np.array(
@@ -585,6 +630,64 @@ class _Document:
         self.calls.append(("table", caption, frame))
 
 
+@pytest.mark.parametrize("output", ["apparent", "primary_beam_corrected", "both"])
+def test_sources_rank_by_snr_inside_the_pb_cutoff(tmp_path, output, monkeypatch):
+    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
+        _add_sources,
+    )
+
+    dims = ("time", "frequency", "polarization", "l", "m")
+    cube = xr.Dataset(
+        coords={
+            "time": [0],
+            "frequency": [1e9],
+            "polarization": ["I"],
+            "l": np.arange(18) * ARCSEC,
+            "m": np.arange(20) * ARCSEC,
+        }
+    )
+    shape = (1, 1, 1, 18, 20)
+    pb = np.ones(shape)
+    pb[..., :5, :] = 0.25
+    pb[..., 0, :] = 0.21
+    apparent = np.zeros(shape)
+    apparent[..., 10, 10] = 8
+    apparent[..., 3, 3] = 3
+    apparent[..., 0, 15] = 100
+    cube["PRIMARY_BEAM"] = (dims, pb)
+    residual = np.where(np.indices(shape)[-1] % 2, 1.0, -1.0) / pb
+    # Below or exactly at the cutoff contributes neither a peak nor noise.
+    residual[..., 0, :] = 1e5
+    cube["SKY_RESIDUAL"] = (dims, residual, {"sky_convention": "flat_sky"})
+    if output in ("both", "apparent"):
+        cube["SKY_RESTORED"] = (dims, apparent, {"sky_convention": "flat_noise"})
+    if output in ("both", "primary_beam_corrected"):
+        cube["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"] = (
+            dims,
+            apparent / pb,
+            {"sky_convention": "flat_sky"},
+        )
+    store = str(tmp_path / "sources.img.zarr")
+    cube.to_zarr(store)
+    document = _Document()
+    monkeypatch.setattr(
+        "astroviper.distributed_applications.reports.report_plots.plot_image_zooms",
+        lambda rows, **kwargs: None,
+    )
+    _add_sources(
+        document,
+        store,
+        "zarr",
+        {key.lower() for key in cube.data_vars},
+        cycle_control_params={"primary_beam_limit": 0.21},
+    )
+    table = next(call[2] for call in document.calls if call[0] == "table")
+    assert table["pixel (l, m)"].tolist() == ["(10, 10)", "(3, 3)"]
+    np.testing.assert_allclose(table["peak SNR"], [8, 3])
+    if output != "apparent":
+        np.testing.assert_allclose(table["primary beam corrected (Jy/beam)"], [8, 12])
+
+
 def test_results_notes_without_statistics_or_record():
     from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
         _add_deconvolution,
@@ -623,6 +726,31 @@ def test_results_notes_without_statistics_or_record():
     assert "sum: total cleaned flux (Jy)" not in model.index  # no sum recorded
     assert model.loc["rms"].tolist() == [1.0, 1.0]
     assert document.calls[4][1].startswith("No deconvolution (max_iter=0")
+
+
+@pytest.mark.parametrize("output", ["apparent", "primary_beam_corrected", "both"])
+def test_report_resolves_restored_group_from_saved_metadata(tmp_path, output):
+    import zarr
+
+    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
+        _moment_input,
+    )
+
+    skies = {
+        "apparent": {"restored": "SKY_RESTORED"},
+        "primary_beam_corrected": {
+            "primary_beam_corrected_restored": "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
+        },
+        "both": {
+            "restored": "SKY_RESTORED",
+            "primary_beam_corrected_restored": "SKY_PRIMARY_BEAM_CORRECTED_RESTORED",
+        },
+    }[output]
+    store = str(tmp_path / "groups.img.zarr")
+    root = zarr.open_group(store, mode="w")
+    root.attrs["data_groups"] = {name: {"sky": sky} for name, sky in skies.items()}
+    for name, sky in skies.items():
+        assert _moment_input(store, "zarr", sky.lower()) == (store, name, "sky")
 
 
 def _fast_is_built():
@@ -747,6 +875,8 @@ def test_html_report_of_fits_output_lists_the_files(processing_set, tmp_path):
         report="html",
     )
     text = html.unescape(_text(result["report"]))
+    assert "ranked by peak SNR using a flat-noise residual RMS" in text
+    assert "<th>peak SNR</th>" in text
     assert "The FITS files written, with their main header keys." in text
     assert "SKY_RESIDUAL.fits" in text and "<th>CTYPE3</th>" in text
     assert "The output image section could not be made" not in text
@@ -807,14 +937,17 @@ def _known_sky(path, n, cell, frequencies=(1e11,), labels=("I",), flux=2.0):
 def _known_sky_section(
     tmp_path,
     model_scale,
-    primary_beam=True,
+    primary_beam=0.5,
+    cycle_control_params=None,
+    labels=("I",),
     n=16,
+    restored=False,
     fft_backend="scipy",
     processing_function_threads=1,
 ):
     """The known sky section of a 2-channel I, Q cube whose model is
-    ``model_scale`` times the known sky (2 Jy in the centre pixel) through a
-    primary beam of 0.5, with a residual of 0.01 Jy/beam everywhere."""
+    ``model_scale`` times the flat sky (2 Jy in the centre pixel), with a
+    configurable primary beam (default 0.5) and a residual of 0.01 Jy/beam."""
     from xradio.image import make_empty_sky_image
 
     from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
@@ -833,46 +966,62 @@ def _known_sky_section(
     )
     dims = ("time", "frequency", "polarization", "l", "m")
     model = np.zeros((1, 2, 2, 16, 16))
-    model[:, :, 0, 8, 8] = model_scale * 2.0 * 0.5
+    model[:, :, 0, 8, 8] = model_scale * 2.0
     beam = np.array([3.0 * ARCSEC, 2.0 * ARCSEC, 0.3])
     img_xds = img_xds.assign(
         SKY_MODEL=(dims, model),
         SKY_RESIDUAL=(dims, np.full(model.shape, 0.01)),
-        PRIMARY_BEAM=(dims, np.full(model.shape, 0.5)),
         BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION=(
             ("time", "frequency", "polarization", "beam_params_label"),
             np.broadcast_to(beam, (1, 2, 2, 3)).copy(),
         ),
     )
-    store = write_zarr_image_store(img_xds, str(tmp_path / "cube.img.zarr"))
-    available = {"sky_model", "sky_residual", "beam_fit_params_point_spread_function"}
-    if primary_beam:
+    # The apparent restored image must not enter the flat-sky comparison.
+    img_xds["SKY_RESTORED"] = (dims, np.zeros(model.shape))
+    available = {
+        "sky_model",
+        "sky_residual",
+        "sky_restored",
+        "beam_fit_params_point_spread_function",
+    }
+    if restored:
+        corrected = np.full_like(model, np.nan)
+        corrected[:, :, 0, 8, 8] = 2.02
+        img_xds["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"] = (dims, corrected)
+        available.add("sky_primary_beam_corrected_restored")
+    if primary_beam is not None:
+        img_xds["PRIMARY_BEAM"] = (dims, np.broadcast_to(primary_beam, model.shape))
         available.add("primary_beam")
+    store = write_zarr_image_store(img_xds, str(tmp_path / "cube.img.zarr"))
     document = _Document()
     _add_known_sky(
         document,
         store,
         "zarr",
         available,
-        _known_sky(tmp_path / "known.img.zarr", n, 1.0),
+        _known_sky(tmp_path / "known.img.zarr", n, 1.0, labels=labels),
         fft_backend,
         processing_function_threads,
+        cycle_control_params=cycle_control_params,
     )
     return document.calls
 
 
-def test_known_sky_of_a_perfect_model(tmp_path):
-    """The model is the known sky through the primary beam: F is 0, the restored
-    error is the residual, and only Stokes I (the known sky's) is compared."""
-    calls = _known_sky_section(tmp_path, 1.0)
+@pytest.mark.parametrize("restored", [False, True])
+def test_known_sky_of_a_perfect_model(tmp_path, restored):
+    """Compare in flat sky with or without a corrected restored image."""
+    calls = _known_sky_section(tmp_path, 1.0, restored=restored)
     assert [call[0] for call in calls] == ["figure", "figure", "figure", "table"]
-    assert "through the primary beam" in calls[0][1]
+    assert "flat-sky convention" in calls[0][1]
     frame = calls[3][2]
     assert frame.index.tolist() == ["I"]
     row = frame.iloc[0]
-    assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(1.0)
-    assert row["peak of restored (Jy/beam)"] == pytest.approx(1.01)
-    assert row["largest |restored - known sky * beam| (Jy/beam)"] == pytest.approx(0.01)
+    assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(2.0)
+    difference = 0.02 if restored else 0.01
+    assert row["peak of restored (Jy/beam)"] == pytest.approx(2.0 + difference)
+    assert row["largest |restored - known sky * beam| (Jy/beam)"] == pytest.approx(
+        difference
+    )
     assert row["largest |F|"] == pytest.approx(0.0, abs=1e-12)
 
 
@@ -901,21 +1050,83 @@ def test_known_sky_hands_its_backend_and_count_to_the_ffts(tmp_path, monkeypatch
     assert {name for name, _, _ in calls} == {"rfft2", "ifft", "irfft"}
     assert {call[1:] for call in calls} == {("numpy", 2)}
     row = sections[3][2].iloc[0]
-    assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(1.0)
-    assert row["peak of restored (Jy/beam)"] == pytest.approx(1.01)
+    assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(2.0)
+    assert row["peak of restored (Jy/beam)"] == pytest.approx(2.01)
     assert row["largest |restored - known sky * beam| (Jy/beam)"] == pytest.approx(0.01)
     assert row["largest |F|"] == pytest.approx(0.0, abs=1e-12)
 
 
-def test_known_sky_of_an_empty_model_without_a_primary_beam(tmp_path):
-    """No model: |F| reaches 1 at the peak. Without a primary beam the known
-    sky is taken as given (2 Jy/beam at the peak)."""
-    calls = _known_sky_section(tmp_path, 0.0, primary_beam=False)
-    assert "as given (no primary beam was written)" in calls[0][1]
+def test_known_sky_of_an_empty_model(tmp_path):
+    calls = _known_sky_section(tmp_path, 0.0)
+    assert "flat-sky convention" in calls[0][1]
     row = calls[3][2].iloc[0]
     assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(2.0)
     assert row["largest |restored - known sky * beam| (Jy/beam)"] == pytest.approx(1.99)
     assert row["largest |F|"] == pytest.approx(1.0)
+
+
+def test_known_sky_requires_the_saved_primary_beam(tmp_path):
+    assert _known_sky_section(tmp_path, 1.0, primary_beam=None) == [
+        ("note", "No comparison with the known sky: primary_beam not written.")
+    ]
+
+
+def test_known_sky_requires_pixels_above_cutoff(tmp_path):
+    assert _known_sky_section(
+        tmp_path, 1.0, cycle_control_params={"primary_beam_limit": 0.5}
+    ) == [("note", "No finite known-sky reference inside PB > 0.5.")]
+
+
+def test_known_sky_errors_and_reference_use_each_planes_pb_support(
+    tmp_path, monkeypatch
+):
+    from astroviper.distributed_applications.reports import report_plots
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+        elliptical_gaussian_kernel,
+    )
+
+    # The 2 Jy point source is exactly at the cutoff. Only a different pixel
+    # in its convolved wing is supported in each channel. Q has no support.
+    pb = np.full((1, 2, 2, 16, 16), 0.1)
+    pb[:, :, 0, 8, 8] = 0.4
+    pb[:, :, 0, 7, 8] = np.nan
+    positions = [(8, 9), (10, 8)]
+    for channel, (l_index, m_index) in enumerate(positions):
+        pb[0, channel, 0, l_index, m_index] = 0.41
+
+    maps = []
+
+    def capture(planes, **kwargs):
+        maps.append(planes.values.copy())
+
+    monkeypatch.setattr(report_plots, "plot_stokes_images", capture)
+    calls = _known_sky_section(
+        tmp_path,
+        0.5,
+        primary_beam=pb,
+        labels=("I", "Q"),
+        cycle_control_params={"primary_beam_limit": 0.4},
+    )
+    reference = 2 * elliptical_gaussian_kernel(16, 16, 3.0, 2.0, 0.3, np.float64)
+    for position in positions:
+        index = (0, *position)
+        assert maps[0][index] == pytest.approx(reference[position])
+        assert maps[1][index] == pytest.approx(abs(0.01 - 0.5 * reference[position]))
+        # Each channel has its own peak in support, even when its wing is faint.
+        assert maps[2][index] == pytest.approx(0.5)
+    for values in maps:
+        np.testing.assert_array_equal(np.isfinite(values), (pb[0] > 0.4).any(axis=0))
+    frame = calls[-1][2]
+    peak = max(reference[pos] for pos in positions)
+    assert frame.loc["I", "peak of known sky * beam (Jy/beam)"] == pytest.approx(peak)
+    assert frame.loc["I", "peak of restored (Jy/beam)"] == pytest.approx(
+        0.5 * peak + 0.01
+    )
+    assert frame.loc[
+        "I", "largest |restored - known sky * beam| (Jy/beam)"
+    ] == pytest.approx(max(abs(0.01 - 0.5 * reference[pos]) for pos in positions))
+    assert frame.loc["I", "largest |F|"] == pytest.approx(0.5)
+    assert frame.loc["Q"].isna().all()
 
 
 def test_known_sky_on_another_grid_is_noted(tmp_path):
@@ -929,15 +1140,21 @@ def test_known_sky_on_another_grid_is_noted(tmp_path):
     ]
 
 
-def test_report_compares_the_run_with_the_known_sky(processing_set, tmp_path):
+@pytest.mark.parametrize("output_image_format", ["zarr", "fits"])
+def test_report_compares_the_run_with_the_known_sky(
+    processing_set, tmp_path, output_image_format
+):
     """report_known_sky_image reaches the report: the 1 Jy point source the
     processing set was simulated from, on the image grid."""
     known = _known_sky(tmp_path / "known.img.zarr", 64, 8.0, flux=1.0)
     result = _image(
         processing_set,
-        str(tmp_path / "cube.img.zarr"),
+        str(tmp_path / f"cube.img.{output_image_format}"),
+        io_engine="chunk",
+        output_image_format=output_image_format,
         report="html",
         report_known_sky_image=known,
+        cycle_control_params={**CYCLE_CONTROL_PARAMS, "primary_beam_limit": 0.37},
     )
     import html
 
@@ -945,8 +1162,9 @@ def test_report_compares_the_run_with_the_known_sky(processing_set, tmp_path):
     for caption in (
         "convolved with the restoring beam of each channel: the restored image of "
         "a perfect deconvolution",
-        "The largest absolute difference over the channels of the restored image",
+        "The largest absolute difference over the channels of the flat-sky restored image",
         "The largest |F| over the channels",
+        "Both the error and the reference peak use PB > 0.37",
         "The run's images against the known sky",
     ):
         assert caption in text, caption

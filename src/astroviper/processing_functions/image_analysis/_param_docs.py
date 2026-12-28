@@ -70,16 +70,18 @@ IMAGE_ANALYSIS_PARAM_DOCS = {
         'data groups fall back to the conventional ``"SKY"`` variable.'
     ),
     "primary_beam_annulus_limits.image_data_group_in_name": (
-        'Data group whose ``"primary_beam"`` role names the primary beam.'
+        'Data group whose ``"primary_beam"`` role names the primary beam. By default, use\n'
+        '``"restored"`` if present, otherwise ``"primary_beam_corrected_restored"``.'
     ),
     "calculate_primary_beam_annulus_statistics.image_data_group_in_name": (
         'Data group whose ``"sky"`` and ``"primary_beam"`` roles name the image\n'
         'and its primary beam, and whose optional ``"mask"`` role names the\n'
-        "clean mask (``True`` inside), not a primary beam mask."
+        "clean mask (``True`` inside). By default, use ``restored`` if present,\n"
+        "otherwise ``primary_beam_corrected_restored``."
     ),
     "image_data_group_in_role": (
         "Role of ``image_data_group_in_name`` whose data variable is collapsed,\n"
-        'e.g. ``"sky_primary_beam_corrected"`` of the imager\'s ``"restored"``\n'
+        'e.g. ``"sky"`` of the imager\'s ``"primary_beam_corrected_restored"``\n'
         'group.  Only the default ``"sky"`` falls back to ``"SKY"``.'
     ),
     "include_pixel_range": (

@@ -95,7 +95,7 @@ def telescope(request, tmp_path_factory):
     return store, dish, blockage
 
 
-def _make_image(imager, ps_store, image_store, dish, **primary_beam):
+def _make_image(imager, ps_store, image_store, dish, *, primary_beam_params=None):
     cell = _cell_size(dish)
     arguments = {
         "ps_store": ps_store,
@@ -110,6 +110,7 @@ def _make_image(imager, ps_store, image_store, dish, **primary_beam):
             "fft_padding": 1.2,
         },
         "imaging_weights_params": {"weighting": "natural"},
+        "primary_beam_params": primary_beam_params,
         "cycle_control_params": {
             "max_iter": 0,
             "max_cycles": 1,
@@ -128,12 +129,10 @@ def _make_image(imager, ps_store, image_store, dish, **primary_beam):
     }
     with dask.config.set(scheduler="synchronous"):
         if imager == "cube":
-            distributed_applications.imaging.image_cube_single_field(
-                **arguments, **primary_beam
-            )
+            distributed_applications.imaging.image_cube_single_field(**arguments)
         else:
             arguments["image_params"].update(
-                n_taylor_terms=1, reference_frequency=FREQUENCY, **primary_beam
+                n_taylor_terms=1, reference_frequency=FREQUENCY
             )
             distributed_applications.imaging.image_continuum_single_field(**arguments)
 
@@ -157,10 +156,10 @@ def test_the_default_beam_is_that_of_the_antennas(telescope, imager, tmp_path):
     inside = expected > 0.201
     np.testing.assert_allclose(beam[inside], expected[inside], rtol=0, atol=1e-6)
 
-    dirty = image.SKY_RESIDUAL.values.squeeze()
+    flat_sky_residual = image.SKY_RESIDUAL.values.squeeze()
     pixel = tuple(IMAGE_SIZE // 2 + offset for offset in SOURCE)
     assert 0.3 < beam[pixel] < 0.7
-    np.testing.assert_allclose(dirty[pixel] / beam[pixel], 1.0, rtol=0, atol=1e-5)
+    np.testing.assert_allclose(flat_sky_residual[pixel], 1.0, rtol=0, atol=1e-5)
 
 
 @pytest.mark.parametrize("imager", ["cube", "continuum"])
@@ -176,20 +175,16 @@ def test_antennas_without_a_beam_leave_no_image(
     with pytest.raises(ValueError, match="There are no Airy disk diameters"):
         _make_image(imager, ps_store, store, dish)
     assert not store.exists()
-    beam = (
-        {
-            "primary_beam_params": {
-                "effective_dish_diameter": dish,
-                "blockage_diameter": blockage,
-            }
-        }
-        if imager == "cube"
-        else {
-            "list_dish_diameters": [dish],
-            "list_blockage_diameters": [blockage],
-        }
+    _make_image(
+        imager,
+        ps_store,
+        store,
+        dish,
+        primary_beam_params={
+            "effective_dish_diameter": dish,
+            "blockage_diameter": blockage,
+        },
     )
-    _make_image(imager, ps_store, store, dish, **beam)
     assert "PRIMARY_BEAM" in xr.open_zarr(store)
 
 

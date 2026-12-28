@@ -28,6 +28,10 @@ from astroviper.node_tasks.imaging.find_continuum import (
     small_image_attributes,
     write_small_image,
 )
+from astroviper.processing_functions.image_analysis.flat_noise_image import (
+    flat_noise_image,
+    flat_noise_needs_beam,
+)
 from astroviper.processing_functions.image_analysis.make_auto_mask import prune
 from astroviper.processing_functions.image_analysis.statistics.chauvenet import (
     chauvenet_sample,
@@ -71,7 +75,8 @@ def cube_session(cubes, reduce):
         (the index of Stokes I in the store), optionally ``primary_beam`` and
         ``primary_beam_limit`` (pixels where that variable is below the limit
         are masked, as in the cubes of ``tclean`` with ``pblimit``) and, for
-        the dirty cube, ``atmosphere`` (``{"transmission": ..., "tsky": ...}``,
+        the dirty cube, ``sky_attrs`` (the residual variable attributes) and
+        ``atmosphere`` (``{"transmission": ..., "tsky": ...}``,
         one value per channel). Each path must exist as a directory.
     reduce : callable
         ``reduce(requests)`` returns the finalized results of a list of
@@ -210,7 +215,7 @@ def _read_cube_channels(path, channels, spatial=(slice(None), slice(None))):
         "m": spatial[1],
     }
 
-    def read(variable, dtype=None):
+    def read(variable):
         planes = []
         for start, stop in runs:
             data, dims = read_array_region(
@@ -223,11 +228,20 @@ def _read_cube_channels(path, channels, spatial=(slice(None), slice(None))):
                 for dim in ("time", "l", "m", "polarization", "frequency")
             ]
             planes.append(np.transpose(data, order)[0])
-        return np.concatenate(planes, axis=3, dtype=dtype)
+        return np.concatenate(planes, axis=3)
 
-    values = read(cube["variable"], np.float64)
-    if cube.get("primary_beam_limit") is not None:
-        values[read(cube["primary_beam"]) < cube["primary_beam_limit"]] = np.nan
+    attrs = cube.get("sky_attrs", {})
+    limit = cube.get("primary_beam_limit")
+    values = read(cube["variable"])
+    beam = (
+        read(cube["primary_beam"])
+        if limit is not None or flat_noise_needs_beam(attrs)
+        else None
+    )
+    flat_noise_image(values, beam, sky_attrs=attrs, out=values)
+    values = values.astype(np.float64, copy=False)
+    if limit is not None:
+        values[beam < limit] = np.nan
     return values, np.isfinite(values), dict(cube["metadata"], shape=list(values.shape))
 
 

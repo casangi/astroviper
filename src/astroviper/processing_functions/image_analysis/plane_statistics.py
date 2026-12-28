@@ -39,7 +39,7 @@ DEFAULT_STATISTICS_VARIABLES = (
     # Written by correct_sky_by_primary_beam (restoration_output="primary_beam_corrected" or "both";
     # branch 265-port-sirius) -- resolved by upper-casing the key when the
     # io table of this branch does not list it yet.
-    "sky_restored_primary_beam_corrected",
+    "sky_primary_beam_corrected_restored",
     "sky_model",
     "sky_dirty",
     "sky_deconvolved",
@@ -120,7 +120,7 @@ def calculate_plane_statistics(
         ``n_pixels_masked`` 0). The mask actually applied is recorded in the
         ``mask_source`` attr.
     primary_beam_limit : float, optional
-        Cutoff (fraction of the peak primary beam) for the primary-beam
+        Absolute gain cutoff for the primary-beam
         fallback mask, matching the cycle control's ``primary_beam_limit``.
         Default 0.2. ``None`` disables the fallback.
 
@@ -241,6 +241,10 @@ def calculate_plane_statistics(
                 "mask_source": mask_source,
             },
         )
+        if "sky_convention" in img_xds[variable_name].attrs:
+            results[key].attrs["sky_convention"] = img_xds[variable_name].attrs[
+                "sky_convention"
+            ]
     return results
 
 

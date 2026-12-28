@@ -25,7 +25,7 @@ from tests.unit.distributed_applications.imaging.test_output_destination import 
     ]
     + [
         (workflow, key)
-        for workflow in ("cube", "mvc")
+        for workflow in ("cube", "mfs", "mvc")
         for key in ("visibility", "uv_sampling")
     ],
 )
@@ -77,6 +77,28 @@ def test_unsupported_configuration_fails_before_any_io(
         assert not output.exists()
 
 
+@pytest.mark.parametrize(
+    "key", ["visibility_normalization", "uv_sampling_normalization"]
+)
+def test_mvc_rejects_normalization_before_creating_output(tmp_path, monkeypatch, key):
+    driver, config = options("mvc")
+    config["image_data_variables_keep"].append(key)
+    output = tmp_path / "mvc.img.zarr"
+
+    def unexpected_destination_check(*args, **kwargs):
+        pytest.fail(
+            "MVC reached the output store before checking the requested products"
+        )
+
+    monkeypatch.setattr(
+        "astroviper.utils.io.image_store.check_image_output_destination",
+        unexpected_destination_check,
+    )
+    with pytest.raises(ValueError, match=rf"MVC.*{key}"):
+        driver(str(tmp_path / "input.ps.zarr"), str(output), **config)
+    assert not output.exists()
+
+
 @pytest.fixture(scope="module")
 def source(tmp_path_factory):
     return helpers.wideband_store.__wrapped__(tmp_path_factory)
@@ -92,7 +114,6 @@ def run(
     chunks=2,
     kernel=None,
     padding=1.2,
-    kept=(),
 ):
     params = helpers._tw_hydra_image_params(open_processing_set(str(store)))
     params.update(n_taylor_terms=1 if workflow == "cube" else 2, fft_padding=padding)
@@ -120,7 +141,6 @@ def run(
             "sky_residual",
             "point_spread_function",
             "sky_model",
-            *kept,
         ],
         gridding_kernel_params=kernel,
     )
@@ -148,15 +168,6 @@ def test_casa_kernel_keeps_padding_one_supported(source, tmp_path, workflow):
         padding=1.0,
     )
     assert np.isfinite(image.SKY_RESIDUAL).all()
-
-
-@pytest.mark.parametrize("key", ["visibility", "uv_sampling"])
-def test_mfs_publishes_requested_taylor_grids(source, tmp_path, key):
-    _, image = run(source, tmp_path / "grid.img.zarr", "mfs", kept=[key])
-    values = image[key.upper()]
-    assert {"u", "v"} <= set(values.dims)
-    assert np.isfinite(values).all()
-    assert np.any(values.values != 0)
 
 
 @pytest.mark.parametrize("workflow", ["mfs", "mvc"])

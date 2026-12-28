@@ -249,6 +249,7 @@ def test_one_channel_continuum_weights_equal_cube_weights(monkeypatch, weighting
                 image,
                 {"n_taylor_terms": 1, "reference_frequency": 1.0e9, "fft_padding": 1.2},
                 local,
+                primary_beam_params={"telescope": "alma"},
                 processing_set_data_group_name="base",
             )
         weights[name] = ps["ms"]["WEIGHT_IMAGING"].values

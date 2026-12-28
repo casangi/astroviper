@@ -154,7 +154,9 @@ def _check_frequency_chunks(n_mapping_parallelism):
     )
 
 
-def check_find_continuum_first_round(image_params, output_image_format):
+def check_find_continuum_first_round(
+    image_params, output_image_format, *, image_data_variables_keep=None
+):
     """Require the Stokes I plane of which the imager makes the first round,
     in a Zarr image.
 
@@ -165,7 +167,17 @@ def check_find_continuum_first_round(image_params, output_image_format):
     output_image_format : str
         Output format of ``image_cube_single_field``; find_continuum reads
         Zarr image stores only.
+    image_data_variables_keep : sequence of str or None, optional
+        Explicit retained products. When supplied, must include primary_beam
+        because find_continuum reads the saved beam.
     """
+    if (
+        image_data_variables_keep is not None
+        and "primary_beam" not in image_data_variables_keep
+    ):
+        raise ValueError(
+            "find_continuum_first_round requires primary_beam in image_data_variables_keep."
+        )
     if "I" not in list(image_params["polarization_coords"]):
         raise ValueError(
             "find_continuum_first_round needs Stokes I in "
@@ -410,6 +422,8 @@ def check_find_continuum_first_round_store(
     tile_shape,
     variables,
     channel_range,
+    *,
+    sky_convention="flat_noise",
 ):
     """Require a first-round store complete for a spectral window and made from
     the cube as it is now.
@@ -434,6 +448,8 @@ def check_find_continuum_first_round_store(
         find_continuum call.
     channel_range : sequence of int
         ``[start, stop)``, channels of the cube that findContinuum sees.
+    sky_convention : str, optional
+        Convention of the input sky. Older first rounds used the input pixels directly.
 
     Raises
     ------
@@ -454,6 +470,10 @@ def check_find_continuum_first_round_store(
         )
     if not first_round.get("complete"):
         raise ValueError("The first-round store is incomplete.")
+    if first_round.get("reduction_sky_convention", sky_convention) != "flat_noise":
+        raise ValueError(
+            "The stored reductions do not use flat-noise pixels: make the first round again."
+        )
     for name, value in (
         ("primary_beam_limit", primary_beam_limit),
         ("polarization_index", polarization_index),

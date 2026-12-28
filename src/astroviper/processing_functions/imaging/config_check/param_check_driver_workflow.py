@@ -87,13 +87,22 @@ def check_driver_workflow(config, *, mode, require_complete=False):
         fft.check_fft_backend(config["fft_backend"])
 
     # --- Primary-beam cutoff ---
-    # The fractional cutoff must be one finite value in the interval [0, 1].
     if "primary_beam_limit" in config:
+        raise ValueError("Set primary_beam_limit in cycle_control_params.")
+    controls = require_mapping(
+        "cycle_control_params", config.get("cycle_control_params", {})
+    )
+    if "primary_beam_limit" in controls:
         from astroviper.processing_functions.imaging.config_check.predicates import (
             check_primary_beam_limit,
         )
 
-        check_primary_beam_limit(config["primary_beam_limit"])
+        restore = config.get("restore", config.get("restoring_beam") is not None)
+        output = config.get("restoration_output", "primary_beam_corrected")
+        check_primary_beam_limit(
+            controls["primary_beam_limit"],
+            corrected_restore=restore and output in ("primary_beam_corrected", "both"),
+        )
 
     # --- Restoring beam ---
     # A target beam is used only by a restore. A major axis not smaller than
@@ -114,29 +123,6 @@ def check_driver_workflow(config, *, mode, require_complete=False):
                 config["restoring_beam"],
                 image_params["image_size"],
                 image_params["cell_size"],
-            )
-
-    # --- Cutoff of a primary-beam corrected restore to a target ---
-    # Below 1e-3 the float32 rounding of the residual divided by the primary
-    # beam spreads over the corrected image. The cube restores at its cycle
-    # control cutoff, or at 0.2 for 0, as image_cube_single_field does.
-    if config.get("restoring_beam") is not None and config.get(
-        "restoration_output", "apparent"
-    ) in ("primary_beam_corrected", "both"):
-        from astroviper.processing_functions.imaging.config_check.predicates import (
-            check_restoring_beam_primary_beam_limit,
-        )
-
-        if mode.imaging_kind == "cube":
-            controls = require_mapping(
-                "cycle_control_params", config.get("cycle_control_params", {})
-            )
-            check_restoring_beam_primary_beam_limit(
-                controls.get("primary_beam_limit", 0.0) or 0.2
-            )
-        else:
-            check_restoring_beam_primary_beam_limit(
-                config.get("primary_beam_limit", 0.2)
             )
 
     # ========================================================================
@@ -267,19 +253,16 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     # Only these storage policies have node-task implementations.
     if mode.imaging_kind == "continuum":
         policies = {
-            "weight_memory_mode": ("in_memory", "in_place"),
+            "weight_memory_mode": ("in_memory", "in_place", "in_processing_set"),
             "visibility_memory_mode": ("in_memory", "in_place", "recompute"),
-            "wideband_primary_beam_memory_mode": ("in_memory", "in_place", "recompute"),
+            "wideband_primary_beam_memory_mode": ("recompute",),
         }
         for name, allowed in policies.items():
             if name in config and config[name] not in allowed:
                 raise ValueError(f"{name} must be one of {allowed}.")
-        if (
-            config.get("write_imaging_weights_to_ps", False)
-            and config.get("weight_memory_mode", "in_place") != "in_place"
-        ):
+        if "write_imaging_weights_to_ps" in config:
             raise ValueError(
-                "write_imaging_weights_to_ps requires weight_memory_mode='in_place'."
+                "Continuum write_imaging_weights_to_ps was removed; use weight_memory_mode='in_processing_set'."
             )
         if (
             config.get("image_chunking") is not None
@@ -446,15 +429,6 @@ def check_driver_workflow(config, *, mode, require_complete=False):
                 "sidelobes. Give a clean_mask or auto_mask_params that leaves more "
                 "pixels of the primary-beam support outside it than the image has "
                 "outside that support."
-            )
-
-    # --- Shared primary-beam limit ---
-    # A per-cycle copy must not silently override the public application limit.
-    controls = config.get("cycle_control_params", {})
-    if "primary_beam_limit" in config and "primary_beam_limit" in controls:
-        if config["primary_beam_limit"] != controls["primary_beam_limit"]:
-            raise ValueError(
-                "cycle_control_params['primary_beam_limit'] conflicts with the application primary_beam_limit."
             )
 
 
@@ -634,11 +608,13 @@ def check_input_storage(config, *, input_is_msv2, allow_msv2=True):
         raise ValueError(
             f"{store} is a Measurement Set v2; convert it with xradio.measurement_set.convert_msv2_to_processing_set and use the processing set."
         )
-    if config.get("write_visibility_model_to_ps", False) or config.get(
-        "write_imaging_weights_to_ps", False
+    if (
+        config.get("write_visibility_model_to_ps", False)
+        or config.get("write_imaging_weights_to_ps", False)
+        or config.get("weight_memory_mode") == "in_processing_set"
     ):
         raise ValueError(
-            f"write_visibility_model_to_ps and write_imaging_weights_to_ps must be False for a Measurement Set v2 ps_store ({store}): an imaging run never writes into its input Measurement Set."
+            f"Input persistence is not supported for a Measurement Set v2 ps_store ({store}): write_visibility_model_to_ps and write_imaging_weights_to_ps must be False, and weight_memory_mode must not be in_processing_set."
         )
 
 

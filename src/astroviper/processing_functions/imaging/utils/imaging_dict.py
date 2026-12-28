@@ -338,7 +338,7 @@ def deconvolution_per_channel(return_dict, time_index=0):
     Places every plane of the record (:func:`imaging_dict_to_dataframe`) at
     the row of its ``frequency`` field among the frequencies of the residual
     statistics, at the row of its channel number for a plane without one,
-    and takes the final residual entropy and RMS from those statistics. The
+    and reads the final flat-noise residual entropy and RMS from the record. The
     result holds the array arguments of
     :func:`~astroviper.distributed_applications.reports.report_plots.plot_deconvolution_summary`.
 
@@ -369,8 +369,8 @@ def deconvolution_per_channel(return_dict, time_index=0):
           the peak of the final residual (NaN without a model update);
         - ``threshold``: the ``threshold`` field of every plane, NaN where
           the record has none;
-        - ``entropy`` and ``residual_rms``: the final residual entropy (NaN
-          without one) and RMS of every plane.
+        - ``entropy`` and ``residual_rms``: the final flat-noise residual entropy and RMS
+          of every plane (NaN when not recorded).
 
         A channel or plane without a record is NaN. ``None`` when the run
         has no residual statistics or no record at ``time_index``.
@@ -429,6 +429,8 @@ def deconvolution_per_channel(return_dict, time_index=0):
         ("peakres_start", "peakres_start"),
         ("peakres_final", "peakres_final"),
         ("threshold", "threshold"),
+        ("entropy", "final_flat_noise_entropy"),
+        ("residual_rms", "final_flat_noise_rms"),
     ):
         values = np.full(shape, np.nan)
         values[channel, pol] = column(source)
@@ -457,10 +459,6 @@ def deconvolution_per_channel(return_dict, time_index=0):
         "peakres_start": per_plane["peakres_start"],
         "peakres_final": per_plane["peakres_final"],
         "threshold": per_plane["threshold"],
-        "entropy": (
-            np.asarray(residual["entropy"].values, dtype=np.float64)
-            if "entropy" in residual
-            else np.full(shape, np.nan)
-        ),
-        "residual_rms": np.asarray(residual["rms"].values, dtype=np.float64),
+        "entropy": per_plane["entropy"],
+        "residual_rms": per_plane["residual_rms"],
     }

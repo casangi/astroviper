@@ -1,12 +1,66 @@
-"""User-supplied CLEAN masks of the imaging applications."""
+"""User-supplied image masks and effective cube CLEAN support."""
+
+
+def cube_clean_mask(img_xds, group_name, limit):
+    """Intersect a cube's CLEAN mask with the beam used for flat-sky output."""
+    import numpy as np
+    from xarray import DataArray
+
+    from astroviper.processing_functions.image_analysis.make_mask import (
+        primary_beam_support,
+    )
+
+    group = img_xds.attrs["data_groups"][group_name]
+    mask = img_xds.get(group.get("mask"))
+    beam = img_xds.get(group.get("primary_beam"))
+    if beam is None:
+        return mask
+    sky = img_xds[group["sky"]]
+    response = beam.broadcast_like(sky).transpose(*sky.dims).values
+    if mask is not None:
+        selected = mask.broadcast_like(sky).transpose(*sky.dims).values
+    result = np.empty(sky.shape, dtype=bool if mask is None else mask.dtype)
+    for index in np.ndindex(sky.shape[:-2]):
+        inside = primary_beam_support(response[index], limit)
+        if mask is None:
+            result[index] = inside
+        else:
+            # Standalone model updates also accept floating masks. Preserve
+            # their values inside the beam for the selected deconvolver.
+            result[index] = selected[index]
+            result[index][~inside] = 0
+    attrs = (
+        {"type": "mask", "description": "Cube CLEAN support."}
+        if mask is None
+        else mask.attrs
+    )
+    return DataArray(result, dims=sky.dims, coords=sky.coords, attrs=attrs)
+
+
+def install_cube_clean_mask(img_xds, group_name, limit):
+    """Register the effective mask for deconvolution and publication."""
+    from astroviper.utils.data_group_tools import modify_data_groups_xds
+
+    group = img_xds.attrs["data_groups"][group_name]
+    mask = cube_clean_mask(img_xds, group_name, limit)
+    if mask is None:
+        raise KeyError("Cube CLEAN requires a primary beam or a mask.")
+    name = group.get("mask") or "MASK"
+    img_xds[name] = mask
+    if not group.get("mask"):
+        modify_data_groups_xds(
+            img_xds,
+            group_name,
+            {**group, "mask": name},
+            description="Cube CLEAN mask restricted to the primary beam.",
+        )
 
 
 def install_clean_mask(img_xds, clean_mask, image_data_group_name="residual"):
     """Install a 2-D CLEAN mask on every residual plane of an image.
 
     The mask is written to ``MASK`` with the dimensions of ``SKY_RESIDUAL`` and
-    registered as the ``mask`` of ``image_data_group_name``, where cube imaging
-    cleans it in place of the primary-beam mask and continuum imaging within it.
+    registered as the ``mask`` of ``image_data_group_name``, where it restricts the pixels eligible for CLEAN.
 
     Parameters
     ----------

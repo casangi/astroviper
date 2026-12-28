@@ -140,8 +140,6 @@ def _image_params(frequencies):
         "frequency_coords": frequencies,
         "n_taylor_terms": len(frequencies),
         "reference_frequency": float(np.mean(frequencies)),
-        "list_dish_diameters": [10.7],
-        "list_blockage_diameters": [0.75],
     }
 
 
@@ -156,6 +154,7 @@ def _residual_update(
         image_params,
         {"weighting": "natural"},
         imager="continuum_single_field",
+        primary_beam_params={"telescope": "alma"},
         processing_set_data_group_name="base",
         single_precision_image=single_precision,
         processing_function_threads=threads,

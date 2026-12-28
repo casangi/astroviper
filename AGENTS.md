@@ -92,8 +92,10 @@ the data.
   over `(time, baseline_id, frequency, polarization)`, and `UVW`.
 - **Image** (`img_xds`): sky variables over
   `(time, frequency, polarization, l, m)`, grids over
-  `(time, frequency, polarization, u, v)`. A continuum image has `taylor_term`
-  in the place of `frequency`.
+  `(time, frequency, polarization, u, v)`. Continuum sky coefficients use
+  `taylor_term` internally and `frequency_polynomial` on disk. Continuum PSF
+  moments use `psf_taylor_order` internally and `frequency_polynomial_moment`
+  on disk.
 - **Angles are in radians** in all data and in node tasks, processing functions
   and utilities. A distributed application converts the angles that a user
   gives in other units before it calls the lower layers. Code for a file format

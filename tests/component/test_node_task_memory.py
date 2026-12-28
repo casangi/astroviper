@@ -222,13 +222,10 @@ RESTORING_BEAM = [6.0 * ARCSEC, 5.0 * ARCSEC, np.deg2rad(30.0)]
 #   model_update                 2.5 + 0.5   the model cube of two planes is
 #                                            created in the first call; later
 #                                            calls add nothing
-#   restore_image                7.0 + 0.5   restored and primary beam
-#                                            corrected images of two planes
-#                                            each and the FFT convolution;
-#                                            the same with a restoring beam
-#                                            (its clean beam, a spectrum and
-#                                            the residual taken to it; 7.00
-#                                            measured on macOS arm64 only)
+#   finalize_image_products      4.25 + 0.65 flat-sky model and residual and
+#                                            one plane of division scratch
+#   restore_finalized_image      3.0 + 0.5   peak above phase entry when
+#                                            producing both restored images
 #   calculate_plane_statistics   3.2 + 0.5   plane statistics temporaries
 #   write_result_chunk           2.0 + 0.5   the Blosc output buffer of one
 #                                            variable (its two planes are one
@@ -264,9 +261,14 @@ PHASES = [
         3.0,
     ),
     (
-        "astroviper.processing_functions.imaging.imaging_conclude.restore",
-        "restore_image",
-        7.5,
+        "astroviper.processing_functions.imaging.imaging_conclude.finalize_image",
+        "finalize_image_products",
+        4.9,
+    ),
+    (
+        "astroviper.processing_functions.imaging.imaging_conclude.finalize_image",
+        "restore_finalized_image",
+        3.5,
     ),
     (
         "astroviper.processing_functions.image_analysis.plane_statistics",
@@ -284,10 +286,9 @@ PHASE_BUDGETS = {
 }
 # The whole node task: the peak of the traced memory above its value at the
 # start of the node task, the largest of (traced memory held at the start of
-# a phase + what the phase adds). Measured 16.82 to 16.83 planes on macOS
-# arm64, in the restore (9.82 held + 7.00), the same with a restoring beam; the
-# third residual update (16.46), the statistics (11.25 + 3.26) and the write
-# (11.25 + 4.00) stay below it.
+# a phase + what the phase adds). The 5000 x 5000 float64 I/Q test peaks
+# at 16.83 planes during restoration on macOS arm64. The primary beam
+# occupies a single spatial plane shared across both correlations.
 TRACEMALLOC_BUDGET_PLANES = 17.0
 # --- release budgets ---------------------------------------------------------
 # Run 1, the whole call of the distributed application, garbage collector on
@@ -433,7 +434,8 @@ GROSS_UNTRACED_BUDGET_PLANES = 0.05
 #                                               memory management)
 #   residual_update              -0.08   0.33
 #   model_update                 -0.02   0.27
-#   restore_image                -2.00   2.25   the restored and corrected
+#   restore_finalized_image      -2.00   2.25   historical restore baseline:
+#                                               the restored and corrected
 #                                               cubes (two planes each) are
 #                                               allocated first and written
 #                                               plane by plane after the clean
@@ -1028,15 +1030,15 @@ def numcodecs_hint():
     )
 
 
-def simulate(work_dir):
+def simulate(work_dir, *, n_samples=TIME_PARAMS["n_samples"], n_channels=N_TASKS):
     """One point source at the phase centre; returns the processing set path."""
     antenna_xds = read_telescope_layout(LAYOUT)
     ps_store = f"{work_dir}/memory.ps.zarr"
     distributed_applications.simulation.simulate_processing_set(
         ps_store=ps_store,
         antenna_xds=antenna_xds,
-        time_params=TIME_PARAMS,
-        frequency_params=FREQUENCY_PARAMS,
+        time_params=dict(TIME_PARAMS, n_samples=n_samples),
+        frequency_params=dict(FREQUENCY_PARAMS, n_channels=n_channels),
         polarization=POLARIZATION,
         sky_components=[
             {
@@ -1051,7 +1053,7 @@ def simulate(work_dir):
         beam_model_map=np.zeros(antenna_xds.sizes["antenna_name"], int),
         n_time_chunks=1,
         # one channel per on-disk chunk, so that a task reads its channel only
-        n_frequency_chunks=N_TASKS,
+        n_frequency_chunks=n_channels,
         overwrite=True,
     )
     return ps_store
@@ -1097,7 +1099,16 @@ def image_params_of(ps_store):
     }
 
 
-def image(work_dir, ps_store, image_params, io_engine, restoring_beam):
+def image(
+    work_dir,
+    ps_store,
+    image_params,
+    io_engine,
+    restoring_beam,
+    *,
+    restore=True,
+    **output_params,
+):
     """Image the field the way the point source component test does, one
     node task per channel."""
     image_store = f"{work_dir}/memory.img.zarr"
@@ -1125,15 +1136,14 @@ def image(work_dir, ps_store, image_params, io_engine, restoring_beam):
                 "mask",
             ],
             processing_set_data_group_name="base",
-            single_precision_image=False,
             processing_function_threads=1,
-            n_mapping_parallelism={"frequency": N_TASKS},
+            n_mapping_parallelism={"frequency": len(image_params["frequency_coords"])},
             fft_backend="scipy",
-            restore=True,
-            restoration_output="both",
+            restore=restore,
             restoring_beam=restoring_beam,
             overwrite=True,
             io_engine=io_engine,
+            **output_params,
         )
     return image_store
 
@@ -1150,6 +1160,47 @@ def one_zarr_thread():
     with zarr.config.set({"threading.max_workers": 1}):
         yield
         cleanup_resources()
+
+
+@pytest.mark.parametrize("restore", [False, True], ids=["dirty", "restored"])
+@pytest.mark.usefixtures("one_zarr_thread")
+def test_single_precision_default_output_peak(tmp_path, monkeypatch, restore):
+    """Trace a warmed I/Q cube task through the write of its default products."""
+    pytest.importorskip("psutil")
+    # Keep the visibility-to-image size ratio of the 5000-pixel field.
+    ps_store = simulate(tmp_path, n_samples=592, n_channels=2)
+    image_params = image_params_of(ps_store)
+    image_params["image_size"] = [2000, 2000]
+    monitor = MemoryMonitor()
+    captured = []
+    node_task = monitor.watch_node_task(monkeypatch, captured)
+    monitor.watch_phase(
+        monkeypatch,
+        "astroviper.processing_functions.imaging.imaging_conclude.finalize_image",
+        "finalize_image_products",
+    )
+    # The first channel warms the actual driver path. Measure the second
+    # with the driver's default precision and default restoration output.
+    store = image(tmp_path, ps_store, image_params, "chunk", None, restore=restore)
+    assert len(captured) == 2
+    monitor.start_tracing()
+    try:
+        result = monitor.run("second channel", node_task, **captured[1])
+    finally:
+        monitor.stop_tracing()
+    assert result["deconvolution"]
+    with xr.open_zarr(store, chunks=None) as cube:
+        assert cube.SKY_RESIDUAL.dtype == np.float32
+        assert ("SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in cube) == restore
+        assert "SKY_RESTORED" not in cube
+        plane_bytes = cube.sizes["l"] * cube.sizes["m"] * np.dtype(np.float32).itemsize
+    run = monitor.runs[-1]
+    added = run["phases"]["finalize_image_products"]["added"] / plane_bytes
+    peak = run["traced_peak"] / plane_bytes
+    # Four returned float32 planes (model and residual, I and Q), plus
+    # plane-sized masks. The whole-task peak on main is 19.30 planes.
+    assert added <= 5.0, f"finalization added {added:.3f} planes"
+    assert peak <= 19.8, f"node task peaked at {peak:.3f} planes"
 
 
 @pytest.mark.parametrize(
@@ -1187,7 +1238,15 @@ def test_node_task_memory(tmp_path, monkeypatch, io_engine, restoring_beam):
         # the application's other node tasks are recorded, not run
         imports.watch(monkeypatch)
         driver_start = monitor.state()
-        image_store = image(work_dir, ps_store, image_params, io_engine, restoring_beam)
+        image_store = image(
+            work_dir,
+            ps_store,
+            image_params,
+            io_engine,
+            restoring_beam,
+            single_precision_image=False,
+            restoration_output="both",
+        )
         driver_left = monitor.state()
         assert len(captured) == N_TASKS, (
             f"{len(captured)} node tasks, expected {N_TASKS}"

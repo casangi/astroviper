@@ -67,6 +67,48 @@ class _ContinuumImager(ImagerContinuum):
     continuum_mode = "mfs"
 
 
+@pytest.mark.parametrize("restore", [False, True])
+def test_finalization_and_restore_have_separate_cycle_timings(monkeypatch, restore):
+    import importlib
+
+    from astroviper.processing_functions.imaging.imaging_conclude import finalize_image
+
+    restoration = importlib.import_module(
+        "astroviper.processing_functions.imaging.imaging_conclude.restore"
+    )
+    finalize_products = finalize_image.finalize_image_products
+    restore_arrays = restoration.restore_image_arrays
+    now = 0.0
+
+    def finalize(*args, **kwargs):
+        nonlocal now
+        now += 2.0
+        return finalize_products(*args, **kwargs)
+
+    def convolve(*args, **kwargs):
+        nonlocal now
+        now += 5.0
+        return restore_arrays(*args, **kwargs)
+
+    monkeypatch.setattr(finalize_image, "perf_counter", lambda: now)
+    monkeypatch.setattr(finalize_image, "finalize_image_products", finalize)
+    monkeypatch.setattr(restoration, "restore_image_arrays", convolve)
+    timing, _ = imaging_cycle(
+        "cube_single_field",
+        _processing_set(),
+        _empty_image(IMAGE_PARAMS["image_size"][0]),
+        IMAGE_PARAMS,
+        {"weighting": "natural"},
+        dict(CONTROLS),
+        processing_set_data_group_name="base",
+        primary_beam_params={"telescope": "alma"},
+        restore=restore,
+        restoration_output="primary_beam_corrected",
+    )
+    assert timing.T_correct_sky_by_primary_beam.item() == 2.0
+    assert timing.T_restore.item() == (5.0 if restore else 0.0)
+
+
 def test_the_stages_run_through_the_imager_in_order(monkeypatch):
     monkeypatch.setitem(IMAGERS, "recording", _RecordingImager)
     CALLS.clear()
@@ -97,3 +139,25 @@ def test_an_imager_of_another_mode_or_unknown_is_refused(monkeypatch, imager):
     with pytest.raises(ValueError) as error:
         imaging_cycle(imager, None, None, IMAGE_PARAMS, None, None)
     assert str(error.value) == "imager must be one of ('cube_single_field',)."
+
+
+def test_unattainable_target_stops_cube_imaging_after_psf_fit(monkeypatch):
+    monkeypatch.setitem(IMAGERS, "recording", _RecordingImager)
+    CALLS.clear()
+    image = _empty_image(IMAGE_PARAMS["image_size"][0])
+    with pytest.raises(ValueError, match="cannot be achieved"):
+        imaging_cycle(
+            "recording",
+            _processing_set(),
+            image,
+            IMAGE_PARAMS,
+            {"weighting": "natural"},
+            dict(CONTROLS),
+            processing_set_data_group_name="base",
+            restore=True,
+            primary_beam_params={"telescope": "alma"},
+            restoring_beam=[1e-9, 1e-9, 0.0],
+        )
+    assert CALLS == ["imaging_setup"]
+    assert "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION" in image
+    assert "restored" not in image.attrs["data_groups"]

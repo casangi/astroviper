@@ -2,15 +2,16 @@
 of :mod:`tests.component.test_continuum_asp_simulated` (a 2 Jy point source
 and a 1 Jy Gaussian, flat spectra, two channels).
 
-The mask is a ``.npy`` file of 17 x 17 pixels around the point source. In every
+The mask selects 17 x 17 pixels around the point source and one corner
+outside the primary-beam cutoff. In every
 channel the deconvolver must clean the point source and leave the Gaussian in
-the residual: the model of the point source holds its apparent flux within
-8 percent (measured: within 3.6 percent), the model of the Gaussian less than
-3 percent of its own (measured: 0 for Hogbom, at most 1.6 percent for Asp,
-whose components reach past the mask), the largest model pixel lies in the
-mask and the Gaussian's residual peak is more than 10 times the largest
-residual in the mask (measured: at least 105 times). The mask written is the
-one given, on every plane.
+the residual. In the apparent-sky comparison, the model of the point source
+holds its flux within 8 percent (largest measured error: 3.77 percent), the
+model of the Gaussian contains less than 3 percent of its flux (measured:
+zero for both deconvolvers), and the largest model pixel lies in the mask.
+The Gaussian's residual peak is more than 10 times the largest residual in
+the mask (smallest measured ratio: 121.49). The written mask selects the requested
+pixels inside each plane's primary-beam support.
 """
 
 import shutil
@@ -22,13 +23,13 @@ import xarray as xr
 from xradio.measurement_set import open_processing_set
 
 from astroviper.distributed_applications.imaging import image_cube_single_field
-from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from tests.component.test_continuum_asp_simulated import (
     CELL_SIZE,
     IMAGE_SIZE,
     simulate_input,
     source_boxes,
 )
+from tests.utils.continuum_images import apparent_model_and_residual_for_numerics
 
 
 @pytest.fixture(scope="module")
@@ -39,10 +40,11 @@ def simulated(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def point_source_mask(tmp_path_factory):
-    """A 17 x 17 pixel mask around the point source and its ``.npy`` path."""
+    """Select the point source and one unsupported corner pixel."""
     i, j = (box.start + 4 for box in source_boxes()["point"])
     mask = np.zeros(IMAGE_SIZE, dtype=bool)
     mask[i - 8 : i + 9, j - 8 : j + 9] = True
+    mask[0, 0] = True
     mask_file = tmp_path_factory.mktemp("cube_clean_mask_file") / "mask.npy"
     np.save(mask_file, mask)
     return mask, str(mask_file)
@@ -85,7 +87,7 @@ def run_cube(simulated, directory, deconvolver, clean_mask):
             deconvolver=deconvolver,
             clean_mask=clean_mask,
             instrument_polarization_basis="circular",
-            primary_beam_params={"beam_model": airy_disk_model("vla_nvss")},
+            primary_beam_params={"telescope": "vla"},
             processing_set_data_group_name="base",
             image_data_variables_keep=[
                 "sky_model",
@@ -110,7 +112,11 @@ def test_cube_cleans_only_inside_an_explicit_clean_mask(
     _, truth = simulated
     boxes = source_boxes()
 
-    assert (image.MASK.values == mask).all()
+    beam = image.PRIMARY_BEAM.values
+    effective_mask = mask & np.isfinite(beam) & (beam > 0.2)
+    assert not effective_mask[..., 0, 0].any()
+    np.testing.assert_array_equal(image.MASK.values, effective_mask)
+    image = apparent_model_and_residual_for_numerics(image)
     for frequency in range(image.sizes["frequency"]):
         model = image.SKY_MODEL.values[0, frequency, 0]  # Stokes I
         residual = image.SKY_RESIDUAL.values[0, frequency, 0]
@@ -119,12 +125,13 @@ def test_cube_cleans_only_inside_an_explicit_clean_mask(
             name: float(np.sum(truth[box] * primary_beam[box]))
             for name, box in boxes.items()
         }
-        assert mask[np.unravel_index(np.argmax(model), model.shape)]
+        clean = effective_mask[0, frequency, 0]
+        assert clean[np.unravel_index(np.argmax(model), model.shape)]
         np.testing.assert_allclose(
             model[boxes["point"]].sum(), apparent["point"], rtol=0.08
         )
         assert abs(model[boxes["gaussian"]].sum()) < 0.03 * apparent["gaussian"]
-        assert residual[boxes["gaussian"]].max() > 10 * np.abs(residual[mask]).max()
+        assert residual[boxes["gaussian"]].max() > 10 * np.abs(residual[clean]).max()
 
 
 def test_cube_refuses_an_invalid_clean_mask_before_writing(tmp_path, simulated):

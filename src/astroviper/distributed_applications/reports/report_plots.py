@@ -1615,7 +1615,7 @@ def plot_deconvolution_summary(
         model update and at the end, drawn as absolute values on a
         logarithmic axis.
     entropy, residual_rms : array_like, [n_frequency, n_stokes]
-        Final residual entropy and RMS of every plane.
+        Final flat-noise residual entropy and RMS of every plane.
     imaging_stop_descriptions, model_update_stop_descriptions : dict
         ``{code: description}`` of the two kinds of stop code.
     threshold : float or array_like, [n_frequency, n_stokes], optional
@@ -1785,7 +1785,7 @@ def plot_deconvolution_summary(
         gapped(np.reshape(entropy, shape)),
         stokes,
         "entropy",
-        "final residual entropy",
+        "final flat-noise residual entropy",
     )
     _per_stokes_panel(
         axes[3, 0],
@@ -1793,7 +1793,7 @@ def plot_deconvolution_summary(
         gapped(np.reshape(residual_rms, shape)),
         stokes,
         "RMS",
-        "residual RMS",
+        "final flat-noise residual RMS",
     )
     axes[3, 1].axis("off")
     axes[2, 1].tick_params(axis="x", labelbottom=True)

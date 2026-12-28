@@ -139,6 +139,10 @@ def cube(tmp_path_factory):
         image_chunking={"polarization": 1, "l": TILE[0], "m": TILE[1]},
         image_sharding={"frequency": 4},
     )
+    # This fixture writes synthetic apparent-sky samples directly into the store.
+    zarr.open_array(os.path.join(store, "SKY_RESIDUAL"), mode="r+").attrs.update(
+        sky_convention="flat_noise", primary_beam_convention="flat_noise"
+    )
     for channel in range(N_CHANNELS):
         write_zarr_sharded(
             store,
@@ -420,6 +424,7 @@ def test_create_store(cube, tmp_path):
     assert dict(group.attrs) == {"find_continuum_first_round": _attributes(store)}
     assert _attributes(store) == {
         "version": 3,
+        "reduction_sky_convention": "flat_noise",
         "run_id": "run",
         "written_by": "image_cube_single_field",
         "primary_beam_limit": LIMIT,

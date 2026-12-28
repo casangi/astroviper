@@ -84,9 +84,13 @@ def test_noise_has_the_statistics_of_a_correlator():
     truth = correlator(8000)
     noise, weight, sigma = noise_of((40, 3, 200, 4), auto_correlations=True)
     np.testing.assert_allclose(noise.real.std((0, 2)), truth.real.std(0), rtol=0.05)
-    # v conj(v) is real up to rounding: a fused multiply-add rounds one of its two products
+    for parallel_hand in (0, 3):  # XX, YY
+        np.testing.assert_array_equal(noise.imag[:, AUTO, :, parallel_hand], 0.0)
+    # The reference forms V * conj(V) in complex arithmetic, so its imaginary
+    # part can have roundoff at the scale of the autocorrelation power.
+    roundoff = np.finfo(truth.real.dtype).eps * truth.real[:, AUTO].max()
     np.testing.assert_allclose(
-        noise.imag.std((0, 2)), truth.imag.std(0), rtol=0.05, atol=1e-12
+        noise.imag.std((0, 2)), truth.imag.std(0), rtol=0.05, atol=roundoff
     )
     np.testing.assert_allclose(sigma[0, :, 0], truth.real.std(0), rtol=0.03)
     np.testing.assert_array_equal(weight, 1 / sigma**2)

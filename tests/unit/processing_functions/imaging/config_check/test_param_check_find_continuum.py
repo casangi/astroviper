@@ -93,6 +93,20 @@ def _store_attrs(binding=BINDING, **changes):
     }
 
 
+def test_older_first_round_of_flat_sky_cube_requires_recomputation():
+    with pytest.raises(ValueError, match="make the first round again"):
+        check_find_continuum_first_round_store(
+            _store_attrs(),
+            BINDING,
+            0.2,
+            0,
+            (625, 625),
+            VARIABLES,
+            [0, 3840],
+            sky_convention="flat_sky",
+        )
+
+
 @pytest.mark.parametrize("channel_range", [[0, 3840], [3840, 7680], [4000, 5000]])
 def test_first_round_store_of_the_cube(channel_range):
     assert FIND_CONTINUUM_FIRST_ROUND_VERSION == 3
@@ -512,3 +526,17 @@ def test_ultra_inputs_need_the_roles_and_one_time(window_xds):
     )
     with pytest.raises(ValueError, match="one time"):
         _ultra_inputs(two_times)
+
+
+def test_first_round_requires_an_explicitly_retained_primary_beam():
+    with pytest.raises(ValueError, match="primary_beam in image_data_variables_keep"):
+        check_find_continuum_first_round(
+            {"polarization_coords": ["I"]},
+            "zarr",
+            image_data_variables_keep=["sky_residual"],
+        )
+    check_find_continuum_first_round(
+        {"polarization_coords": ["I"]},
+        "zarr",
+        image_data_variables_keep=["primary_beam"],
+    )
