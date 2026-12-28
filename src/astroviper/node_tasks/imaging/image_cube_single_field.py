@@ -2,6 +2,9 @@ from astroviper.node_tasks.imaging.task_input import (
     load_task_visibilities,
     make_task_image,
 )
+from astroviper.processing_functions.image_analysis.make_mask import (
+    DEFAULT_PRIMARY_BEAM_LIMIT,
+)
 from astroviper.utils.param_docs import shares_param_docs
 from astroviper.utils.task_records import (
     execution_identity,
@@ -535,6 +538,36 @@ def _concat_image_statistics(statistics_chunks):
     }
 
 
+def _record_flat_noise_diagnostics(
+    record, img_xds, cycle_control_params, report_statistics
+):
+    """Record the final RMS and, for a report, entropy before channel remapping."""
+    from astroviper.processing_functions.image_analysis.image_statistics import (
+        image_residual_diagnostics,
+    )
+    from astroviper.processing_functions.imaging.utils.cycle_control import (
+        validate_entropy_params,
+    )
+
+    if not record:
+        return
+    _, max_snr, spatial_bins, flux_bins = validate_entropy_params(cycle_control_params)
+    entropy, _, rms = image_residual_diagnostics(
+        img_xds,
+        "residual",
+        spatial_bins=spatial_bins,
+        flux_bins=flux_bins,
+        max_snr=max_snr,
+        flat_noise=True,
+        compute_entropy=report_statistics,
+    )
+    for key, fields in record.items():
+        plane = (key.time, key.chan, key.pol)
+        fields["final_flat_noise_rms"] = float(rms[plane])
+        if report_statistics:
+            fields["final_flat_noise_entropy"] = float(entropy[plane])
+
+
 def _add_residual_entropy(statistics, chunk_xds, cycle_control_params):
     """Add ``entropy``, the entropy of the residual of every plane, to the
     image statistics of the residual (``report_statistics``)."""
@@ -726,7 +759,7 @@ def image_cube_single_field(
     fft_backend="scipy",
     image_data_variables_keep=None,
     restore=False,
-    restoration_output="apparent",
+    restoration_output="primary_beam_corrected",
     restoring_beam=None,
     psf_fitting_method="astroviper",
     gridding_kernel_params=None,
@@ -895,12 +928,10 @@ def image_cube_single_field(
           ``threshold_per_cycle`` in the same way. ``0`` disables it. Reserved:
           accepted but not yet implemented.
         - ``primary_beam_limit`` [CASA ``pblimit`` / ``pbmask``] : Primary beam
-          mask cutoff as a fraction of the peak primary beam, in ``[0, 1]``.
-          Pixels where the primary beam is below this fraction are excluded
-          from cleaning. A masking cutoff, distinct from ``threshold``. Cube
-          imaging reads this key (default 0). Continuum imaging instead takes
-          the top-level ``primary_beam_limit`` (default 0.2) and injects it into
-          cycle control so cleaning and PB correction use one cutoff.
+          gain must be finite and strictly above this absolute cutoff in ``[0, 1]``
+          for cleaning and flat-sky output in cube, MFS and MVC imaging. The default
+          is 0.2. A corrected restore requires at least 1e-3. With restoration
+          disabled or apparent-only, zero admits every finite, positive response.
         - ``gain`` [CASA ``gain``] : CLEAN loop gain, the fraction of the
           selected peak flux subtracted from the residual image at each
           deconvolution iteration (``0 < gain <= 1``).
@@ -1104,43 +1135,53 @@ def image_cube_single_field(
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
     image_data_variables_keep : list of str, optional
-        Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
-        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
-        The distributed cube writer does not publish UV grids; standalone
-        processing functions may retain their working grids in memory.
+        Logical image-variable keys to retain. The distributed cube writer always
+        includes ``"sky_model"`` and ``"sky_residual"``. Its default list also
+        includes ``"point_spread_function"`` and ``"primary_beam"``. With an
+        explicit list, include each of those two products you want to write.
+        ``find_continuum_first_round=True`` requires ``"primary_beam"`` in the list.
+        UV grids are available only in memory in standalone processing.
     restore : bool, optional
-        If ``True`` produce a restored image after deconvolution: the model
-        convolved with the clean beam (the Gaussian fit to the PSF) plus the
-        residual, written to the ``sky_restored`` (``SKY_RESTORED``) variable.
+        Whether to compute the products selected by ``restoration_output`` in the
+        same imaging workflow. Flat-sky model and residual outputs are always
+        finalized. ``ALPHA``, ``ALPHA_ERROR`` and ``BETA`` are computed only by the
+        separate ``spectral_products`` analysis tool.
     restoration_output : {"apparent", "primary_beam_corrected", "both"}, optional
-        Restored products to compute: ``"apparent"``, ``"primary_beam_corrected"``,
-        or ``"both"``. Cube outputs are ``SKY_RESTORED`` and
-        ``SKY_RESTORED_PRIMARY_BEAM_CORRECTED``; continuum outputs are
-        ``SKY_RESTORED_FLAT_NOISE`` and ``SKY_RESTORED_FLAT_SKY``.
-        Cube corrects the model and residual by the channel power primary beam
-        before convolution. MFS divides their Taylor polynomials; MVC divides
-        by its common power primary beam. Corrected pixels below
-        ``primary_beam_limit`` are blanked with NaN. Imaging workflows use this
-        selector only when ``restore=True``.
+        Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``
+        (flat noise), ``"primary_beam_corrected"`` (default) gives
+        ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.
+        Each product is registered as ``sky`` in its own group: ``restored`` for
+        apparent images and ``primary_beam_corrected_restored`` for corrected images.
+        Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space
+        ``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens
+        before convolution: channel-wise division for cubes, coupled triangular
+        polynomial division for MFS, and common-beam division for MVC. MVC reconstructs
+        apparent coefficients using the frequency-dependent beam polynomial.
+        Stokes Q, U, and V receive only a scalar primary-beam correction, which
+        leaves instrumental polarization leakage uncorrected.
+        Only requested restored products are allocated. Spectral diagnostics require
+        the separate ``spectral_products`` analysis tool.
     restoring_beam : list of float or None, optional
         ``None`` restores each plane with its own PSF fit [CASA ``tclean``
         ``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle
         in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,
-        ``|pa| <= pi``) restores every plane to that beam as ``tclean`` does
+        ``|pa| <= pi``) restores planes with data to that beam as ``tclean`` does
         since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak
         target beam, and the residual with the Gaussian that takes the plane's
         PSF beam to the target, times the ratio of the beam areas, so it is in
-        Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF
-        beam the target does not contain, or that has no PSF fit, keeps its
-        residual unconvolved and unscaled, as ``tclean`` does, and is named in a
-        warning. The continuum imager refuses a target that does not contain its
-        PSF beam, and any target when its PSF fit failed, right after that fit
-        in its first imaging cycle: the residual update has run, but no model
-        update. With primary-beam correction a restore cutoff below 1e-3 is
-        refused (``primary_beam_limit``; in cube imaging that of
-        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
-        the target, the float32 rounding of the residual divided by the primary
-        beam, large near its nulls, would spread over the corrected image. The
+        Jy per target beam. SKY_RESIDUAL records the residual at the target beam,
+        preserving the public restoration identity. In a cube, planes known
+        to have no usable data from their zero UV sampling normalization
+        are left untransformed. For all other planes, a missing native beam
+        or a target that cannot contain it raises ValueError. Imaging checks
+        this immediately after the PSF fit, before any model update; standalone
+        restoration checks the supplied metadata before convolution. When a target
+        beam is supplied, the cube imaging driver makes one extra preflight pass
+        over the weights of all selected channels to check their PSF fits before
+        creating the output image. With
+        primary-beam correction, both native and target beams require a cutoff
+        of at least 1e-3. Near a primary-beam null, division can amplify noise
+        enough for float32 convolution errors to spread across the image. The
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
         ``tclean``'s ``restoringbeam='common'``, see
         :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
@@ -1223,9 +1264,8 @@ def image_cube_single_field(
         the bool plane loaded from it
         (:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values
         greater than 0.5) for the layers below. It selects the pixels of every
-        residual plane that the model update cleans: in cube imaging in place
-        of the primary-beam mask of ``primary_beam_limit``, in continuum
-        imaging within it. Asp measures the noise of its significance test
+        residual plane eligible for CLEAN within the primary-beam cutoff in
+        both cube and continuum imaging. Asp measures the noise of its significance test
         (``asp_scale_significance``) outside the pixels it cleans. Without
         ``auto_mask_params``, ``None`` keeps the primary-beam mask.
     auto_mask_params : dict or None, optional
@@ -1352,12 +1392,13 @@ def image_cube_single_field(
     report_statistics : bool, optional
         The statistics only a report of the run needs; the distributed
         application sets it when it makes one. With ``True`` the image
-        statistics of the residual also hold ``entropy``, the entropy of the
+        statistics of the flat-sky residual also hold ``entropy``, the entropy of the
         residual of every plane as the entropy stop works it out
         (:func:`~astroviper.processing_functions.image_analysis.image_statistics.image_residual_entropy`
         with the ``entropy_*`` settings of ``cycle_control_params``; not a
         number for a plane whose peak is above ``entropy_max_snr`` times its
-        RMS), and a gridded task's timing row holds ``uv_grid_samples``,
+        RMS). The convergence record holds the final flat-noise RMS and, with
+        a report, its entropy. A gridded task's timing row holds ``uv_grid_samples``,
         ``uv_grid_samples_outside``, ``uv_grid_weight``,
         ``uv_grid_weight_outside`` and ``uv_grid_uv_max``: its samples and
         those beyond the uv grid, which the gridders leave out, their imaging
@@ -1608,7 +1649,9 @@ def image_cube_single_field(
     # Masked statistics use the clean MASK when present; a max_iter=0 run has
     # none, so the fallback mask PRIMARY_BEAM > primary_beam_limit (the same
     # valid-sky cutoff the deconvolver would use) applies.
-    primary_beam_limit = cycle_control_params.get("primary_beam_limit", 0.2)
+    primary_beam_limit = cycle_control_params.get(
+        "primary_beam_limit", DEFAULT_PRIMARY_BEAM_LIMIT
+    )
     # With max_iter=0 or max_cycles=0 no model update runs: SKY_MODEL is zero.
     no_model_update = (
         cycle_control_params["max_iter"] == 0 or cycle_control_params["max_cycles"] == 0
@@ -1720,7 +1763,14 @@ def image_cube_single_field(
             # call; the others have the same settings.
             input_checked=input_checked or chan_index > 0,
             gridder=gridder,
+            defer_beam_fallback=True,
         )
+
+        start = time.time()
+        _record_flat_noise_diagnostics(
+            imaging_dict_chan, img_chan, cycle_control_params, report_statistics
+        )
+        T_image_statistics += time.time() - start
 
         start = time.time()
         if uv_grid is not None and not use_whole_chunk:

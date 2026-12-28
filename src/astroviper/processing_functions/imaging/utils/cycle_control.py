@@ -37,6 +37,9 @@ from typing import Any
 import numpy as np
 
 from astroviper.processing_functions.image_analysis import image_statistics as imgstats
+from astroviper.processing_functions.image_analysis.make_mask import (
+    DEFAULT_PRIMARY_BEAM_LIMIT,
+)
 from astroviper.processing_functions.imaging.utils.cycle_control_heuristics import (
     EXTRA_CYCLES,
     NOISY_CYCLE_SAFETY,
@@ -2407,27 +2410,11 @@ def print_imaging_dict(combined_imaging_dict, float_format="{:.6g}"):
 
 
 def _clean_mask(img_xds, image_data_group_in_name, primary_beam_limit):
-    """The clean mask of a residual data group as a bool cube, or ``None``.
+    """Effective cube CLEAN support for the stop test, without modifying the image."""
+    from astroviper.processing_functions.imaging.utils.clean_mask import cube_clean_mask
 
-    The mask of the data group or, before the first model update has made
-    it, the mask that model update makes
-    (:func:`~astroviper.processing_functions.image_analysis.make_mask.make_mask`
-    with ``primary_beam_limit``: the nonzero primary beam at or above
-    ``primary_beam_limit`` times its peak over the cube), made without a
-    float copy of the primary beam and without touching ``img_xds``.
-    ``None`` when the data group has neither a mask nor a primary beam.
-    """
-    data_group = img_xds.attrs["data_groups"][image_data_group_in_name]
-    mask_name = data_group.get("mask", None)
-    if mask_name is not None and mask_name in img_xds:
-        return img_xds[mask_name].values.astype(bool, copy=False)
-    primary_beam_name = data_group.get("primary_beam", None)
-    if primary_beam_name is None or primary_beam_name not in img_xds:
-        return None
-    primary_beam = img_xds[primary_beam_name].values
-    mask = primary_beam >= primary_beam_limit * np.nanmax(primary_beam)
-    mask &= primary_beam != 0
-    return mask
+    mask = cube_clean_mask(img_xds, image_data_group_in_name, primary_beam_limit)
+    return None if mask is None else mask.values.astype(bool, copy=False)
 
 
 def build_residual_imaging_dict(
@@ -2439,10 +2426,8 @@ def build_residual_imaging_dict(
     The record of the stop test after every residual update
     (:func:`check_convergence`) and the seed of the per cycle
     limits of the model update that follows it (:func:`get_per_cycle_limits`).
-    The clean mask is the mask of the data group or, before the first model
-    update has made it, the mask that model update makes
-    (``primary_beam_limit``); ``img_xds`` is not modified. Without a mask and
-    a primary beam every pixel counts.
+    The stop test uses the same beam cutoff and optional CLEAN mask as the
+    model update. Without either, every pixel counts. The image is read only.
 
     Parameters
     ----------
@@ -2453,7 +2438,7 @@ def build_residual_imaging_dict(
         ``"sky"`` key resolves to the residual variable.
     cycle_control_params : dict
         Cycle control parameters; ``gain`` seeds the placeholder
-        per-plane field and ``primary_beam_limit`` (default 0) gives the
+        per-plane field and ``primary_beam_limit`` (default 0.2) gives the
         clean mask before the first model update. The entropy of the residual
         is worked out with ``entropy_max_snr``, ``entropy_spatial_bins`` and
         ``entropy_flux_bins``.
@@ -2490,7 +2475,7 @@ def build_residual_imaging_dict(
     mask = _clean_mask(
         img_xds,
         image_data_group_in_name,
-        cycle_control_params.get("primary_beam_limit", 0.0),
+        cycle_control_params.get("primary_beam_limit", DEFAULT_PRIMARY_BEAM_LIMIT),
     )
     if mask is None:
         plane_peak = plane_peak_nomask
@@ -2680,11 +2665,8 @@ def resolve_auto_max_cycles(
     A no-op unless the state's ``max_cycles`` is still ``"auto"``: the
     imaging cycle loop calls it after every residual update, and only the
     first one, which makes the dirty image, resolves it (see
-    :func:`resolve_max_cycles`). The clean mask is the mask
-    of the residual data group or, before the first model update has made it,
-    the mask that model update makes
-    (:func:`~astroviper.processing_functions.image_analysis.make_mask.make_mask`
-    with ``primary_beam_limit``). The level of a plane whose threshold is 0
+    :func:`resolve_max_cycles`). The cycle budget uses the same beam cutoff and
+    optional CLEAN mask as the model update. The level of a plane whose threshold is 0
     is its theoretical point source sensitivity, the ``SENSITIVITY`` the
     point spread function pass reports, from the imaging weights of
     ``ps_xdt``
@@ -2707,7 +2689,7 @@ def resolve_auto_max_cycles(
         Image dataset holding the dirty image and the primary beam, in the
         Stokes basis.
     cycle_control_params : dict
-        Cycle control parameters; ``primary_beam_limit`` (default 0) gives the
+        Cycle control parameters; ``primary_beam_limit`` (default 0.2) gives the
         clean mask of the first model update.
     processing_set_data_group_name : str, optional
         Measurement-set data group of the weights. Default ``"corrected"``.
@@ -2728,7 +2710,7 @@ def resolve_auto_max_cycles(
     mask = _clean_mask(
         img_xds,
         image_data_group_in_name,
-        cycle_control_params.get("primary_beam_limit", 0.0),
+        cycle_control_params.get("primary_beam_limit", DEFAULT_PRIMARY_BEAM_LIMIT),
     )
     mask_pixels = (
         imgstats.get_image_masksum(img_xds, data_group_name=image_data_group_in_name)

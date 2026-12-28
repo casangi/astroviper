@@ -21,6 +21,9 @@ import time
 import numpy as np
 import xarray as xr
 
+from astroviper.processing_functions.image_analysis.flat_noise_image import (
+    flat_noise_image,
+)
 from astroviper.processing_functions.imaging.find_continuum_ultra.step_results import (
     FirstRoundRows,
 )
@@ -135,9 +138,10 @@ def find_continuum_first_round_chunk(
         write_primary_beam_masks(
             first_round_store, channels[k : k + 1], limit_mask, spectrum_mask
         )
-        rows.append(
-            first_round_channel_rows(sky[plane], primary_beam[plane], limit_mask)
+        apparent = flat_noise_image(
+            sky[plane], primary_beam[plane], sky_attrs=chunk_xds[variables["sky"]].attrs
         )
+        rows.append(first_round_channel_rows(apparent, primary_beam[plane], limit_mask))
         tiles.append(
             [
                 tile_occupancy(mask, tile_shape)[0, 0, 0]
@@ -145,15 +149,15 @@ def find_continuum_first_round_chunk(
             ]
         )
         if run_id is not None:
-            valid = valid_voxels(sky[plane], limit_mask)
-            valid &= sky[plane] != 0
+            valid = valid_voxels(apparent, limit_mask)
+            valid &= apparent != 0
             add_first_round_moments(
                 run_id,
                 windows,
                 map_shape,
                 partials_directory,
                 channels[k : k + 1],
-                sky[plane],
+                apparent,
                 valid,
             )
     return {

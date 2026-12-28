@@ -94,7 +94,7 @@ from unittest import mock
 import numpy as np
 import pandas as pd
 import pytest
-from scipy.ndimage import uniform_filter
+from scipy.ndimage import minimum_filter, uniform_filter
 from scipy.optimize import brentq
 from xradio.image import load_image, make_empty_sky_image
 from xradio.measurement_set import load_processing_set, open_processing_set
@@ -129,6 +129,7 @@ from astroviper.processing_functions.imaging.utils.imaging_dict import (
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
+from tests.utils.continuum_images import apparent_model_and_residual_for_numerics
 
 ARCSEC = np.pi / (180 * 3600)
 LAYOUT = "alma.cycle8.1"  # most compact 12 m configuration
@@ -531,6 +532,19 @@ def restore_truth(truth_plane, beam_params, cell_size):
     )
 
 
+def supported_box_sums(values, mask):
+    """Sum 3 x 3 spatial boxes and identify those wholly inside the clean mask."""
+    # The public residual is NaN outside primary-beam support. Zero padding
+    # keeps those NaNs out of the running sum. Only complete boxes are used.
+    assert np.isfinite(values[mask]).all()
+    window = (1,) * (values.ndim - 2) + (3, 3)
+    sums = 9.0 * uniform_filter(
+        np.where(mask, values, 0.0), size=window, mode="constant"
+    )
+    complete = minimum_filter(mask, size=window, mode="constant", cval=False)
+    return sums, complete
+
+
 def analyse(
     image_store,
     truth_store,
@@ -541,7 +555,7 @@ def analyse(
     flux_rtol=FLUX_RTOL,
 ):
     """Per source / channel / Stokes recovery table, per-plane convergence table and floors."""
-    img = load_image(image_store)
+    img = apparent_model_and_residual_for_numerics(load_image(image_store))
     truth = load_image(truth_store)
     np.testing.assert_allclose(truth.l.values, img.l.values)
     np.testing.assert_allclose(truth.m.values, img.m.values)
@@ -553,7 +567,7 @@ def analyse(
     scenario_stokes = scenario["stokes"][:, :, stokes_index]
     model = img.SKY_MODEL.values[0]
     residual = img.SKY_RESIDUAL.values[0]
-    restored = img.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.values[0]
+    restored = img.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values[0]
     primary_beam = img.PRIMARY_BEAM.values[0]
     mask = img.MASK.values[0].astype(bool)
     beam = img.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[0]  # [channel, stokes, 3]
@@ -570,10 +584,7 @@ def analyse(
     # what CLEAN leaves where there is no source: 3 x 3 box sums of model plus
     # residual inside the mask, away from every source (CLEAN absorbs the
     # numerical floor into the model, so the residual alone understates it)
-    box_total = (
-        uniform_filter(model + residual, size=(1, 1, 3, 3), mode="constant") * 9.0
-    )
-    source_free = mask.copy()
+    box_total, source_free = supported_box_sums(model + residual, mask)
     guard = FLOOR_GUARD_PIXELS
     for i, j in zip(sources.pixel_l, sources.pixel_m, strict=True):
         source_free[:, :, i - guard : i + guard + 1, j - guard : j + guard + 1] = False
@@ -650,7 +661,7 @@ def check_recovery(recovery, convergence, summary, strict):
     """The assertions shared by the variants (``strict`` requires the threshold stop)."""
     # every source, channel and Stokes parameter within its allowance
     worst = (recovery.error.abs() / recovery.allowance).max()
-    failures = recovery[recovery.error.abs() > recovery.allowance]
+    failures = recovery[~(recovery.error.abs() <= recovery.allowance)]
     assert failures.empty, (
         f"{len(failures)} flux errors beyond their allowance (worst {worst:.2f} x):\n"
         f"{failures.head(12).to_string()}"
@@ -661,7 +672,7 @@ def check_recovery(recovery, convergence, summary, strict):
         + (FLOOR_SIGMA * recovery.floor_rms + summary["threshold"])
         / recovery.primary_beam
     )
-    bad = recovery[(recovery.restored - recovery.restored_truth).abs() > tolerance]
+    bad = recovery[~((recovery.restored - recovery.restored_truth).abs() <= tolerance)]
     assert bad.empty, (
         f"restored image differs from the restored truth:\n{bad.head(8).to_string()}"
     )
@@ -798,7 +809,7 @@ def test_parallel_hands_of_four_correlation_data(tmp_path):
         "SKY_MODEL",
         "SKY_RESIDUAL",
         "SKY_RESTORED",
-        "SKY_RESTORED_PRIMARY_BEAM_CORRECTED",
+        "SKY_PRIMARY_BEAM_CORRECTED_RESTORED",
         "POINT_SPREAD_FUNCTION",
         "PRIMARY_BEAM",
     ):
@@ -862,7 +873,7 @@ def test_entropy_stop_with_thermal_noise(tmp_path):
         assert len(entropy) == plane.n_cycles + 1
         assert followed.max() > followed[-1]
 
-    img = load_image(image_store)
+    img = apparent_model_and_residual_for_numerics(load_image(image_store))
     truth = load_image(truth_store)
     residual = img.SKY_RESIDUAL.values[0]
     restored = img.SKY_RESTORED.values[0]
@@ -1075,8 +1086,7 @@ def floors(residual_plane, mask, sources, beam, cell_size):
     ii, jj = np.indices(mask.shape)
     for i, j in zip(sources.pixel_l, sources.pixel_m, strict=True):
         far &= (ii - i) ** 2 + (jj - j) ** 2 > radius**2
-    box = uniform_filter(residual_plane, size=3, mode="constant") * 9.0
-    free = mask.copy()
+    box, free = supported_box_sums(residual_plane, mask)
     guard = FLOOR_GUARD_PIXELS
     for i, j in zip(sources.pixel_l, sources.pixel_m, strict=True):
         free[i - guard : i + guard + 1, j - guard : j + guard + 1] = False
@@ -1134,7 +1144,7 @@ def run_c8(work_dir, size, w_term, noise):
         image_store, truth_store, scenario, deconvolution, controls, cell_size=cell_size,
         flux_rtol=0.01 if noise else C8_FLUX_RTOL,
     )  # fmt: skip
-    img = load_image(image_store)
+    img = apparent_model_and_residual_for_numerics(load_image(image_store))
     model, residual = img.SKY_MODEL.values[0, 0], img.SKY_RESIDUAL.values[0, 0]
     truth = load_image(truth_store).SKY.values[0, 0, :2] * np.nan_to_num(
         img.PRIMARY_BEAM.values[0, 0]
@@ -1206,7 +1216,7 @@ def check_c8(result, noise):
         assert (
             peakres[1:] / np.minimum.accumulate(peakres)[:-1]
         ).max() <= PEAK_RESIDUAL_RISE
-    failures = recovery[recovery.error.abs() > recovery.allowance]
+    failures = recovery[~(recovery.error.abs() <= recovery.allowance)]
     assert failures.empty, failures.head(12).to_string()  # noise aware with noise
 
 

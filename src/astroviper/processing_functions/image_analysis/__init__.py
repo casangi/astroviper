@@ -4,6 +4,9 @@ from astroviper.processing_functions.image_analysis.common_beam import (
     common_beam,
     correcting_beam,
 )
+from astroviper.processing_functions.image_analysis.flat_noise_image import (
+    flat_noise_image,
+)
 from astroviper.processing_functions.image_analysis.make_auto_mask import (
     make_auto_mask,
 )
@@ -43,6 +46,7 @@ from astroviper.processing_functions.image_analysis.statistics import (
 )
 
 __all__ = [
+    "spectral_products",
     "DEFAULT_STATISTICS",
     "STATISTIC_FUNCTIONS",
     "chauvenet_sample",
@@ -62,6 +66,7 @@ __all__ = [
     "statistics_std",
     "statistics_sum",
     "statistics_sumsq",
+    "flat_noise_image",
     "common_beam",
     "correcting_beam",
     "make_auto_mask",
@@ -75,3 +80,7 @@ __all__ = [
     "calculate_primary_beam_annulus_statistics",
     "summarize_primary_beam_annulus_rms",
 ]
+
+from astroviper.processing_functions.image_analysis.spectral_products import (
+    spectral_products,
+)

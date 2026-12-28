@@ -1,4 +1,4 @@
-"""The primary beam of cube imaging, and the variable both imaging modes write."""
+"""Single-field primary-beam prescriptions and image products."""
 
 import functools
 import time
@@ -72,12 +72,6 @@ def make_primary_beam_single_field(
 
     start = time.time()
     beam_model = resolve_primary_beam_model({"beam_model": beam_model})
-    if not isinstance(beam_model, dict):
-        method = "beam_polynomial"
-    elif beam_model["func"] == "none":
-        method = "uniform"
-    else:
-        method = "airy_disk"
     add_primary_beam(
         img_xds,
         symmetric_beam_image(
@@ -88,11 +82,29 @@ def make_primary_beam_single_field(
             ipower,
             float_dtype,
         ),
-        {"method": method},
+        primary_beam_attrs(beam_model),
         image_data_group_in_name,
         image_data_group_out_name,
     )
     return pd.DataFrame({"T_primary_beam": [time.time() - start]})
+
+
+def primary_beam_attrs(beam_model):
+    """Image metadata for a resolved analytic or polynomial beam."""
+    if not isinstance(beam_model, dict):
+        return {
+            "type": "primary_beam",
+            "beam_model": "beam_polynomial",
+            "method": "beam_polynomial",
+        }
+    func = beam_model["func"]
+    return {
+        "type": "primary_beam",
+        "beam_model": func,
+        "method": "uniform" if func == "none" else "airy_disk",
+        "dish_diameters_m": [float(beam_model["dish_diameter"])],
+        "blockage_diameters_m": [float(beam_model["blockage_diameter"])],
+    }
 
 
 def has_primary_beam(img_xds, image_data_group_name):
@@ -247,7 +259,7 @@ def resolve_primary_beam_model(primary_beam_params):
     """
     from astroviper.processing_functions.antenna_beams.beam_models import (
         airy_disk_model,
-        normalize_beam_model,
+        normalize_beam_model_dict,
     )
     from astroviper.processing_functions.imaging.config_check.primary_beam import (
         check_cube_primary_beam,
@@ -256,7 +268,12 @@ def resolve_primary_beam_model(primary_beam_params):
     check_cube_primary_beam(primary_beam_params)
     params = {} if primary_beam_params is None else primary_beam_params
     if "beam_model" in params:
-        return normalize_beam_model(params["beam_model"])
+        import xarray as xr
+
+        model = params["beam_model"]
+        return (
+            model if isinstance(model, xr.Dataset) else normalize_beam_model_dict(model)
+        )
     telescope = params.get("telescope")
     if telescope is not None and telescope.lower() == "vla":
         model = _evla_beam_polynomial_coefficients()

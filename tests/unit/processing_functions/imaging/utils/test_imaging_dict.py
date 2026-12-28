@@ -176,6 +176,10 @@ def _deconvolution_return_dict(entropy=True):
             "model_update_stop_code": [0],
             "stop_code": StopCode(imaging=4, model_update=0),
         }
+    for key, fields in record.items():
+        fields["final_flat_noise_rms"] = 1.0 + key.pol
+        if entropy:
+            fields["final_flat_noise_entropy"] = 2.0 + key.pol
     record[Key(1, 0, 0)] = {"iter_done": [7]}  # another time plane
     return {"deconvolution": record, "image_statistics": {"sky_residual": statistics}}
 
@@ -204,8 +208,8 @@ def test_deconvolution_per_channel():
     np.testing.assert_array_equal(
         result["model_update_stop_code_counts"][1], [0, nan, 2]
     )
-    np.testing.assert_array_equal(result["entropy"], np.full((3, 2), 0.7))
-    np.testing.assert_array_equal(result["residual_rms"], np.arange(6.0).reshape(3, 2))
+    np.testing.assert_array_equal(result["entropy"], [[2, 3], [nan, nan], [2, 3]])
+    np.testing.assert_array_equal(result["residual_rms"], [[1, 2], [nan, nan], [1, 2]])
 
     # the second time plane: one plane of channel 0 (no frequency field)
     return_dict = _deconvolution_return_dict()

@@ -282,3 +282,49 @@ def test_resolve_continuum_backend_rejects_multiple_taylor_terms():
             "resolve",
             {"resolve": {"n_vi_iterations": 0}},
         )
+
+
+@pytest.mark.parametrize("mode", ["mfs", "mvc"])
+def test_resolve_off_axis_intrinsic_sky_and_apparent_response(mode):
+    from scipy.signal import convolve2d
+
+    image = _continuum_image()
+    residual = image.SKY_RESIDUAL.values[0, 0, 0]
+    psf = image.POINT_SPREAD_FUNCTION.values[0, 0, 0]
+    gain = np.ones_like(residual)
+    gain[:, :5] = 0.5
+    if mode == "mfs":
+        # The fitted gain may differ from the monochromatic reference beam.
+        image["PRIMARY_BEAM_TAYLOR"] = image.SKY_RESIDUAL.copy(
+            data=gain[None, None, None]
+        )
+        image.PRIMARY_BEAM_TAYLOR.attrs["continuum_mode"] = "mfs"
+    else:
+        image.PRIMARY_BEAM.values[...] = gain
+    residual.fill(0)
+    residual[6, 3] = 0.5
+    before = residual.copy()
+    _, _, state = _update(
+        image,
+        "resolve",
+        {
+            "resolve": {
+                "n_vi_iterations": 1,
+                "n_samples": 1,
+                "maxiter": 2,
+                "cg_maxiter": 2,
+                "seed": 7,
+            }
+        },
+    )
+    assert state.prior_mean == 1.0
+    intrinsic = image.SKY_POSTERIOR_MEAN.values[0, 0, 0]
+    np.testing.assert_allclose(intrinsic, state.previous_mean)
+    np.testing.assert_allclose(image.SKY_MODEL.values[0, 0, 0], gain * intrinsic)
+    assert image.SKY_POSTERIOR_STD.values[0, 0, 0, 6, 3] > 0
+    # Independent linear convolution, cropped around the centered PSF.
+    nx, ny = psf.shape
+    dirty_model = convolve2d(gain * intrinsic, psf, mode="full")[
+        nx // 2 : nx // 2 + nx, ny // 2 : ny // 2 + ny
+    ]
+    np.testing.assert_allclose(before - residual, dirty_model, atol=1e-10)

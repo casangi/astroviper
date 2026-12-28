@@ -17,6 +17,9 @@ from collections.abc import Sequence
 import numpy as np
 import xarray as xr
 
+from astroviper.processing_functions.image_analysis.flat_noise_image import (
+    flat_noise_image,
+)
 from astroviper.utils.param_docs import shares_param_docs
 
 # Statistics of the pixels Chauvenet's criterion keeps, as CASA ``ia.statistics``
@@ -41,6 +44,12 @@ _PLANE_DIMS = _IMAGE_DIMS[:3]
 def _data_group_variables(img_xds, image_data_group_in_name, roles, optional_roles=()):
     """Data variables of the ``roles``, and of the ``optional_roles`` present."""
     data_groups = img_xds.attrs.get("data_groups", {})
+    if image_data_group_in_name is None:
+        image_data_group_in_name = (
+            "restored"
+            if "restored" in data_groups
+            else "primary_beam_corrected_restored"
+        )
     if image_data_group_in_name not in data_groups:
         raise ValueError(f"The image has no data group {image_data_group_in_name!r}.")
     data_group = data_groups[image_data_group_in_name]
@@ -82,7 +91,7 @@ def _clipped_statistics(values):
 def primary_beam_annulus_limits(
     img_xds: xr.Dataset,
     nominal_annulus_limits: Sequence[float],
-    image_data_group_in_name: str = "restored",
+    image_data_group_in_name: str | None = None,
     *,
     input_checked: bool = False,
 ) -> tuple[float, float]:
@@ -105,7 +114,8 @@ def primary_beam_annulus_limits(
         Nominal primary beam levels ``(lower, upper)``, with ``0 <= lower <=
         upper <= 1``. The CASA pipeline passes ``(0.2, 0.3)``.
     image_data_group_in_name : str, optional
-        Data group whose ``"primary_beam"`` role names the primary beam.
+        Data group whose ``"primary_beam"`` role names the primary beam. By default, use
+        ``"restored"`` if present, otherwise ``"primary_beam_corrected_restored"``.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -168,7 +178,7 @@ def calculate_primary_beam_annulus_statistics(
     img_xds: xr.Dataset,
     annulus_limits: Sequence[float],
     mask_union: bool = False,
-    image_data_group_in_name: str = "restored",
+    image_data_group_in_name: str | None = None,
     *,
     input_checked: bool = False,
 ) -> xr.Dataset:
@@ -176,7 +186,7 @@ def calculate_primary_beam_annulus_statistics(
 
     In every ``(time, frequency, polarization)`` plane, the finite pixels
     where the plane's primary beam lies strictly between the two levels are
-    clipped with Chauvenet's criterion
+    measured in the flat-noise convention and clipped with Chauvenet's criterion
     (:func:`~astroviper.processing_functions.image_analysis.statistics.chauvenet.chauvenet_sample`)
     and reduced to :data:`ANNULUS_STATISTIC_NAMES`, as CASA
     ``ia.statistics(algorithm="chauvenet", maxiter=5)`` reduces them, once for
@@ -188,9 +198,9 @@ def calculate_primary_beam_annulus_statistics(
     ----------
     img_xds : xarray.Dataset
         In-memory image on ``(time, frequency, polarization, l, m)``. The
-        pipeline measures the restored image of its last ``tclean`` run, not
-        divided by the primary beam; the cube imager's ``"restored"`` group
-        holds it unless ``restoration_output="primary_beam_corrected"``.
+        sky variable's ``sky_convention`` determines the conversion. Flat-sky
+        pixels are multiplied by the primary beam. Flat-noise and untagged
+        pixels are used directly.
     annulus_limits : sequence of float
         Primary beam levels ``(lower, upper)``, with ``0 <= lower <= upper <=
         1``, as :func:`primary_beam_annulus_limits` gives them. The pipeline
@@ -203,7 +213,8 @@ def calculate_primary_beam_annulus_statistics(
     image_data_group_in_name : str, optional
         Data group whose ``"sky"`` and ``"primary_beam"`` roles name the image
         and its primary beam, and whose optional ``"mask"`` role names the
-        clean mask (``True`` inside), not a primary beam mask.
+        clean mask (``True`` inside). By default, use ``restored`` if present,
+        otherwise ``primary_beam_corrected_restored``.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -257,7 +268,8 @@ def calculate_primary_beam_annulus_statistics(
     if mask_name is not None and img_xds[mask_name].dtype != bool:
         raise TypeError(f"{mask_name} must be bool, not {img_xds[mask_name].dtype}.")
 
-    sky = img_xds[names["sky"]].values
+    sky_variable = img_xds[names["sky"]]
+    sky = sky_variable.values
     primary_beam = img_xds[names["primary_beam"]].values
     mask = None if mask_name is None else img_xds[mask_name].values
     if mask is not None and mask_union:
@@ -271,7 +283,9 @@ def calculate_primary_beam_annulus_statistics(
         for name in ANNULUS_STATISTIC_NAMES[1:]:
             statistics[name + suffix] = np.full(planes_shape, np.nan)
     for index in np.ndindex(planes_shape):
-        plane = sky[index]
+        plane = flat_noise_image(
+            sky[index], primary_beam[index], sky_attrs=sky_variable.attrs
+        )
         beam = primary_beam[index].astype(np.float64)
         annulus = np.isfinite(plane) & (beam > lower) & (beam < upper)
         whole = _clipped_statistics(plane[annulus])

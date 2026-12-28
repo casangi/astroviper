@@ -66,6 +66,9 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
         from astroviper.processing_functions.imaging.utils.imaging_dict import (
             add_to_imaging_dict,
         )
+        from astroviper.processing_functions.imaging.utils.taylor_planes import (
+            plane_zero,
+        )
         from astroviper.utils.data_group_tools import modify_data_groups_xds
 
         residual_data_group = img_xds.attrs["data_groups"][image_data_group_in_name]
@@ -123,10 +126,38 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
             else np.zeros_like(residual_plane)
         )
 
+        # MFS uses the fitted effective gain; MVC's working sky carries the
+        # common beam. The residual and PSF likelihood stay in measurement units.
+        beam_name = (
+            "PRIMARY_BEAM_TAYLOR"
+            if "PRIMARY_BEAM_TAYLOR" in img_xds
+            and img_xds.PRIMARY_BEAM_TAYLOR.attrs.get("continuum_mode") == "mfs"
+            else residual_data_group.get("primary_beam")
+        )
+        gain = np.ones_like(residual_plane)
+        if beam_name is not None:
+            gain = np.asarray(
+                plane_zero(img_xds[beam_name])
+                .broadcast_like(plane_zero(residual))
+                .isel(time=0, polarization=polarization_index)
+                .transpose(*spatial_dims)
+            )
+        valid_gain = np.isfinite(gain) & (
+            gain > deconvolve_params.get("primary_beam_limit", 0.0)
+        )
+        gain = np.where(valid_gain, gain, 0.0)
+        previous_flat = np.divide(
+            previous_plane, gain, out=np.zeros_like(previous_plane), where=valid_gain
+        )
+
         support = continuum_clean_support(
             img_xds, image_data_group_in_name, deconvolve_params
         )
-        mask = None if support is None else support[0, polarization_index]
+        mask = (
+            valid_gain
+            if support is None
+            else valid_gain & support[0, polarization_index]
+        )
 
         shape = (1, 1, residual.sizes["polarization"])
         index = (0, 0, polarization_index)
@@ -147,7 +178,7 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
                 initial=0.0,
             )
         )
-        if remaining == 0 or (threshold > 0 and peak <= threshold):
+        if remaining == 0 or not np.any(mask) or (threshold > 0 and peak <= threshold):
             if "SKY_MODEL" not in img_xds:
                 img_xds["SKY_MODEL"] = xr.zeros_like(residual)
             modify_data_groups_xds(
@@ -200,12 +231,8 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
             and normalization_name is not None
             and normalization_name in img_xds
         ):
-            normalization = img_xds[normalization_name]
-            normalization_indexers = {
-                dimension: 0
-                for dimension in normalization.dims
-                if dimension in ("time", "taylor_term", "frequency")
-            }
+            normalization = plane_zero(img_xds[normalization_name])
+            normalization_indexers = {"time": 0} if "time" in normalization.dims else {}
             if "polarization" in normalization.dims:
                 normalization_indexers["polarization"] = min(
                     polarization_index, normalization.sizes["polarization"] - 1
@@ -229,6 +256,12 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
         }
         if unknown:
             raise ValueError(f"Unknown Resolve deconvolver options: {sorted(unknown)}")
+        if deconvolver_state is None and resolve_options.get("prior_mean") is None:
+            positive = mask & (residual_plane > 0)
+            if positive.any():
+                resolve_options["prior_mean"] = float(
+                    np.median(residual_plane[positive] / gain[positive])
+                )
         config = ResolveDeconvolverConfig(**resolve_options)
         if remaining >= 0:
             config = replace(
@@ -245,7 +278,14 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
 
         start = time.time()
         cache_before = ResolveDeconvolver.convolution_cache_info()
-        engine = ResolveDeconvolver.from_psf(
+
+        class FlatSkyResolve(ResolveDeconvolver):
+            def _apply_response(self, intrinsic_increment):
+                # Apply the same measurement operator in the likelihood,
+                # convergence diagnostics and the in-place residual update.
+                return super()._apply_response(gain * intrinsic_increment)
+
+        engine = FlatSkyResolve.from_psf(
             psf_plane,
             pixel_size=tuple(pixel_size),
             mask=mask,
@@ -255,15 +295,15 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
         operator_cache_hit = cache_after.hits > cache_before.hits
         result = engine.update(
             residual_plane,
-            previous_mean=previous_plane,
+            previous_mean=previous_flat,
             state=deconvolver_state,
         )
 
         if "SKY_MODEL" not in img_xds:
             img_xds["SKY_MODEL"] = xr.zeros_like(img_xds["SKY_RESIDUAL"])
         img_xds["SKY_MODEL"].data[:, 0, polarization_index, ...] = (
-            result.posterior_mean[np.newaxis, ...]
-        )
+            gain * result.posterior_mean
+        )[np.newaxis, ...]
 
         residual.data[0, 0, polarization_index] -= np.asarray(
             engine._apply_response(result.model_increment)
@@ -278,16 +318,20 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
 
         if "SKY_POSTERIOR_STD" not in img_xds:
             img_xds["SKY_POSTERIOR_STD"] = xr.zeros_like(img_xds["SKY_RESIDUAL"])
-        img_xds["SKY_POSTERIOR_STD"].data[:, 0, polarization_index, ...] = (
-            result.posterior_std[np.newaxis, ...]
-        )
+        img_xds["SKY_POSTERIOR_STD"].data[:, 0, polarization_index, ...] = np.where(
+            valid_gain, result.posterior_std, 0.0
+        )[np.newaxis, ...]
         if "SKY_POSTERIOR_MEAN" not in img_xds:
             img_xds["SKY_POSTERIOR_MEAN"] = xr.zeros_like(img_xds["SKY_RESIDUAL"])
         img_xds["SKY_POSTERIOR_MEAN"].data[:, 0, polarization_index, ...] = (
             result.posterior_mean[np.newaxis, ...]
         )
 
+        for name in DeconvolverResolve.retained_products:
+            img_xds[name].attrs["sky_convention"] = "flat_sky"
+
         img_xds.attrs["resolve_deconvolution"] = {
+            "posterior_sky_convention": "flat_sky",
             "backend": "resolve",
             "algorithm": "fast-resolve-image-likelihood",
             "scope": "Taylor term 0, Stokes I, one time plane",
@@ -328,7 +372,7 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
                 "peakres_nomask": result.diagnostics["peak_residual_after"],
                 "start_peakres": result.diagnostics["peak_residual_before"],
                 "start_peakres_nomask": result.diagnostics["peak_residual_before"],
-                "model_flux": float(np.sum(result.posterior_mean)),
+                "model_flux": float(np.sum(gain * result.posterior_mean)),
                 "start_model_flux": float(np.sum(previous_plane)),
                 "max_psf_sidelobe": max_sidelobe,
                 "niter": config.n_vi_iterations,

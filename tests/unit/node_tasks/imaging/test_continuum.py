@@ -532,15 +532,21 @@ def test_requested_static_sampling_grid_is_complete_and_shared(missing):
     )
     if missing:
         static = static.drop_vars(missing)
-        image = xr.Dataset()
-        with pytest.raises(KeyError, match="supplied together"):
-            continuum_node._install_static_continuum_products(image, static)
-        assert not image.data_vars
-    else:
-        result = xr.Dataset()
-        continuum_node._install_static_continuum_products(result, static)
-        assert result.attrs["data_groups"]["residual"]["uv_sampling"] == "UV_SAMPLING"
-        assert np.shares_memory(result.UV_SAMPLING.values, static.UV_SAMPLING.values)
+    result = xr.Dataset()
+    if missing == "UV_SAMPLING_NORMALIZATION":
+        with pytest.raises(KeyError, match="requires UV_SAMPLING_NORMALIZATION"):
+            continuum_node._install_static_continuum_products(result, static)
+        assert not result.data_vars
+        return
+    continuum_node._install_static_continuum_products(result, static)
+    roles = result.attrs["data_groups"]["residual"]
+    for name in ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION"):
+        if name == missing:
+            assert name.lower() not in roles and name not in result
+        else:
+            assert roles[name.lower()] == name
+            assert np.shares_memory(result[name].values, static[name].values)
+            assert not result[name].values.flags.writeable
 
 
 def test_install_static_products_rejects_frequency_still_in_use():
@@ -785,19 +791,13 @@ def test_append_has_no_threshold_reached_for_the_first_mask(auto_mask_call):
 
 
 @pytest.mark.parametrize(
-    "top_level_limit, control_limit, expected_limit",
-    [
-        (0.2, None, 0.2),
-        (0.2, 0.2, 0.2),
-        (None, 0.2, 0.2),
-        (None, None, 0.0),
-        (0.0, None, 0.0),
-    ],
+    "control_limit, expected_limit",
+    [(None, 0.2), (0.35, 0.35), (0.0, 0.0)],
 )
 def test_append_gives_the_mask_the_limit_of_the_model_update(
-    auto_mask_call, top_level_limit, control_limit, expected_limit
+    auto_mask_call, control_limit, expected_limit
 ):
-    """The driver sends the limit at the top level, beside the cycle controls."""
+    """The auto-mask receives the cutoff from cycle control."""
     controls = {"threshold": 0.1}
     if control_limit is not None:
         controls["primary_beam_limit"] = control_limit
@@ -807,8 +807,6 @@ def test_append_gives_the_mask_the_limit_of_the_model_update(
         "auto_mask_params": {},
         "cycle_control_params": controls,
     }
-    if top_level_limit is not None:
-        input_params["primary_beam_limit"] = top_level_limit
 
     continuum_node.continuum_cycle_append_node({"image": xr.Dataset()}, input_params)
 
@@ -1042,9 +1040,8 @@ def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, sto
         "fft_padding": 1.2,
         "n_taylor_terms": 1,
         "reference_frequency": FREQUENCY,
-        "list_dish_diameters": [10.7],
-        "list_blockage_diameters": [0.75],
     }
+    beam_params = {"effective_dish_diameter": 10.7, "blockage_diameter": 0.75}
     keep = ["visibility", "uv_sampling"]
     img_xds = _empty_image(polarization)
     residual_update_continuum_single_field(
@@ -1053,6 +1050,7 @@ def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, sto
         image_params,
         {"weighting": "natural"},
         imager="continuum_single_field",
+        primary_beam_params=beam_params,
         processing_set_data_group_name="base",
         single_precision_image=False,
         fft_backend="scipy",
@@ -1065,6 +1063,7 @@ def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, sto
         {
             "image_params": image_params,
             "imager": "continuum_single_field",
+            "primary_beam_params": beam_params,
             "image_data_variables_keep": keep,
             "single_precision_image": False,
             "fft_backend": "scipy",
@@ -1198,8 +1197,8 @@ def test_weight_degrid_node_writes_in_place_and_returns_no_array_cache(monkeypat
     monkeypatch.setattr(
         continuum_node,
         "_write_continuum_weights_in_place",
-        lambda ps_xdt, ps_store, io_engine: written.update(
-            processing_set=ps_xdt, store=ps_store
+        lambda ps_xdt, ps_store, io_engine, persisted_imaging_weights=None: (
+            written.update(processing_set=ps_xdt, store=ps_store)
         ),
     )
     params = _weight_node_params()
@@ -1600,11 +1599,11 @@ def test_mvc_stops_when_exact_taylor_zero_residual_grows_threefold(
     assert any("not scientifically usable" in warning for warning in warnings)
 
 
-@pytest.mark.parametrize("primary_beam_limit", [None, 0.2])
+@pytest.mark.parametrize("primary_beam_limit", [0.0, 0.2])
 def test_native_mtmfs_imaging_cycles_clean_what_the_stop_test_measures(
     primary_beam_limit,
 ):
-    """A source where the primary beam is 0.15 is cleaned by default, and the
+    """A source where the primary beam is 0.15 is cleaned at a zero cutoff, and the
     imaging cycles end on the threshold; with primary_beam_limit 0.2 neither
     the stop test nor the model update sees it.
 
@@ -1688,8 +1687,7 @@ def test_native_mtmfs_imaging_cycles_clean_what_the_stop_test_measures(
     }
     controller = make_cycle_control_state(**params)
     cycle_control_params = {**params, "scales": [0.0]}
-    if primary_beam_limit is not None:
-        cycle_control_params["primary_beam_limit"] = primary_beam_limit
+    cycle_control_params["primary_beam_limit"] = primary_beam_limit
     model = np.zeros((2, n, n))
     residual = dirty
     deconvolution = None
@@ -1716,14 +1714,14 @@ def test_native_mtmfs_imaging_cycles_clean_what_the_stop_test_measures(
     assert result["stopcode"].imaging == IMAGING_THRESHOLD
     level = params["threshold"] * (1 + controller["threshold_tolerance"])
     near_outer = (slice(outer[0] - 2, outer[0] + 3), slice(outer[1] - 2, outer[1] + 3))
-    if primary_beam_limit is None:
+    if primary_beam_limit == 0.0:
         assert primary_beam[outer] == pytest.approx(0.146, abs=1e-3)
         assert np.abs(residual[0]).max() <= level
         assert model[0][near_outer].sum() == pytest.approx(0.5, abs=level)
     else:
-        assert np.abs(residual[0][primary_beam >= 0.2]).max() <= level
+        assert np.abs(residual[0][primary_beam > 0.2]).max() <= level
         assert residual[0][outer] == pytest.approx(0.5, abs=0.01)
-        np.testing.assert_array_equal(model[:, primary_beam < 0.2], 0.0)
+        np.testing.assert_array_equal(model[:, primary_beam <= 0.2], 0.0)
     assert model[0][centre, centre] == pytest.approx(1.0, abs=level)
 
 
@@ -2156,9 +2154,12 @@ def test_model_update_constructs_controller_when_omitted():
 
 
 def test_finalization_reuses_prepared_residual_without_another_transform(monkeypatch):
-    image = _model_dataset(0.25).rename({"SKY_MODEL": "SKY_RESIDUAL"})
-    image.attrs["data_groups"] = {"residual": {"sky": "SKY_RESIDUAL"}}
-    model = _model_dataset(0.75)
+    from tests.unit.processing_functions.imaging.test_public_image_conventions import (
+        image_case,
+    )
+
+    image, _, _ = image_case("mfs")
+    model = image[["SKY_MODEL"]].copy(deep=True)
     original_residual = image.SKY_RESIDUAL.data
 
     def unexpected_prepare(*args, **kwargs):
@@ -2172,46 +2173,71 @@ def test_finalization_reuses_prepared_residual_without_another_transform(monkeyp
         {"image": image, "residual_converged": True},
         {
             "prepared_continuum_image": True,
+            "imager": "continuum_single_field",
             "static_xds": xr.Dataset(),
             "model_xds": model,
             "restore": False,
         },
     )
-    assert result["image"].SKY_RESIDUAL.data is original_residual
-    np.testing.assert_array_equal(result["image"].SKY_MODEL, model.SKY_MODEL)
+    assert result["image"].SKY_RESIDUAL.data is not original_residual
+    assert (
+        result["image"].SKY_RESIDUAL.attrs["residual_representation"]
+        == "coefficient_space"
+    )
+    np.testing.assert_allclose(
+        result["image"].SKY_MODEL.values[:, 0], model.SKY_MODEL.values[:, 0] / 0.7
+    )
     assert result["residual_converged"]
 
 
-def test_finalization_passes_mtmfs_to_restoration(monkeypatch):
-    """The final append node enables MT-MFS principal-solution restoration."""
-    image = _model_dataset(0.25).rename({"SKY_MODEL": "SKY_RESIDUAL"})
-    image.attrs["data_groups"] = {"residual": {"sky": "SKY_RESIDUAL"}}
-    received = {}
-
-    def fake_restore(image, **kwargs):
-        image["SKY_RESTORED_FLAT_NOISE"] = image["SKY_RESIDUAL"].copy()
-        return pd.DataFrame({"T_restore": [0.0]})
-
-    record_imager_method(
-        monkeypatch,
-        "continuum_single_field",
-        "imaging_conclude",
-        lambda image, **kwargs: received.update(kwargs),
-        fake_restore,
+@pytest.mark.parametrize("mode", ["mfs", "mvc"])
+@pytest.mark.parametrize(
+    "restore,output",
+    [
+        (False, "both"),
+        (True, "primary_beam_corrected"),
+        (True, "apparent"),
+        (True, "both"),
+    ],
+)
+def test_finalization_retains_inputs_only_for_requested_apparent_restoration(
+    monkeypatch, mode, restore, output
+):
+    """The final node converts principal residuals once and consumes temporary inputs."""
+    from tests.unit.processing_functions.imaging.test_public_image_conventions import (
+        image_case,
     )
-    continuum_node.continuum_finalize_node(
+
+    finalizer = importlib.import_module(
+        "astroviper.processing_functions.imaging.imaging_conclude.finalize_image"
+    )
+    image, _, rho = image_case(mode)
+    finalize = finalizer.finalize_image_products
+    captured = []
+
+    def record(*args, **kwargs):
+        captured.append(kwargs["apparent_inputs"])
+        return finalize(*args, **kwargs)
+
+    monkeypatch.setattr(finalizer, "finalize_image_products", record)
+    result = continuum_node.continuum_finalize_node(
         {"image": image, "residual_converged": True},
         {
-            "imager": "continuum_single_field",
+            "imager": "continuum_single_field"
+            if mode == "mfs"
+            else "continuum_mvc_single_field",
             "prepared_continuum_image": True,
             "static_xds": xr.Dataset(),
-            "model_xds": _model_dataset(0.75),
-            "restore": True,
+            "model_xds": image[["SKY_MODEL"]].copy(deep=True),
+            "restore": restore,
+            "restoration_output": output,
+            "continuum_mode": mode,
             "deconvolver": "mtmfs",
         },
-    )
-
-    assert received["deconvolver"] == "mtmfs"
+    )["image"]
+    np.testing.assert_allclose(result.SKY_RESIDUAL, rho)
+    assert captured == ([{}] if restore and output in ("apparent", "both") else [None])
+    assert ("SKY_RESTORED" in result) == (restore and output in ("apparent", "both"))
 
 
 @pytest.mark.parametrize("fft_backend", [None, "numpy", "scipy", "pyfftw"])
@@ -2222,7 +2248,6 @@ def test_finalization_passes_its_fft_backend_to_restoration(monkeypatch, fft_bac
     received = {}
 
     def fake_restore(image, **kwargs):
-        image["SKY_RESTORED_FLAT_NOISE"] = image["SKY_RESIDUAL"].copy()
         return pd.DataFrame({"T_restore": [0.0]})
 
     record_imager_method(
@@ -2246,6 +2271,7 @@ def test_finalization_passes_its_fft_backend_to_restoration(monkeypatch, fft_bac
         {"image": image, "residual_converged": True}, params
     )
 
+    assert received["deconvolver"] == "mtmfs"
     assert received["fft_backend"] == (fft_backend or "scipy")
 
 
@@ -2271,7 +2297,7 @@ def _stub_mvc_beam_diagnostic(monkeypatch):
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field."
         "fit_mvc_primary_beam_taylor",
-        lambda image: xr.DataArray(0.0, name="PRIMARY_BEAM_TAYLOR"),
+        lambda image, **kwargs: xr.DataArray(0.0, name="PRIMARY_BEAM_TAYLOR"),
     )
 
 
@@ -2800,17 +2826,11 @@ def test_accelerated_imaging_cycles_book_the_flux_of_the_accelerated_model(
 
 
 @pytest.mark.parametrize(
-    "top_level_limit,control_limit,expected_limit,expected_peak",
-    [
-        (0.2, None, 0.2, 0.05),
-        (0.2, 0.2, 0.2, 0.05),
-        (None, 0.2, 0.2, 0.05),
-        (None, None, 0.0, 5.0),
-        (0.0, None, 0.0, 5.0),
-    ],
+    "control_limit,expected_limit,expected_peak",
+    [(None, 0.2, 0.05), (0.35, 0.35, 0.05), (0.0, 0.0, 5.0)],
 )
 def test_continuum_stopping_and_model_update_share_effective_beam_limit(
-    monkeypatch, top_level_limit, control_limit, expected_limit, expected_peak
+    monkeypatch, control_limit, expected_limit, expected_peak
 ):
     """An outer residual must affect cycle thresholds only if it can be cleaned."""
     image, _, _ = make_single_term_continuum_image()
@@ -2832,8 +2852,6 @@ def test_continuum_stopping_and_model_update_share_effective_beam_limit(
         controls["primary_beam_limit"] = control_limit
     original_controls = controls.copy()
     input_params = {"cycle_control_params": controls}
-    if top_level_limit is not None:
-        input_params["primary_beam_limit"] = top_level_limit
 
     class BackendReached(Exception):
         pass

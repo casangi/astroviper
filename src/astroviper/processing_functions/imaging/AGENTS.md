@@ -68,7 +68,8 @@ The names of the parameters are the same in all functions:
 
 A function with two groups of the same side adds the role at the end:
 `ms_data_group_in_observed`, `ms_data_group_in_model`. The groups of the image
-are `residual`, `model` and `restored`.
+are `residual`, `model`, `restored` (apparent sky) and
+`primary_beam_corrected_restored` (corrected sky).
 
 ## Polarization
 
@@ -98,8 +99,8 @@ beam and the restore use the PSF of the image size.
   with CASA, and a user must ask for it.
 - The diameters of the dish and the blockage that a user does not give come from
   one lookup, `antenna_beams/beam_models.py::airy_disk_diameters`, by telescope
-  and physical dish. A driver adds them once, for all tasks
-  (`complete_primary_beam_params`, `resolve_continuum_primary_beam`). An antenna
+  and physical dish. Cube and continuum drivers call `complete_primary_beam_params`
+  once and pass the same top-level `primary_beam_params` to all tasks. An antenna
   that is not in the table, or an array with more than one kind, is an error.
 - The corrected image is `(M / P) * B + R / P`: divide the model `M` and the
   residual `R` by the primary beam `P`, then convolve the model with the clean

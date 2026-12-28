@@ -11,13 +11,14 @@ import pytest
 import xarray as xr
 
 import astroviper.node_tasks.imaging.image_continuum_single_field as continuum_node
+import astroviper.processing_functions.imaging.imaging_conclude.finalize_image as finalization
 from astroviper.processing_functions.imaging import imager_continuum_single_field
 from tests.unit.node_tasks.imaging.test_channel_loop import (
     _fake_processing_set,
     _FakeScience,
     _task_inputs,
 )
-from tests.utils.recording_imager import record_imager_method
+from tests.utils.continuum_images import make_continuum_image
 
 # The package exports the function common_beam under the module's name.
 common_beam = importlib.import_module(
@@ -202,29 +203,21 @@ def test_continuum_preparation_refuses_a_target_that_does_not_contain_the_psf_be
         _prepare([2.0 * psf_major, 2.0 * psf_major, 0.0])
 
 
-@pytest.mark.parametrize("restoring_beam", [None, [3e-5, 2e-5, 0.25]])
+@pytest.mark.parametrize("restoring_beam", [None, [4e-5, 3e-5, 0.25]])
 def test_finalization_hands_the_target_to_the_continuum_restore(
     monkeypatch, restoring_beam
 ):
-    image = xr.Dataset(
-        {
-            "SKY_RESIDUAL": xr.DataArray(
-                np.zeros((1, 1, 1, 2, 2)),
-                dims=("time", "taylor_term", "polarization", "l", "m"),
-            )
-        },
-        attrs={"data_groups": {"residual": {"sky": "SKY_RESIDUAL"}}},
-    )
-    model = image.rename({"SKY_RESIDUAL": "SKY_MODEL"})
-    model.attrs = {"data_groups": {"model": {"sky": "SKY_MODEL"}}}
+    """Pass the requested beam to restoration after flat-sky finalization."""
+    image = make_continuum_image()
+    model = image[["SKY_MODEL"]]
     received = {}
-    record_imager_method(
-        monkeypatch,
-        "continuum_single_field",
-        "imaging_conclude",
-        lambda image, **kwargs: received.update(kwargs),
-        lambda image, **kwargs: pd.DataFrame({"T_restore": [0.0]}),
-    )
+
+    def fake_restore(image, **kwargs):
+        assert image.attrs["public_image_convention"] == "flat_sky"
+        received.update(kwargs)
+        return image, pd.DataFrame({"T_restore": [0.0]})
+
+    monkeypatch.setattr(finalization, "restore_finalized_image", fake_restore)
     params = {
         "imager": "continuum_single_field",
         "prepared_continuum_image": True,

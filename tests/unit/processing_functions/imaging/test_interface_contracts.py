@@ -416,8 +416,8 @@ NOT_FORWARDED = {
         "imaging_conclude": {
             "cycle_control_params": "read",
             "model_exists": "read",
-            "restore": "read",
-            "image_data_variables_keep": "read",
+            "input_checked": "read",
+            "image_data_variables_keep": "unused",
         },
     },
     "continuum_single_field": {
@@ -450,12 +450,12 @@ NOT_FORWARDED = {
         "additive_variables": {
             "gridder": "read",
             "is_first_cycle": "read",
-            "restore": "read",
+            "restore": "unused",
             "imager_params": "unused",
         },
         "combine": {
             "config": "read",
-            "static_xds": "unused",
+            "static_xds": "read",
             "initialize_static_products": "read",
         },
         "static_products": {
@@ -464,7 +464,7 @@ NOT_FORWARDED = {
         },
         "fit_primary_beam_taylor": {"input_data": "read", "input_params": "read"},
         "prepare_model_uv": {"input_params": "read"},
-        "imaging_conclude": {"primary_beam_key": "unused", "input_checked": "read"},
+        "imaging_conclude": {"input_checked": "read"},
     },
     "continuum_mvc_single_field": {
         "imaging_setup": {
@@ -505,7 +505,7 @@ NOT_FORWARDED = {
             "config": "read",
             "static_image_variable_names": "read",
         },
-        "fit_primary_beam_taylor": {"input_data": "read", "input_params": "unused"},
+        "fit_primary_beam_taylor": {"input_data": "read", "input_params": "read"},
         "prepare_model_uv": {
             "model_xds": "unused",
             "input_params": "unused",
@@ -549,7 +549,7 @@ UNDECONVOLVED = f"{IMAGING}.residual_update.make_undeconvolved_image"
 RESIDUAL_GRID = f"{IMAGING}.residual_update.make_residual_visibility_grid"
 RESIDUAL_UPDATE = f"{IMAGING}.residual_update.residual_update"
 MODEL_UPDATE = f"{IMAGING}.model_update.model_update"
-RESTORE = f"{IMAGING}.imaging_conclude.restore"
+FINALIZE = f"{IMAGING}.imaging_conclude.finalize_image"
 UTILS = f"{IMAGING}.utils"
 CONTINUUM_BASE = f"{IMAGING}.imager_continuum_base"
 TAYLOR_PLANES = f"{IMAGING}.utils.taylor_planes"
@@ -735,23 +735,31 @@ def _cube_residual_update(stages):
 
 def _cube_imaging_conclude(stages):
     restore_df = pd.DataFrame()
-    stages.replace(RESTORE, "restore_image", restore_df)
+    stages.replace(FINALIZE, "conclude_image", restore_df)
     overrides = {
         "cycle_control_params": {"primary_beam_limit": 0.3},
-        "image_data_variables_keep": ["sky_model"],
     }
     return Case(_is(restore_df), overrides, {})
 
 
 def _continuum_setup(stages):
     """The preparation both continuum setups start with; their image_params."""
+    stages.replace(
+        f"{IMAGING}.primary_beam.make_primary_beam",
+        "complete_primary_beam_params",
+        {"telescope": "aca"},
+    )
     stages.replace(SETUP, "prepare_continuum_setup", (0.5, True))
     stages.replace(SETUP, "continuum_setup_timing", lambda *args: args)
     return {"n_taylor_terms": 2, "reference_frequency": 1.4e9}
 
 
-def _continuum_setup_check(psf_df):
+def _continuum_setup_check(psf_df, stages):
     def check(timing):
+        assert any(
+            call.get("primary_beam_params") == {"telescope": "aca"}
+            for call in stages.calls
+        )
         T_weights, T_psf, T_primary_beam, n_terms, frequency, calculated, df = timing
         assert (T_weights, n_terms, frequency, calculated) == (0.5, 2, 1.4e9, True)
         assert df is psf_df
@@ -767,7 +775,7 @@ def _mfs_imaging_setup(stages):
     stages.replace(MFS, "mfs_channel_imaging_weight_sums", _Token("weight sums"))
     stages.replace(SETUP, "convert_primary_beam_to_reference_frequency", None)
     overrides = {"make_primary_beam_taylor": True, "image_params": image_params}
-    return Case(_continuum_setup_check(psf_df), overrides, {})
+    return Case(_continuum_setup_check(psf_df, stages), overrides, {})
 
 
 def _continuum_residual_update(stages):
@@ -852,14 +860,26 @@ def _mfs_combine(stages):
 
 def _mfs_static_products(stages):
     stages.replace(MFS, "finalize_reference_primary_beam", None)
+    moments = xr.DataArray([8.0, -2.0, 1.5], dims="psf_taylor_order")
+    image = xr.Dataset({"MFS_WEIGHT_MOMENTS": moments})
 
     def check(result):
         image_names, names = _tuple(result, 2)
         assert (
-            image_names == names == ("SKY", "UV_SAMPLING", "UV_SAMPLING_NORMALIZATION")
+            image_names
+            == names
+            == (
+                "SKY",
+                "UV_SAMPLING",
+                "UV_SAMPLING_NORMALIZATION",
+                "VISIBILITY_NORMALIZATION",
+            )
         )
+        xr.testing.assert_equal(image.VISIBILITY_NORMALIZATION, moments)
+        assert "MFS_WEIGHT_MOMENTS" not in image
 
     overrides = {
+        "img_xds": image,
         "config": {
             "image_data_variables_keep": ["uv_sampling"],
             "reference_frequency": 1.4e9,
@@ -878,12 +898,16 @@ def _fit_primary_beam_taylor(module, name, input_params):
         def check(result):
             assert isinstance(result, xr.Dataset)
             assert list(result.data_vars) == ["PRIMARY_BEAM_TAYLOR"]
+            if input_params and "cycle_control_params" in input_params:
+                assert (
+                    stages.calls[0]["primary_beam_limit"]
+                    == input_params["cycle_control_params"]["primary_beam_limit"]
+                )
 
         overrides = {"input_data": {"image": xr.Dataset()}}
         if input_params is not None:
             overrides["input_params"] = dict(input_params)
-        entries = {"input_params": ("primary_beam_limit",)} if input_params else {}
-        return Case(check, overrides, entries)
+        return Case(check, overrides, {})
 
     return build
 
@@ -907,29 +931,20 @@ def _mfs_prepare_model_uv(stages):
     )
 
 
-def _continuum_imaging_conclude(stages, module, correction):
-    """The continuum restore: the shared steps of restore.py around the
-    imager's own correction for the primary beam (``correction`` of
-    ``module``), which ``restoration_output="both"`` asks for."""
-    img_xds = xr.Dataset(
-        {"SKY_RESIDUAL": _taylor_plane(), "SKY_MODEL": _taylor_plane()}
-    )
-    prepared = _Token("prepared arrays")
-    timing_df = _Token("timing frame")
-    stages.replace(
-        RESTORE, "resolve_continuum_restoration_products", ("SKY_RESIDUAL", "SKY_MODEL")
-    )
-    stages.replace(RESTORE, "resolve_restoration_continuum_mode", "mode")
-    stages.replace(RESTORE, "prepare_continuum_restoration", prepared)
-    stages.replace(module, correction, ({}, {}, None, None))
-    stages.replace(RESTORE, "write_continuum_restoration", timing_df)
-    return Case(_is(timing_df), {"img_xds": img_xds, "restoration_output": "both"}, {})
+def _continuum_imaging_conclude(stages, mode):
+    timing = _Token("timing frame")
+
+    def check(result):
+        assert result is timing
+        assert stages.calls[-1]["continuum_mode"] == mode
+        assert stages.calls[-1]["prepare_sky"].__name__ == f"prepare_{mode}_sky"
+
+    stages.replace(FINALIZE, "conclude_image", timing)
+    return Case(check, {}, {})
 
 
 def _mfs_imaging_conclude(stages):
-    return _continuum_imaging_conclude(
-        stages, MFS, "restore_mfs_primary_beam_corrected"
-    )
+    return _continuum_imaging_conclude(stages, "mfs")
 
 
 def _mvc_imaging_setup(stages):
@@ -950,7 +965,7 @@ def _mvc_imaging_setup(stages):
         pd.DataFrame({"T_primary_beam": [0.25]}),
     )
 
-    setup_check = _continuum_setup_check(psf_df)
+    setup_check = _continuum_setup_check(psf_df, stages)
 
     def check(timing):
         setup_check(timing)
@@ -1076,9 +1091,7 @@ def _mvc_prepare_model_uv(stages):
 
 
 def _mvc_imaging_conclude(stages):
-    return _continuum_imaging_conclude(
-        stages, MVC, "restore_mvc_primary_beam_corrected"
-    )
+    return _continuum_imaging_conclude(stages, "mvc")
 
 
 BUILDERS = {
@@ -1101,7 +1114,10 @@ BUILDERS = {
     ("continuum_single_field", "fit_primary_beam_taylor"): _fit_primary_beam_taylor(
         MFS,
         "fit_mfs_primary_beam_taylor",
-        {"make_primary_beam_taylor": True, "primary_beam_limit": 0.3},
+        {
+            "make_primary_beam_taylor": True,
+            "cycle_control_params": {"primary_beam_limit": 0.3},
+        },
     ),
     ("continuum_single_field", "prepare_model_uv"): _mfs_prepare_model_uv,
     ("continuum_single_field", "imaging_conclude"): _mfs_imaging_conclude,
@@ -1112,7 +1128,11 @@ BUILDERS = {
     ("continuum_mvc_single_field", "combine"): _mvc_combine,
     ("continuum_mvc_single_field", "static_products"): _mvc_static_products,
     ("continuum_mvc_single_field", "fit_primary_beam_taylor"): (
-        _fit_primary_beam_taylor(MVC, "fit_mvc_primary_beam_taylor", None)
+        _fit_primary_beam_taylor(
+            MVC,
+            "fit_mvc_primary_beam_taylor",
+            {"restore": True, "restoration_output": "both"},
+        )
     ),
     ("continuum_mvc_single_field", "prepare_model_uv"): _mvc_prepare_model_uv,
     ("continuum_mvc_single_field", "imaging_conclude"): _mvc_imaging_conclude,

@@ -2,6 +2,9 @@
 
 from abc import abstractmethod
 
+from astroviper.processing_functions.image_analysis.make_mask import (
+    DEFAULT_PRIMARY_BEAM_LIMIT,
+)
 from astroviper.processing_functions.imaging.imager_base import Imager
 from astroviper.utils.param_docs import shares_param_docs
 
@@ -37,6 +40,7 @@ class ImagerCube(Imager):
         gridding_kernel_params=None,
         primary_beam_params=None,
         *,
+        restoring_beam=None,
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
@@ -49,6 +53,8 @@ class ImagerCube(Imager):
             As for
             :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`.
             ``img_xds`` is changed in place: the setup's products are added.
+        restoring_beam : array_like or None, optional
+            Target beam to check against the fitted PSF before starting the cycles.
         cycle_control_params : dict or None
             The cycle controls of the imaging cycles; with
             ``exact_psf_subtraction`` and ``max_iter > 0`` the setup also
@@ -287,7 +293,7 @@ class ImagerCube(Imager):
     def auto_mask(
         img_xds,
         auto_mask_params,
-        primary_beam_limit=0.0,
+        primary_beam_limit=DEFAULT_PRIMARY_BEAM_LIMIT,
         planes_stopped=None,
         threshold_reached=None,
         processing_function_threads=1,
@@ -375,12 +381,14 @@ class ImagerCube(Imager):
         processing_function_threads,
         fft_backend,
         *,
+        defer_beam_fallback=False,
         input_checked: bool = False,
     ):
         """Make the products of the image after the last imaging cycle.
 
-        Without a model update, a zero model (and the mask a model update
-        would have made); with ``restore``, the restored image.
+        Publish the flat-sky model and residual. If no model update ran, use a
+        zero model and the mask a model update would have made. With
+        ``restore``, also publish the requested restored products.
 
         Parameters
         ----------
@@ -395,11 +403,14 @@ class ImagerCube(Imager):
             As for
             :func:`~astroviper.processing_functions.imaging.imaging_cycle.imaging_cycle`
             (``image_data_variables_keep`` a list).
+        defer_beam_fallback : bool, optional
+            Leave missing fits for the cube writer to fill after combining chunks.
         input_checked : bool, optional
             Skip the configuration check of the restore.
 
         Returns
         -------
-        timing_df : pandas.DataFrame or None
-            One-row timing frame of the restore; ``None`` without it.
+        timing_df : pandas.DataFrame
+            One row with ``T_correct_sky_by_primary_beam`` for finalizing the
+            image products and ``T_restore`` when restoration runs.
         """

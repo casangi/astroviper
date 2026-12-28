@@ -18,7 +18,6 @@ SIZE = 128
 CELL = 1e-5
 CLEAN_BEAM = (6 * CELL, 4 * CELL, 0.4)
 TARGET_BEAM = (9 * CELL, 7 * CELL, 0.9)
-LIMIT = 0.2
 ALPHA = -0.7
 SOURCES = ((64, 64), (90, 64), (40, 45), (64, 95))
 FREQUENCIES = np.array([0.9, 1.0, 1.1])
@@ -31,6 +30,10 @@ def _primary_beam(frequency):
     """A Gaussian power beam of 60 pixels at frequency 1, narrower above it."""
     radius = np.hypot(*np.meshgrid(L, M, indexing="ij")) / (60 * CELL)
     return np.exp(-4 * np.log(2) * (radius * frequency) ** 2)
+
+
+# Use a sampled gain so the reference-frequency plane contains pixels exactly at the cutoff.
+LIMIT = _primary_beam(1.0)[SIZE // 2, SIZE // 2 + 45]
 
 
 def _sky(beam):
@@ -90,6 +93,9 @@ def _image(axis, values, model_planes, beam_frequencies, beam_taylor=None):
     if beam_taylor is not None:
         img_xds["PRIMARY_BEAM_TAYLOR"] = planes, beam_taylor[None, :, None]
         residual["primary_beam_taylor"] = "PRIMARY_BEAM_TAYLOR"
+    if beam_taylor is not None:
+        img_xds = img_xds.assign_coords(frequency=beam_frequencies)
+        img_xds.attrs["reference_frequency"] = beam_frequencies[0]
     img_xds.attrs["data_groups"] = {
         "residual": residual,
         "model": {"sky": "SKY_MODEL"},
@@ -115,8 +121,8 @@ def test_the_corrected_cube_is_the_sky_convolved_with_the_beam(target):
     )
     sky = _sky(target or CLEAN_BEAM)
     for channel, (flux, beam) in enumerate(zip(spectrum, beams, strict=True)):
-        inside = beam >= LIMIT
-        corrected = img_xds.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.values[0, channel, 0]
+        inside = np.isfinite(beam) & (beam > LIMIT)
+        corrected = img_xds.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values[0, channel, 0]
         np.testing.assert_allclose(corrected[inside], flux * sky[inside], atol=1e-12)
         assert np.isnan(corrected[~inside]).all()
         # a division after the convolution is wrong beside each source
@@ -130,7 +136,7 @@ def test_the_corrected_continuum_is_the_sky_and_its_spectrum(continuum_mode, tar
     beam = _primary_beam(1.0)
     if continuum_mode == "mvc":
         # the common primary beam scales each Taylor term
-        beam_taylor = None
+        beam_taylor = np.stack([beam, 2 * beam * np.log(beam)])
         model = [beam, ALPHA * beam]
     else:
         # the Taylor polynomial of the beam times that of the sky, with
@@ -146,12 +152,17 @@ def test_the_corrected_continuum_is_the_sky_and_its_spectrum(continuum_mode, tar
         restoring_beam=target,
     )
     sky = _sky(target or CLEAN_BEAM)
-    inside = beam >= LIMIT
-    corrected = img_xds.SKY_RESTORED_FLAT_SKY.values[0, :, 0]
+    inside = np.isfinite(beam) & (beam > LIMIT)
+    corrected = img_xds.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values[0, :, 0]
     np.testing.assert_allclose(corrected[0][inside], sky[inside], atol=1e-12)
     np.testing.assert_allclose(corrected[1][inside], ALPHA * sky[inside], atol=1e-12)
     assert np.isnan(corrected[:, ~inside]).all()
     bright = inside & (sky > 0.01)
-    np.testing.assert_allclose(img_xds.ALPHA.values[0, 0][bright], ALPHA, rtol=1e-9)
-    divided = img_xds.SKY_RESTORED_FLAT_NOISE.values[0, 0, 0] / beam
+    from astroviper.processing_functions.image_analysis import spectral_products
+
+    analyzed = spectral_products(
+        img_xds, "primary_beam_corrected_restored", products=("ALPHA",)
+    )
+    np.testing.assert_allclose(analyzed.ALPHA.values[0, 0, 0][bright], ALPHA, rtol=1e-9)
+    divided = img_xds.SKY_RESTORED.values[0, 0, 0] / beam
     assert np.abs(divided - sky)[inside].max() > 0.02

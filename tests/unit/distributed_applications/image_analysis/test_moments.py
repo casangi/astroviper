@@ -603,27 +603,26 @@ class TestMomentsTiling:
 
 class TestMomentsInput:
     def test_role_of_the_data_group(self, tmp_path):
-        """image_data_group_in_role collapses another role of the data group
-        (as the imager's restored group holds sky_primary_beam_corrected)."""
+        """An explicit role selects the corresponding variable in a data group."""
         img_xds = make_test_image_xds(with_nans=False, with_mask=False)
-        img_xds["SKY_CORRECTED"] = 2.0 * img_xds["SKY"] + 1.0
+        img_xds["PRIMARY_BEAM"] = np.exp(-abs(img_xds["SKY"]))
         img_xds.attrs["data_groups"] = {
-            "restored": {"sky": "SKY", "sky_primary_beam_corrected": "SKY_CORRECTED"}
+            "restored": {"sky": "SKY", "primary_beam": "PRIMARY_BEAM"}
         }
         path = tmp_path / "input.img.zarr"
         write_test_image(img_xds, path)
-        out = str(tmp_path / "corrected_maximum.img.zarr")
+        out = str(tmp_path / "beam_maximum.img.zarr")
         moments(
             input_image_store=str(path),
             moments_image_store=out,
             moments=["maximum"],
             moment_axis="frequency",
             image_data_group_in_name="restored",
-            image_data_group_in_role="sky_primary_beam_corrected",
+            image_data_group_in_role="primary_beam",
         )
         np.testing.assert_allclose(
             load_image(out)["SKY_MOMENT_MAXIMUM"].values,
-            img_xds["SKY_CORRECTED"].max(dim="frequency", keepdims=True).values,
+            img_xds["PRIMARY_BEAM"].max(dim="frequency", keepdims=True).values,
             rtol=1e-6,
         )
         with pytest.raises(AssertionError, match="Role mask not found"):
