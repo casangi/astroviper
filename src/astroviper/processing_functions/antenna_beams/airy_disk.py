@@ -123,7 +123,7 @@ def casa_airy_disk_response(
     max_rad_1GHz : float, radians
     ipower : int
     n_sample : int or None
-        ``None`` disables the lookup quantisation (exact ``arcsin`` argument).
+        ``None`` evaluates the exact radius using the same CASA radial scale.
 
     Returns
     -------
@@ -138,9 +138,8 @@ def casa_airy_disk_response(
     if n_sample is not None:
         r_max = max_rad_1GHz / (frequency / 1e9)
         r_inc = r_max / (n_sample - 1)
-        r = (np.trunc(rho / r_inc) * r_inc) * aperture * k * CASA_AIRY_TWIDDLE
-    else:
-        r = np.arcsin(rho * k * aperture)
+        rho = np.trunc(rho / r_inc) * r_inc
+    r = rho * aperture * k * CASA_AIRY_TWIDDLE
     val = casa_airy_pattern(r, dish_diameter, blockage_diameter)
     return val**ipower
 
