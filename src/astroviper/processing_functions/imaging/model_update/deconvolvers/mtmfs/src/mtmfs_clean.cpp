@@ -215,11 +215,11 @@ struct Work {
     std::size_t nimg() const { return static_cast<std::size_t>(nx) * ny; }
     std::size_t nspec() const { return static_cast<std::size_t>(ny) * ncx; }
     int ind2(int taylor, int scale) const { return taylor * nscales + scale; }
-    int cross_index4(int t1, int t2, int s1, int s2) const {
+    // Both the Hessian and the residual subtraction use PSF[t1+t2].
+    int response_index(int order, int s1, int s2) const {
         const int S1 = std::max(s1, s2), S2 = std::min(s1, s2);
-        const int T1 = std::max(t1, t2), T2 = std::min(t1, t2);
         const int totscale = nscales * (nscales + 1) / 2;
-        return ((T1 * (T1 + 1) / 2) + T2) * totscale + ((S1 * (S1 + 1) / 2) + S2);
+        return order * totscale + ((S1 * (S1 + 1) / 2) + S2);
     }
 
     void init(int nt, int inx, int iny, const std::vector<float>& user_scales, float bias) {
@@ -290,34 +290,31 @@ struct Work {
         const int ns = nscales;
         const std::size_t peak_local =
             static_cast<std::size_t>(psf_support_y / 2) * psf_support_x + (psf_support_x / 2);
-        const int ntotal4d = (ns * (ns + 1) / 2) * (nt * (nt + 1) / 2);
+        const int patch_count = (ns * (ns + 1) / 2) * npsf;
         const auto area = static_cast<std::size_t>(psf_support_y) * psf_support_x;
-        if (setup.patches && (setup.patch_count != static_cast<std::size_t>(ntotal4d) || setup.patch_area != area))
+        if (setup.patches && (setup.patch_count != static_cast<std::size_t>(patch_count) || setup.patch_area != area))
             throw std::invalid_argument("cached MT-MFS response patches have the wrong shape");
         mat_a.assign(ns, std::vector<double>(static_cast<std::size_t>(nt) * nt, 0.0));
         inv_mat_a.assign(ns, std::vector<double>(static_cast<std::size_t>(nt) * nt, 0.0));
         hessian_condition_number.assign(ns, 0.0);
 
         if (!setup.patches) {
-            cube_a.resize(ntotal4d);
+            cube_a.resize(patch_count);
             std::vector<complex_t> work(nspec());
             std::vector<T> full(nimg());
-            for (int t1 = 0; t1 < nt; ++t1)
-                for (int t2 = 0; t2 <= t1; ++t2)
-                    for (int s1 = 0; s1 < ns; ++s1)
-                        for (int s2 = 0; s2 <= s1; ++s2) {
-                            const std::vector<complex_t>& pf = psf_ft[static_cast<std::size_t>(t1 + t2)];
-                            const std::vector<complex_t>& x1 = scale_ft[static_cast<std::size_t>(s1)];
-                            const std::vector<complex_t>& x2 = scale_ft[static_cast<std::size_t>(s2)];
-                            for (std::size_t k = 0; k < nspec(); ++k) work[k] = pf[k] * x1[k] * x2[k];
-                            astroviper::fft::irfft2_half<T>(work.data(), nx, ny, full.data(), processing_function_threads);
-                            // Remove both scale centers before extracting the PSF patch.
-                            // Scale setup is complete, so reuse scale_img as scratch.
-                            recenter_convolution<T>(full.data(), nx, ny, scale_img.data(), 2);
-                            extract_patch(full.data(), nx, ny, psf_peak_x, psf_peak_y, psf_support_x, psf_support_y,
-                                          cube_a[static_cast<std::size_t>(cross_index4(t1, t2, s1, s2))]);
-                        }
-
+            for (int order = 0; order < npsf; ++order)
+                for (int s1 = 0; s1 < ns; ++s1)
+                    for (int s2 = 0; s2 <= s1; ++s2) {
+                        const auto& pf = psf_ft[order];
+                        const auto& x1 = scale_ft[s1];
+                        const auto& x2 = scale_ft[s2];
+                        for (std::size_t k = 0; k < nspec(); ++k) work[k] = pf[k] * x1[k] * x2[k];
+                        astroviper::fft::irfft2_half<T>(work.data(), nx, ny, full.data(), processing_function_threads);
+                        // Remove both scale centers; reuse scale_img as scratch.
+                        recenter_convolution<T>(full.data(), nx, ny, scale_img.data(), 2);
+                        extract_patch(full.data(), nx, ny, psf_peak_x, psf_peak_y, psf_support_x, psf_support_y,
+                                      cube_a[response_index(order, s1, s2)]);
+                    }
         }
         for (int scale = 0; scale < ns; ++scale) {
             if (setup.hessian) {
@@ -330,7 +327,7 @@ struct Work {
             for (int t1 = 0; t1 < nt; ++t1)
                 for (int t2 = 0; t2 < nt; ++t2)
                     mat_a[static_cast<std::size_t>(scale)][static_cast<std::size_t>(t1) * nt + t2] = static_cast<double>(
-                        cube_a[static_cast<std::size_t>(cross_index4(t1, t2, scale, scale))][peak_local]);
+                        cube_a[response_index(t1 + t2, scale, scale)][peak_local]);
             const double normalization = mat_a[static_cast<std::size_t>(scale)][0];
             if (!(normalization > 0.0)) {
                 std::ostringstream message;
@@ -674,7 +671,7 @@ CleanResult<T> clean(T* residual, T* model, const T* psf, const T* mask, int nte
                 for (int t1 = 0; t1 < nt; ++t1) {
                     std::vector<T>& resid = mat_r[static_cast<std::size_t>(w.ind2(t1, scale))];
                     for (int t2 = 0; t2 < nt; ++t2) {
-                        const auto block = w.cross_index4(t1, t2, scale, max_scale_index);
+                        const auto block = w.response_index(t1 + t2, scale, max_scale_index);
                         const T* smooth = setup.patches ? setup.patches + block * setup.patch_area
                                                         : w.cube_a[block].data();
                         const T g = loopgain * coeffs[t2];

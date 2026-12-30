@@ -54,13 +54,25 @@ _DIRTY_AMP = np.array([1.0, 0.3, 0.15], dtype=np.float32)
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("budget", [1, 4 * 1024**2])
-def test_readonly_setup_matches_recompute(dtype, budget):
+@pytest.mark.parametrize("nterms", [2, 3, 4])
+def test_readonly_setup_matches_recompute(dtype, budget, nterms):
     """Transport the multiscale basis, with and without affordable cross-scale patches."""
     nx, ny = 40, 32
-    psf = make_psf_stack(3, nx, ny, dtype)
+    # Form a positive definite moment matrix through order six. Asymmetric
+    # frequency weights keep odd moments nonzero and distinct from each other.
+    freq = np.linspace(-0.7, 0.9, 8)
+    psf = np.asarray(
+        [make_psf(0, nx, ny, dtype) * (freq**k).mean() for k in range(2 * nterms - 1)],
+        dtype=dtype,
+    )
 
     def clean(seed, **kwargs):
-        residual = make_dirty_stack(3, nx, ny, seed=seed, dtype=dtype)
+        residual = np.stack(
+            [
+                make_dirty(t % 3, nx, ny, seed=seed + t, dtype=dtype)
+                for t in range(nterms)
+            ]
+        )
         model = np.zeros_like(residual)
         result = mtmfs.clean(
             residual,
@@ -75,6 +87,18 @@ def test_readonly_setup_matches_recompute(dtype, budget):
 
     built, _, _ = clean(4, _patch_budget=budget)
     assert ("_response_patches" in built) == (budget > 1)
+    if budget > 1:
+        # Two spatial scales have three unordered pairs for each PSF order.
+        assert built["_response_patches"].shape == (3 * (2 * nterms - 1), nx * ny)
+        # Compare the central samples against the native Hessian for each
+        # Taylor pair, including pairs that now share one response.
+        center = (ny // 2) * nx + nx // 2
+        for s, pair in enumerate((0, 2)):
+            peaks = built["_response_patches"][pair::3, center]
+            np.testing.assert_array_equal(
+                peaks[np.add.outer(np.arange(nterms), np.arange(nterms))],
+                built["hessian"][s],
+            )
     arrays = tuple(
         built.get(k)
         for k in (
@@ -103,6 +127,55 @@ def make_psf(order, nx, ny, dtype=np.float32):
     a = _PSF_AMP[order % 5]
     p = a * np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * sig * sig))
     return np.ascontiguousarray(p, dtype=dtype)
+
+
+@pytest.mark.parametrize("size, fits", [(110, True), (112, False)])
+def test_four_term_response_bank_respects_four_mib_limit(size, fits):
+    """42 float64 patches at 110² fit the production cap; at 112² they do not."""
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.static_setup import (
+        PATCH_BUDGET,
+    )
+
+    psf = np.zeros((7, size, size))
+    freq = np.linspace(-0.9, 0.8, 8)
+    psf[:, size // 2, size // 2] = [(freq**i).mean() for i in range(7)]
+    residual = psf[:4].copy()
+    result = mtmfs.clean(
+        residual,
+        psf,
+        np.zeros_like(residual),
+        scales=[0, 3, 6],
+        max_iter_per_cycle_updated=1,
+        _patch_budget=PATCH_BUDGET,
+    )
+    assert PATCH_BUDGET == 4 * 1024**2
+    assert ("_response_patches" in result) == fits
+    if fits:
+        assert result["_response_patches"].nbytes == 42 * size**2 * 8
+
+
+@pytest.mark.parametrize("nterms", [2, 3, 4])
+def test_old_taylor_pair_cache_is_reused_only_if_compatible(nterms):
+    """The old and compact layouts coincide for two terms, but not three or four."""
+    import xarray as xr
+
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.static_setup import (
+        cached_basis,
+        save_plane,
+    )
+
+    ns = 2
+    h = np.zeros((ns, nterms, nterms))
+    old_count = 3 * nterms * (nterms + 1) // 2
+    result = dict(
+        hessian=h,
+        inverse_hessian=h,
+        hessian_condition_number=np.zeros(ns),
+        _response_patches=np.zeros((old_count, 1)),
+    )
+    dataset = xr.Dataset()
+    save_plane(dataset, "same-psf", result, 0, 0, 1, 1)
+    assert cached_basis(dataset, "same-psf") == (nterms == 2)
 
 
 def test_static_setup_rebuilds_after_psf_or_scale_change():

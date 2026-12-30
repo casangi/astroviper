@@ -27,6 +27,14 @@ def cached_basis(dataset, key):
     if not all(name in dataset for name in MATRICES):
         return False
     meta = dataset[MATRICES[0]].attrs
+    if PATCHES in dataset:
+        # A legacy Taylor-pair bank is already compatible for one or two
+        # terms. For higher orders rebuild it before passing it to C++.
+        ns = dataset.sizes["mt_scale"]
+        if dataset.sizes["mt_pair"] != (2 * dataset.sizes["mt_row"] - 1) * (
+            ns * (ns + 1) // 2
+        ):
+            return False
     return meta.get("setup_key") == key and meta.get("has_patches") == (
         PATCHES in dataset
     )

@@ -66,7 +66,8 @@ terms of one image are solved together. All results have the same form.
 
 - MFS and MVC keep the per-scale Taylor Hessians, inverses and condition
   numbers per time/polarization in the append's `static_xds`. The cropped
-  scale-pair/Taylor-pair PSF responses avoid repeated inverse FFTs. They
+  PSF responses have one patch per Taylor order `t+q` and unordered spatial
+  scale pair: different Taylor pairs of the same order share an inverse FFT. They
   are kept only up to 4 MiB across all planes; above that, reuse only the
   matrices. Full-image spectra, masks, residuals and search state stay local
   to a single update.
