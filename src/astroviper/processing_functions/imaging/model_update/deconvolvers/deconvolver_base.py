@@ -111,6 +111,7 @@ class DeconvolverPixels(Deconvolver):
         processing_function_threads=1,
         mask_cube=None,
         *,
+        static_xds=None,
         kernels: str | dict | None = None,
         input_checked=False,
     ):
@@ -171,6 +172,7 @@ class DeconvolverTaylorTerms(Deconvolver):
         *,
         kernels: str | dict | None = None,
         input_checked=False,
+        static_xds=None,
     ):
         """Run one model update: clean the residual Taylor terms into the model.
 

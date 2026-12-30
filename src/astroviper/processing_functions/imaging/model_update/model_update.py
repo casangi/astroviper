@@ -272,8 +272,8 @@ def model_update_continuum_single_field(
         unchanged.
 
     static_xds : xarray.Dataset or None, optional
-        Internal ASP basis for the Taylor-zero PSF. An empty dataset is filled
-        on first use; None recomputes without retaining fitted widths or spectra.
+        Internal ASP or MT-MFS setup for the effective continuum PSF. An empty
+        dataset is filled on first use; None recomputes without retaining setup.
 
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
@@ -416,15 +416,22 @@ def model_update_continuum_single_field(
     residual_name = data_group_in["sky"]
 
     if DECONVOLVERS[deconvolver].model_basis == "taylor_terms":
+        controls = {
+            **deconvolve_params,
+            "scales": product_diagnostics["effective_scales"],
+        }
+        if static_xds is not None and hessian_cache is not None:
+            controls["_validated_setup_key"] = hessian_cache.get("key")
         return DECONVOLVERS[deconvolver].deconvolve(
             img_xds,
-            {**deconvolve_params, "scales": product_diagnostics["effective_scales"]},
+            controls,
             residual_name,
             data_group_in["point_spread_function"],
             max_sidelobe_name,
             image_data_group_in_name,
             image_data_group_out_name,
             processing_function_threads,
+            **({"static_xds": static_xds} if static_xds is not None else {}),
             input_checked=True,
             kernels=kernels,
         )

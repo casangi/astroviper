@@ -128,7 +128,9 @@ def simulated(tmp_path_factory):
     return simulate_input(tmp_path_factory.mktemp("continuum_asp"))
 
 
-def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=None):
+def run_continuum_asp(
+    simulated, directory, continuum_mode, options, clean_mask=None, *, deconvolver="asp"
+):
     """Image a copy of the simulated processing set with continuum Asp
     (``clean_mask``: the path of an explicit clean mask, or ``None``)."""
     source_store, _ = simulated
@@ -154,7 +156,7 @@ def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=
                 "polarization_coords": ["I", "V"],
                 "time_coords": [0],
                 "fft_padding": 1.2,
-                "n_taylor_terms": 1,
+                "n_taylor_terms": 2 if deconvolver == "mtmfs" else 1,
                 "reference_frequency": reference_frequency,
             },
             imaging_weights_params={
@@ -175,7 +177,7 @@ def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=
                 **options,
             },
             gridder="anti_alias",
-            deconvolver="asp",
+            deconvolver=deconvolver,
             clean_mask=clean_mask,
             continuum_mode=continuum_mode,
             instrument_polarization_basis="circular",
@@ -371,32 +373,39 @@ def _worker_append(input_data, input_params, step, input_checked=False):
     from astroviper.processing_functions.imaging.model_update.deconvolvers.aspclean.static_setup import (
         ASP_SETUP_VARIABLES,
     )
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.static_setup import (
+        SETUP_VARIABLES,
+    )
 
+    algorithm = input_params["deconvolver"]
+    names = ASP_SETUP_VARIABLES if algorithm == "asp" else SETUP_VARIABLES
+    marker = names[0]
     carrier = input_params.get("static_xds")
     generation = None
-    if carrier is not None and "ASP_PSF_WIDTH" in carrier:
-        generation = carrier.ASP_PSF_WIDTH.attrs.get("test_generation", 0)
-        for key in ASP_SETUP_VARIABLES:
+    if carrier is not None and marker in carrier:
+        generation = carrier[marker].attrs.get("test_generation", 0)
+        for key in names:
             carrier[key].data.flags.writeable = False
         if step == 2:
-            input_params["static_xds"] = carrier.drop_vars("ASP_SCALE_SPECTRUM_X")
+            input_params["static_xds"] = carrier.drop_vars(names[-1])
 
     result = continuum_cycle_append_node(
         input_data, input_params, input_checked=input_checked
     )
-    delta = result.get("asp_setup_update")
+    delta = result.get(f"{algorithm}_setup_update")
     if delta is not None:
-        assert set(delta.data_vars) == set(ASP_SETUP_VARIABLES)
-        delta.ASP_PSF_WIDTH.attrs["test_generation"] = step
-    if step == 0:
+        assert set(delta.data_vars) == set(names)
+        delta[marker].attrs["test_generation"] = step
+    if step == 0 and algorithm == "asp":
         assert result["static_xds"].sizes["asp_frequency"] == 1
         assert (result["static_xds"].ASP_SCALE_COUNT > 0).all()
     return result, (os.getpid(), generation, delta is not None)
 
 
 @pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
-def test_asp_setup_moves_between_workers(
-    tmp_path, simulated, monkeypatch, continuum_mode
+@pytest.mark.parametrize("deconvolver", ["asp", "mtmfs"])
+def test_static_setup_moves_between_workers(
+    tmp_path, simulated, monkeypatch, continuum_mode, deconvolver
 ):
     """Alternate append workers; compare rebuild and reuse to uncached imaging."""
     import astroviper.node_tasks.imaging as nodes
@@ -422,7 +431,11 @@ def test_asp_setup_moves_between_workers(
 
         monkeypatch.setattr(nodes, "continuum_cycle_append_node", routed)
         cached, image = run_continuum_asp(
-            simulated, tmp_path / "cached", continuum_mode, options
+            simulated,
+            tmp_path / "cached",
+            continuum_mode,
+            options,
+            deconvolver=deconvolver,
         )
 
     assert len(history) >= 4
@@ -436,22 +449,30 @@ def test_asp_setup_moves_between_workers(
 
     def recompute(input_data, input_params, **kwargs):
         result = original(
-            input_data, dict(input_params, persist_asp_setup=False), **kwargs
+            input_data,
+            {**input_params, f"persist_{deconvolver}_setup": False},
+            **kwargs,
         )
-        assert "asp_setup_update" not in result
-        assert "ASP_PSF_WIDTH" not in result.get("static_xds", {})
+        assert f"{deconvolver}_setup_update" not in result
+        assert not any(
+            k.startswith(("MTMFS_", "ASP_")) for k in result.get("static_xds", {})
+        )
         return result
 
     monkeypatch.setattr(nodes, "continuum_cycle_append_node", recompute)
     uncached, reference = run_continuum_asp(
-        simulated, tmp_path / "uncached", continuum_mode, options
+        simulated,
+        tmp_path / "uncached",
+        continuum_mode,
+        options,
+        deconvolver=deconvolver,
     )
     assert (
         cached["cycle_control_state"]["total_iter_done"]
         == uncached["cycle_control_state"]["total_iter_done"]
     )
     assert set(image.data_vars) == set(reference.data_vars)
-    assert not any(key.startswith("ASP_") for key in image.data_vars)
+    assert not any(key.startswith(("ASP_", "MTMFS_")) for key in image.data_vars)
     for key in image.data_vars:
         np.testing.assert_array_equal(
             image[key].values, reference[key].values, err_msg=key

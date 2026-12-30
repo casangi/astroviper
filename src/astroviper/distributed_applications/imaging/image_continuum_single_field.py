@@ -3069,8 +3069,8 @@ def image_continuum_single_field(
             to ``image_store``.
         ``static_xds``
             Dataset containing reusable PSF, primary-beam, and beam-fit state.
-            After an ASP model update it also carries the Taylor-zero scale
-            basis; these internal variables are not written to the output image.
+            After an ASP or MT-MFS update it also carries the deconvolver's
+            static scale setup; these variables are not written to the image.
         ``model_xds`` and ``model_uv_xds``
             Accumulated image-domain model and, for MFS, its Fourier-domain
             prediction state. ``model_uv_xds`` is ``None`` for MVC.
@@ -3779,6 +3779,15 @@ def image_continuum_single_field(
                 # worker. Replace just its ASP basis, retaining the large PSF/PB.
                 static_xds = static_xds.assign(
                     cycle_return_dict.pop("asp_setup_update").data_vars
+                )
+
+            elif "mtmfs_setup_update" in cycle_return_dict:
+                from astroviper.processing_functions.imaging.imager_continuum_base import (
+                    replace_mtmfs_setup,
+                )
+
+                static_xds = replace_mtmfs_setup(
+                    static_xds, cycle_return_dict.pop("mtmfs_setup_update")
                 )
 
             model_xds, model_uv_xds, cycle_acceleration_state_xds = (

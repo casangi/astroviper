@@ -16,6 +16,65 @@ from astroviper.processing_functions.imaging.model_update.continuum_residual_sta
 from astroviper.utils.param_docs import shares_param_docs
 
 
+def deconvolver_setup(carrier, algorithm):
+    """Borrow only the selected deconvolver's basis; snapshot its completion marker."""
+    if algorithm == "asp":
+        from astroviper.processing_functions.imaging.model_update.deconvolvers.aspclean.static_setup import (
+            continuum_scale_setup,
+        )
+
+        setup = continuum_scale_setup(carrier)
+        counts = (
+            setup.ASP_SCALE_COUNT.data.copy() if "ASP_SCALE_COUNT" in setup else None
+        )
+        return setup, (setup.get("ASP_PSF_WIDTH"), counts)
+    import xarray as xr
+
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.static_setup import (
+        MATRICES,
+        SETUP_VARIABLES,
+    )
+
+    setup = xr.Dataset(
+        {k: carrier[k].variable for k in SETUP_VARIABLES if k in carrier}
+    )
+    return setup, setup.get(MATRICES[0])
+
+
+def rebuilt_setup(setup, previous, algorithm):
+    """Return the small replacement only on build, never on cache hit or stop."""
+    if algorithm == "asp":
+        import numpy as np
+
+        width, counts = previous
+        if (
+            "ASP_PSF_WIDTH" in setup
+            and "ASP_SCALE_COUNT" in setup
+            and (
+                width is None
+                or width.data is not setup.ASP_PSF_WIDTH.data
+                or not np.array_equal(counts, setup.ASP_SCALE_COUNT.data)
+            )
+        ):
+            return setup.rename_dims({"frequency": "asp_frequency"})
+    elif "MTMFS_HESSIAN" in setup and (
+        previous is None or previous.data is not setup.MTMFS_HESSIAN.data
+    ):
+        return setup
+    return None
+
+
+def replace_mtmfs_setup(carrier, replacement):
+    """Drop the entire old group: a new scale selection can outgrow the patch budget."""
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.static_setup import (
+        SETUP_VARIABLES,
+    )
+
+    return carrier.drop_vars(SETUP_VARIABLES, errors="ignore").assign(
+        replacement.data_vars
+    )
+
+
 class ImagerContinuum(Imager):
     """Base class of the continuum imagers, not registered.
 

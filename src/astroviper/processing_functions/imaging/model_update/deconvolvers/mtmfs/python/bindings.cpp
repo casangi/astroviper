@@ -108,7 +108,7 @@ py::dict clean_impl(py::array residual, py::array psf, py::array model, py::obje
                     const std::vector<float>& scales, float small_scale_bias, int max_iter_per_cycle_updated, double gain,
                     double threshold_per_cycle, double mask_threshold, int max_iter_divergence,
                     double divergence_rms_factor, double divergence_peak_factor,
-                    bool record_iteration_history, int processing_function_threads) {
+                    bool record_iteration_history, int processing_function_threads, py::object cached, std::size_t patch_budget) {
     int nterms, ny, nx;
     stack_dims(residual, "residual", nterms, ny, nx);
     const std::vector<py::ssize_t> stack = {nterms, ny, nx};
@@ -150,6 +150,32 @@ py::dict clean_impl(py::array residual, py::array psf, py::array model, py::obje
     divergence.max_iter_divergence = max_iter_divergence;
     divergence.rms_factor = divergence_rms_factor;
     divergence.peak_factor = static_cast<T>(divergence_peak_factor);
+    mtmfs::StaticSetup<T> setup;
+    setup.budget = patch_budget;
+    if (!cached.is_none()) {
+        auto arrays = cached.cast<py::tuple>();
+        if (arrays.size() != 4) throw py::value_error("incomplete MT-MFS setup");
+        const auto ns = static_cast<py::ssize_t>(mtmfs::effective_scales(scales, nx, ny).size());
+        auto borrow = [&](int i, auto sample, const std::vector<py::ssize_t>& shape) {
+            using V = decltype(sample);
+            if (!py::isinstance<py::array>(arrays[i])) throw py::type_error("expected an MT-MFS setup array");
+            auto a = py::reinterpret_borrow<py::array>(arrays[i]);
+            auto info = check_array<V>(a, "MT-MFS setup", shape, false);
+            if (reinterpret_cast<std::uintptr_t>(info.ptr) % alignof(V) || overlaps(ri, info) || overlaps(mi, info))
+                throw py::value_error("unaligned or overlapping MT-MFS setup");
+            return static_cast<const V*>(info.ptr);
+        };
+        setup.hessian = borrow(0, double{}, {ns, nterms, nterms});
+        setup.inverse = borrow(1, double{}, {ns, nterms, nterms});
+        setup.condition = borrow(2, double{}, {ns});
+        if (!arrays[3].is_none()) {
+            auto patches = py::cast<py::array>(arrays[3]);
+            if (patches.ndim() != 2) throw py::value_error("expected 2-D MT-MFS patch bank");
+            setup.patches = borrow(3, T{}, {patches.shape(0), patches.shape(1)});
+            setup.patch_count = patches.shape(0);
+            setup.patch_area = patches.shape(1);
+        }
+    }
     mtmfs::CleanResult<T> result;
     {
         py::gil_scoped_release release;
@@ -157,11 +183,19 @@ py::dict clean_impl(py::array residual, py::array psf, py::array model, py::obje
                                  max_iter_per_cycle_updated, static_cast<T>(gain), static_cast<T>(threshold_per_cycle),
                                  static_cast<T>(mask_threshold), divergence,
                                  ri.strides[0] / static_cast<py::ssize_t>(sizeof(T)), record_iteration_history,
-                                 processing_function_threads);
+                                 processing_function_threads, setup);
     }
 
     const int nscales = static_cast<int>(result.scales.size());
     py::dict out;
+    if (!result.response_patches.empty()) {
+        const auto n = static_cast<py::ssize_t>(result.response_patches.size());
+        const auto area = static_cast<py::ssize_t>(result.response_patches.front().size());
+        py::array_t<T> patches({n, area});
+        for (py::ssize_t i = 0; i < n; ++i)
+            std::copy_n(result.response_patches[i].data(), area, patches.mutable_data(i, 0));
+        out["_response_patches"] = patches;
+    }
     out["iterations_performed"] = result.iterations;
     out["peak_residual"] = result.peak_residual;
     out["model_flux"] = result.model_flux;
@@ -192,17 +226,17 @@ static py::dict clean_dispatch(py::array residual, py::array psf, py::array mode
                                double gain, double threshold_per_cycle, double mask_threshold,
                                int max_iter_divergence, double divergence_rms_factor,
                                double divergence_peak_factor, bool record_iteration_history,
-                               int processing_function_threads) {
+                               int processing_function_threads, py::object cached, std::size_t patch_budget) {
     if (residual.dtype().equal(py::dtype::of<float>()))
         return clean_impl<float>(residual, psf, model, mask, scales, small_scale_bias, max_iter_per_cycle_updated, gain,
                                  threshold_per_cycle, mask_threshold, max_iter_divergence,
                                  divergence_rms_factor, divergence_peak_factor, record_iteration_history,
-                                 processing_function_threads);
+                                 processing_function_threads, cached, patch_budget);
     if (residual.dtype().equal(py::dtype::of<double>()))
         return clean_impl<double>(residual, psf, model, mask, scales, small_scale_bias, max_iter_per_cycle_updated, gain,
                                   threshold_per_cycle, mask_threshold, max_iter_divergence,
                                   divergence_rms_factor, divergence_peak_factor, record_iteration_history,
-                                  processing_function_threads);
+                                  processing_function_threads, cached, patch_budget);
     throw std::runtime_error(astroviper::dtype_error(residual, "residual", "float32 or float64"));
 }
 
@@ -310,7 +344,8 @@ PYBIND11_MODULE(_mtmfs_ext, m) {
           py::arg("mask_threshold") = 0.9,
           py::arg("max_iter_divergence") = -1, py::arg("divergence_rms_factor") = 1.0,
           py::arg("divergence_peak_factor") = 1.0, py::arg("record_iteration_history") = false,
-          py::arg("processing_function_threads") = 1);
+          py::arg("processing_function_threads") = 1, py::arg("_static_setup") = py::none(),
+          py::arg("_patch_budget") = 0);
 
     m.def("hessian", &hessian_dispatch,
           "Taylor Hessians and inverses for a (2*nterms-1, ny, nx) PSF stack, with 1 <= nterms <= 4. Returns a dict "

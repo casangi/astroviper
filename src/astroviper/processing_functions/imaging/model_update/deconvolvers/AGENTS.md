@@ -64,6 +64,17 @@ terms of one image are solved together. All results have the same form.
 
 ## MT-MFS
 
+- MFS and MVC keep the per-scale Taylor Hessians, inverses and condition
+  numbers per time/polarization in the append's `static_xds`. The cropped
+  scale-pair/Taylor-pair PSF responses avoid repeated inverse FFTs. They
+  are kept only up to 4 MiB across all planes; above that, reuse only the
+  matrices. Full-image spectra, masks, residuals and search state stay local
+  to a single update.
+- Pass an empty dataset to build, or `None` to recompute without persistence.
+  Removing any retained variable or changing the validated PSF/scale key
+  invalidates the group. Only rebuilt variables travel back to the driver.
+  MT-MFS is a continuum deconvolver; the cube does not use this setup.
+
 - The spatial planes of the residual must be contiguous. The stride between
   Taylor terms can be larger than one plane, so that one polarization can be a
   view of the image.

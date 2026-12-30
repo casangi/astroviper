@@ -3350,7 +3350,7 @@ def continuum_cycle_append_node(
 
     Restoration-only products and unchanged static state return only in cycle
     one. Later cycle graphs receive only the static quantities used by imaging.
-    If ASP rebuilds its basis in a later cycle, the append returns just those
+    If ASP or MT-MFS rebuilds its basis in a later cycle, the append returns just those
     setup variables for the driver to pass to the next append.
     Finalization/restoration runs once after refreshed-residual stopping.
 
@@ -3405,6 +3405,7 @@ def continuum_cycle_append_node(
 
     import time
 
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
     from astroviper.utils.io.continuum_cache import single_leaf_cache_mapping
 
     input_data = _unwrap_continuum_reduce_result(
@@ -3433,8 +3434,6 @@ def continuum_cycle_append_node(
     restoration_xds = None
     if is_first_cycle:
         try:
-            from astroviper.processing_functions.imaging.imager_registry import IMAGERS
-
             imager = IMAGERS[_continuum_imager_name(input_params)]
         except ValueError:
             # _prepare_continuum_image refuses a name that is no continuum imager.
@@ -3460,8 +3459,6 @@ def continuum_cycle_append_node(
     T_auto_mask = 0.0
     if input_params.get("auto_mask_params") is not None:
         import numpy as np
-
-        from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
         imager = IMAGERS[_continuum_imager_name(input_params)]
         start = time.time()
@@ -3530,47 +3527,33 @@ def continuum_cycle_append_node(
         T_cycle_acceleration = time.time() - start
 
     # Run the model update.
-    asp_setup = None
-    if input_params.get("deconvolver") == "asp" and input_params.get(
-        "persist_asp_setup", True
+    algorithm = input_params.get("deconvolver")
+    setup = None
+    if algorithm in ("asp", "mtmfs") and input_params.get(
+        f"persist_{algorithm}_setup", True
     ):
-        from astroviper.processing_functions.imaging.model_update.deconvolvers.aspclean.static_setup import (
-            continuum_scale_setup,
+        from astroviper.processing_functions.imaging.imager_continuum_base import (
+            deconvolver_setup,
+            rebuilt_setup,
         )
 
-        asp_setup = continuum_scale_setup(static_xds)
-        prior_width = asp_setup.get("ASP_PSF_WIDTH")
-        prior_counts = (
-            asp_setup.ASP_SCALE_COUNT.data.copy()
-            if "ASP_SCALE_COUNT" in asp_setup
-            else None
-        )
+        setup, previous = deconvolver_setup(static_xds, algorithm)
     return_dict = model_update_continuum_single_field(
         input_data,
         model_update_input_params,
-        **({"static_xds": asp_setup} if asp_setup is not None else {}),
+        **({"static_xds": setup} if setup is not None else {}),
         input_checked=True,
     )
 
     # A worker cannot mutate the driver's state. Return a small replacement
     # only when the model update actually built a basis (not on a stop or hit).
-    if (
-        asp_setup is not None
-        and "ASP_PSF_WIDTH" in asp_setup
-        and "ASP_SCALE_COUNT" in asp_setup
-    ):
-        import numpy as np
-
-        if (
-            prior_width is None
-            or asp_setup.ASP_PSF_WIDTH.data is not prior_width.data
-            or not np.array_equal(prior_counts, asp_setup.ASP_SCALE_COUNT.data)
-        ):
-            replacement = asp_setup.rename_dims({"frequency": "asp_frequency"})
+    if setup is not None:
+        replacement = rebuilt_setup(setup, previous, algorithm)
+        if replacement is not None:
             if is_first_cycle:
                 static_xds = static_xds.assign(replacement.data_vars)
             else:
-                return_dict["asp_setup_update"] = replacement
+                return_dict[f"{algorithm}_setup_update"] = replacement
 
     # The model, or with cycle acceleration the step to add to the previous one.
     model_update_xds = return_dict["image"]
