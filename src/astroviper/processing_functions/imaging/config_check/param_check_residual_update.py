@@ -8,7 +8,6 @@ from astroviper.processing_functions.imaging.config_check.common import (
     makes_channel_images,
     require_boolean,
     require_mapping,
-    uses_relative_error,
 )
 from astroviper.processing_functions.imaging.config_check.predicates import (
     check_briggs_robust,
@@ -420,12 +419,11 @@ def check_residual_update(config, *, mode, require_complete=False):
     if weighting not in ("natural", "uniform", "briggs", "briggs_abs"):
         raise ValueError("weighting must be natural, uniform, briggs, or briggs_abs.")
 
-    if "spectral_weighting" in weights and (
-        not uses_relative_error(weights)
-        or weighting not in ("natural", "briggs", "uniform")
-    ):
+    spectral_weighting = weights.get("spectral_weighting", False)
+    require_boolean("spectral_weighting", spectral_weighting)
+    if spectral_weighting and weighting not in ("natural", "briggs", "uniform"):
         raise ValueError(
-            "spectral_weighting supports 'relative_error' with natural, Briggs, or uniform weighting."
+            "spectral_weighting requires natural, Briggs, or uniform weighting."
         )
 
     # --- Weight-density scope ---

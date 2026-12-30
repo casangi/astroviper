@@ -16,12 +16,11 @@ from astroviper.processing_functions.imaging.relative_error_weighting import (
 @pytest.mark.parametrize(
     "mode,weights",
     [
-        (CUBE_SINGLE_FIELD, {"spectral_weighting": "relative_error"}),
+        (CUBE_SINGLE_FIELD, {"spectral_weighting": True}),
         (
             CONTINUUM_SINGLE_FIELD,
-            {"weighting": "briggs_abs", "spectral_weighting": "relative_error"},
+            {"weighting": "briggs_abs", "spectral_weighting": True},
         ),
-        (CONTINUUM_SINGLE_FIELD, {"spectral_weighting": "unknown"}),
         (CONTINUUM_SINGLE_FIELD, {"spectral_groups": {"a": "low"}}),
     ],
 )
@@ -38,10 +37,21 @@ def test_global_power_uses_raw_weights_and_paired_flags():
     assert visibility_power_sums(vis, raw, flags, imaging) == (4, 11, 111, 2.5)
 
 
-@pytest.mark.parametrize("name", ["relative_error", "relative_error_channel"])
+@pytest.mark.parametrize(
+    "value", ["relative_error", "relative_error_channel", 1, 0, None]
+)
+def test_spectral_weighting_requires_boolean(value):
+    with pytest.raises(TypeError, match="spectral_weighting"):
+        check_residual_update(
+            {"imaging_weights_params": {"spectral_weighting": value}},
+            mode=CONTINUUM_SINGLE_FIELD,
+        )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
 @pytest.mark.parametrize("method", ["natural", "briggs", "uniform"])
-def test_channel_relative_error_supports_both_continuum_scopes(method, name):
-    weights = {"weighting": method, "spectral_weighting": name}
+def test_channel_relative_error_supports_both_continuum_scopes(method, enabled):
+    weights = {"weighting": method, "spectral_weighting": enabled}
     if method == "briggs":
         weights["robust"] = 0
     check_residual_update(

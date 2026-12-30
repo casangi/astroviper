@@ -806,9 +806,6 @@ def prepare_continuum_imaging_weights_global(
     import xarray as xr
     from graphviper.graph_tools import generate_dask_workflow, map, reduce
 
-    from astroviper.processing_functions.imaging.config_check.common import (
-        uses_relative_error,
-    )
     from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.briggs_weighting import (
         calculate_briggs_params,
     )
@@ -970,7 +967,7 @@ def prepare_continuum_imaging_weights_global(
 
     global_weight_density_xds["BRIGGS_FACTORS"] = global_briggs_factors_da
 
-    if uses_relative_error(weight_params):
+    if weight_params.get("spectral_weighting", False):
         return {
             "global_weighting_xds": global_weight_density_xds,
             "weight_cache_mapping": None,
@@ -2265,7 +2262,7 @@ def image_continuum_single_field(
     weights use no density, so the scope does not change them.
 
     For an unresolved source with two independent parallel hands and calibrated
-    inverse-variance weights, set ``spectral_weighting="relative_error"`` inside
+    inverse-variance weights, set ``spectral_weighting=True`` inside
     ``imaging_weights_params`` for one factor per output channel with natural,
     Briggs, or uniform weighting. Local weighting assigns one output channel
     to each initial gridding task. Global Briggs and uniform weighting first prepare the UV density
@@ -2277,8 +2274,7 @@ def image_continuum_single_field(
     The factor is the inverse of total imaging weight times corrected power,
     with a three-sigma floor on power. Channel factors use no median or
     cross-channel clipping. The returned diagnostics are keyed by frequency in Hz.
-    Subsequent cycles reuse the scaled imaging weights. The earlier spelling
-    ``"relative_error_channel"`` selects the same calculation.
+    Subsequent cycles reuse the scaled imaging weights. The default is ``False``.
 
     When ``deconvolver="mtmfs"``, ``cycle_control_params`` also accepts
     ``scales``, ``small_scale_bias``, and ``mask_threshold``. These names are
@@ -3215,7 +3211,6 @@ def image_continuum_single_field(
     from astroviper.processing_functions.imaging.config_check.common import (
         CONTINUUM_SINGLE_FIELD,
         imaging_weighting_scope,
-        uses_relative_error,
     )
 
     weighting = imaging_weights_params.get("weighting", "natural")
@@ -3289,14 +3284,14 @@ def image_continuum_single_field(
     # Determine the mapping parallelism. Continuum imaging maps only over
     # frequency, matching the cube driver's public dictionary interface.
     start = time.time()
-    relative_error = uses_relative_error(imaging_weights_params)
+    relative_error = imaging_weights_params.get("spectral_weighting", False)
     if relative_error and len(correlation_coords) != 2:
-        raise ValueError("relative_error requires two parallel hands.")
+        raise ValueError("spectral_weighting requires two parallel hands.")
     requested_chunks = (n_mapping_parallelism or {}).get("frequency")
     if relative_error and weighting_scope == "local":
         channel_count = img_xds.sizes["frequency"]
         if requested_chunks not in (None, channel_count):
-            raise ValueError("relative_error requires one output channel per task.")
+            raise ValueError("spectral_weighting requires one output channel per task.")
         requested_chunks = channel_count
     n_frequency_chunks = int(
         calculate_number_of_chunks_for_continuum_imaging(

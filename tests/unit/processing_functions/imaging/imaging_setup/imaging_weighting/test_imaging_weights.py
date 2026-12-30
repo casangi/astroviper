@@ -378,7 +378,7 @@ class TestCalculateImagingWeightsNatural(unittest.TestCase):
             None,
             imaging_weights_params={
                 "weighting": "natural",
-                "spectral_weighting": "relative_error",
+                "spectral_weighting": True,
             },
             input_checked=True,
         )

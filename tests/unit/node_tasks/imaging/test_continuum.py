@@ -1123,7 +1123,7 @@ def test_weight_density_node_returns_valid_reducer_leaf(monkeypatch, spectral):
     params = _weight_node_params()
     if spectral:
         params["imaging_weights_params"].update(
-            weighting_scope="global", spectral_weighting="relative_error"
+            weighting_scope="global", spectral_weighting=True
         )
     params.update(
         input_data=None,

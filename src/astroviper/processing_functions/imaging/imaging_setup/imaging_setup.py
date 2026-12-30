@@ -533,9 +533,6 @@ def prepare_continuum_setup(
 
     # Prepare fresh spatial weights before applying any channel factor.
     if not weights_available:
-        from astroviper.processing_functions.imaging.config_check.common import (
-            uses_relative_error,
-        )
         from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
             calculate_imaging_weights,
             degrid_imaging_weights_continuum,
@@ -569,7 +566,7 @@ def prepare_continuum_setup(
                 **weight_args,
             )
 
-        if uses_relative_error(imaging_weights_params):
+        if imaging_weights_params.get("spectral_weighting", False):
             from astroviper.processing_functions.imaging.relative_error_weighting import (
                 apply_output_channel_weights,
             )

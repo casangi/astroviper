@@ -121,14 +121,6 @@ def require_boolean(name, value):
         raise TypeError(f"{name} must be a bool.")
 
 
-def uses_relative_error(weights):
-    """Select per-channel SED weighting, accepting the original channel spelling."""
-    return weights.get("spectral_weighting") in (
-        "relative_error",
-        "relative_error_channel",
-    )
-
-
 def imaging_weighting_scope(params):
     """Resolve the execution scope without modifying the supplied configuration.
 
