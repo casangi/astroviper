@@ -366,6 +366,20 @@ def check_model_update(config, *, mode, require_complete=False):
     ):
         if name in controls:
             require_finite_real(name, controls[name], scalar=True)
+    window_mode = controls.get("autocorr_window_mode", "libra")
+    if not isinstance(window_mode, str) or window_mode not in (
+        "libra",
+        "initial_half_height",
+    ):
+        raise ValueError(
+            f"autocorr_window_mode must be 'libra' or 'initial_half_height', got {window_mode!r}."
+        )
+    if window_mode == "initial_half_height" and (
+        controls.get("autoxmask", 0) or controls.get("autoymask", 0)
+    ):
+        raise ValueError(
+            "autocorr_window_mode='initial_half_height' requires zero autoxmask and autoymask."
+        )
     if "autocorr_refresh_steps" in controls:
         require_integer("autocorr_refresh_steps", controls["autocorr_refresh_steps"])
     for name in ("autoxmask", "autoymask"):

@@ -362,9 +362,17 @@ def test_continuum_asp_with_an_explicit_clean_mask(
     assert residual[gaussian_box].max() > 10 * np.abs(residual[mask]).max()
 
 
-@pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
+@pytest.mark.parametrize(
+    "continuum_mode,window",
+    [
+        ("mfs", {"autoxmask": 6, "autoymask": 6}),
+        ("mvc", {"autoxmask": 6, "autoymask": 6}),
+        ("mfs", {"autocorr_window_mode": "initial_half_height"}),
+    ],
+    ids=["mfs-manual", "mvc-manual", "mfs-half-height"],
+)
 def test_autocorr_continuum_recovers_compact_and_extended_flux(
-    tmp_path, simulated, continuum_mode
+    tmp_path, simulated, continuum_mode, window
 ):
     """Exercise the public continuum application and the model updates across cycles."""
     result, image = run_continuum_clean(
@@ -375,8 +383,7 @@ def test_autocorr_continuum_recovers_compact_and_extended_flux(
             # The cleaner completes each block before the controller tests the peak.
             max_iter_per_cycle=10,
             max_cycles=60,
-            autoxmask=6,
-            autoymask=6,
+            **window,
             max_iter=600,
             autothreshold=0.1,
             automaxiter=32,

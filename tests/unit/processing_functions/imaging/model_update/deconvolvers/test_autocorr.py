@@ -75,6 +75,8 @@ def test_masks_limits_and_broadcast_psf():
         ("autocorr_refresh_steps", -1),
         ("autoxmask", -1),
         ("autocorr_point_run", 0),
+        ("autocorr_window_mode", "half"),
+        ("autocorr_window_mode", None),
     ],
 )
 def test_invalid_controls_leave_images_unchanged(name, value):
@@ -215,6 +217,7 @@ def test_reference_defaults_and_forced_hogbom(monkeypatch):
         autoxmask=0,
         autoymask=0,
         autocorr_refresh_steps=10,
+        autocorr_window_mode="libra",
     )
 
     def no_correlations(*args, **kwargs):
@@ -283,6 +286,142 @@ def test_manual_and_automatic_central_window():
     assert _window(rr, rr.shape, (0, 0)) == (6, 10)
     assert _window(rr, rr.shape, (0, 7)) == (0, 7)
     assert _window(np.ones((3, 5)), (3, 5), (0, 0)) == (0, 0)
+
+
+@pytest.mark.parametrize("shape", [(81, 91), (80, 90), (1, 91)])
+def test_initial_half_height_measures_gaussian_over_pedestal(shape):
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.autocorr import (
+        _initial_half_height_radius,
+    )
+
+    y, x = np.indices(shape) - (np.array(shape) // 2)[:, None, None]
+    acf = 0.7 + np.exp(-0.5 * ((y / 2) ** 2 + (x / 4) ** 2))
+    # Two detached peaks exceed half height but must not enlarge the box.
+    for dx in (-24, 24):
+        acf += 0.8 * np.exp(-0.5 * (y**2 + (x - dx) ** 2))
+    expected = (min(2, (shape[0] - 1) // 2), 4)
+    assert _initial_half_height_radius(acf) == expected
+    assert _initial_half_height_radius(acf.T) == expected[::-1]
+    assert _initial_half_height_radius(np.ones(shape)) == (0, 0)
+
+
+def test_initial_half_height_trims_secondary_maximum_in_corner():
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.autocorr import (
+        _initial_half_height_radius,
+    )
+
+    y, x = np.ogrid[-12:13, -16:17]
+    acf = np.exp(-0.5 * ((y / 2) ** 2 + (x / 3) ** 2))
+    assert _initial_half_height_radius(acf) == (2, 3)
+    acf[14, 19] = acf[10, 13] = 0.92
+    assert _initial_half_height_radius(acf) == (1, 2)
+
+
+def test_manual_widths_conflict_with_initial_half_height():
+    dirty = np.ones((1, 1, 1, 5, 7))
+    model = np.zeros_like(dirty)
+    with pytest.raises(ValueError, match="initial_half_height.*autoxmask"):
+        clean(
+            dirty,
+            dirty.copy(),
+            model,
+            {"autocorr_window_mode": "initial_half_height", "autoxmask": 1},
+        )
+    assert np.all(dirty == 1)
+    assert not model.any()
+
+
+def test_initial_half_height_checkpoint_is_per_plane_and_per_model(
+    tmp_path, monkeypatch
+):
+    import xarray as xr
+
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import (
+        autocorr,
+    )
+    from astroviper.utils.io.autocorr_checkpoint import model_update_checkpoint
+
+    y, x = np.ogrid[-12:13, -16:17]
+    narrow = np.zeros((25, 33))
+    narrow[12, 16] = 1
+    broad = np.exp(-0.5 * ((y / 1.5) ** 2 + (x / 2.5) ** 2))
+    dirty = np.stack([narrow, broad])[None, :, None]
+    beam = np.zeros_like(dirty)
+    beam[..., 12, 16] = 1
+    model = np.zeros_like(dirty)
+    params = {
+        **ACTIVE,
+        "autoxmask": 0,
+        "autoymask": 0,
+        "autocorr_window_mode": "initial_half_height",
+        "max_iter": 1,
+    }
+    original = autocorr._initial_half_height_radius
+    measured = []
+
+    def measure(acf):
+        measured.append(original(acf))
+        return measured[-1]
+
+    monkeypatch.setattr(autocorr, "_initial_half_height_radius", measure)
+    store = tmp_path / "image.img.zarr"
+    for cycle in (0, 1, 2):
+        image = xr.Dataset(coords={"frequency": [1.0, 2.0]})
+        with model_update_checkpoint(
+            True, store, image, "cube", fresh_model=cycle == 2
+        ):
+            state = image.encoding.setdefault("_correlation_state", {})
+            residual = dirty.copy() if cycle == 0 else dirty[:, ::-1].copy()
+            clean(
+                residual,
+                beam,
+                model,
+                {**params, "_correlation_state": state},
+                input_checked=True,
+            )
+            radii = [state[(0, f, 0)]["initial_radius"] for f in range(2)]
+        # The Gaussian ACF has widths sqrt(2) times the input widths.
+        expected = [(0, 0), (2, 4)]
+        assert radii == (expected if cycle < 2 else expected[::-1])
+        assert measured == (expected if cycle < 2 else expected + expected[::-1])
+
+    # A fresh model below threshold still supersedes the previous checkpoint.
+    for fresh in (True, False):
+        with model_update_checkpoint(True, store, image, "cube", fresh_model=fresh):
+            assert image.encoding["_correlation_state"] == {}
+
+
+@pytest.mark.parametrize(
+    "first,second", [("libra", "initial_half_height"), ("initial_half_height", "libra")]
+)
+def test_changing_window_modes_starts_a_new_fit(first, second):
+    y, x = np.ogrid[-12:13, -16:17]
+    dirty = np.exp(-0.5 * ((y / 1.5) ** 2 + (x / 2.5) ** 2))[None, None, None]
+    beam = np.zeros_like(dirty)
+    beam[..., 12, 16] = 1
+    state = {}
+
+    def run(mode, cache, residual):
+        model = np.zeros_like(residual)
+        params = {
+            **ACTIVE,
+            "max_iter": 2,
+            "autoxmask": 0,
+            "autoymask": 0,
+            "autocorr_window_mode": mode,
+            "_correlation_state": cache,
+        }
+        clean(residual, beam, model, params, input_checked=True)
+        return model
+
+    run(first, state, dirty.copy())
+    residual = dirty[..., ::-1, :].copy() + beam
+    independent = residual.copy()
+    np.testing.assert_array_equal(
+        run(second, state, residual), run(second, {}, independent)
+    )
+    np.testing.assert_array_equal(residual, independent)
+    assert ("initial_radius" in state[(0, 0, 0)]) == (second == "initial_half_height")
 
 
 @pytest.mark.parametrize(

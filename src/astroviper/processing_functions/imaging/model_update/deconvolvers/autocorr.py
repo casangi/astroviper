@@ -29,6 +29,7 @@ DEFAULTS = dict(
     autopower=1.0,
     autoxmask=0,
     autoymask=0,
+    autocorr_window_mode="libra",
     autocorr_refresh_steps=10,  # LibRA uses a fixed crossover.
 )
 ALIASES = {
@@ -70,6 +71,71 @@ def _overlap(shape, shift):
     return dst, src
 
 
+def _central_peak_basin(acf, background):
+    """Identify lags whose steepest uphill path ends at the zero-lag pixel."""
+    height, width = acf.shape
+    center = (height // 2, width // 2)
+    offsets = np.zeros(acf.shape, dtype=np.intp)
+    best_slope = np.zeros_like(acf)
+    # Strict ascent excludes secondary maxima. Axial directions precede diagonals
+    # for exact ties. Lags at opposite image boundaries are not neighbors here.
+    for dy, dx in (
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (-1, 1),
+        (1, -1),
+        (1, 1),
+    ):
+        here, neighbor = _overlap(acf.shape, (-dy, -dx))
+        slope = (acf[neighbor] - acf[here]) / np.hypot(dy, dx)
+        higher = slope > best_slope[here]
+        np.copyto(best_slope[here], slope, where=higher)
+        np.copyto(offsets[here], dy * width + dx, where=higher)
+
+    # Jump two links at a time until each pixel points at its local maximum.
+    links = offsets.ravel()
+    links += np.arange(acf.size, dtype=np.intp)
+    while True:
+        following = links[links]
+        if np.array_equal(links, following):
+            break
+        links = following
+    return (links.reshape(acf.shape) == np.ravel_multi_index(center, acf.shape)) & (
+        acf > background
+    )
+
+
+def _initial_half_height_radius(acf):
+    """Enclose the connected half-height core, trimming corners to the central lobe."""
+    cy, cx = np.array(acf.shape) // 2
+    background = np.median(acf)
+    peak = acf[cy, cx]
+    if not np.isfinite(peak) or peak <= background:
+        return (0, 0)
+    basin = _central_peak_basin(acf, background)
+    # Every uphill path from a half-height pixel in this basin stays above
+    # half height all the way to zero lag, so these pixels form one component.
+    rows, cols = np.nonzero(basin & (acf >= background + (peak - background) * 0.5))
+    if not rows.size:
+        return (0, 0)
+    # Omit the unpaired Nyquist lags on even axes.
+    ry = min(max(cy - rows.min(), rows.max() - cy), (acf.shape[0] - 1) // 2)
+    rx = min(max(cx - cols.min(), cols.max() - cx), (acf.shape[1] - 1) // 2)
+    box = basin[cy - ry : cy + ry + 1, cx - rx : cx + rx + 1]
+    both = box[:, rx:] & box[:, rx::-1]
+    quadrants = both[ry:] & both[ry::-1]
+    # For each symmetric height, count the contiguous columns shared by all rows.
+    widths = np.minimum.accumulate(
+        np.logical_and.accumulate(quadrants, axis=1).sum(axis=1) - 1
+    )
+    areas = (2 * np.arange(ry + 1) + 1) * (2 * widths + 1)
+    y = int(areas.argmax())
+    return y, int(widths[y])
+
+
 def _update_together(pool, update, first, *others):
     """Run independent writes, joining the whole group before the next phase."""
     if pool is None:
@@ -100,6 +166,7 @@ class _CorrelationProducts:
         threads,
         *,
         auto_window=False,
+        initial_half_height=False,
         saved=None,
         pool=None,
     ):
@@ -123,11 +190,15 @@ class _CorrelationProducts:
         self.rr = self._inverse(rf * rf.conj())
         # AutoCleaner forms BI by convolution, including the final FFT shift.
         self.rb = self._inverse(rf * self.beam_fft)
-        self.radius = (
-            _window(fft.ifftshift(self.rr), residual.shape, radius)
-            if auto_window and not any(radius)
-            else radius
-        )
+        self.radius = radius
+        if initial_half_height:
+            self.radius = (
+                _initial_half_height_radius(self.rr)
+                if saved is None
+                else saved["initial_radius"]
+            )
+        elif auto_window and not any(radius):
+            self.radius = _window(fft.ifftshift(self.rr), residual.shape, radius)
         self.window = tuple(
             slice(c - r, c + r + 1)
             for c, r in zip(self.center, self.radius, strict=True)
@@ -333,6 +404,7 @@ def _clean_plane(
 ):
     origin = np.unravel_index(psf.argmax(), psf.shape)
     requested = params["autoymask"], params["autoxmask"]
+    initial_half_height = params["autocorr_window_mode"] == "initial_half_height"
     products = None
     scales = points = 0
     if not limit:
@@ -375,7 +447,9 @@ def _clean_plane(
                 psf.shape,
                 psf.dtype.str,
                 hashlib.blake2b(psf.tobytes(), digest_size=16).hexdigest(),
-                tuple(map(int, requested)),
+                "initial_half_height"
+                if initial_half_height
+                else tuple(map(int, requested)),
                 float(params["autopower"]),
             )
             if saved is not None and (
@@ -389,6 +463,7 @@ def _clean_plane(
                 requested,
                 threads,
                 auto_window=True,
+                initial_half_height=initial_half_height,
                 saved=saved,
                 pool=pool,
             )
@@ -467,7 +542,10 @@ def _clean_plane(
                 break
             minimum = min(minimum, peak)
     if cache is not None and products is not None:
-        cache[key] = dict(products.checkpoint(), signature=signature)
+        entry = dict(products.checkpoint(), signature=signature)
+        if initial_half_height:
+            entry["initial_radius"] = products.radius
+        cache[key] = entry
     return points, scales, stop
 
 

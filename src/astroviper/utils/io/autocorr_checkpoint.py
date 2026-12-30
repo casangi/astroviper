@@ -15,14 +15,20 @@ _ARRAYS = ("beam_fft", "bb", "wb", "wbb", "wwb", "wwbb", "support", "fitted")
 _STATE = "_correlation_state"
 
 
-def _read(stream):
+def _read(stream, *, fresh_model=False):
     """Read numeric arrays and sparse lag lists without loading Python objects."""
     with np.load(stream, allow_pickle=False) as archive:
         state = {}
         for i, entry in enumerate(json.loads(archive["manifest"].item())):
             shape, dtype, digest, window, power = entry["signature"]
+            if fresh_model and window == "initial_half_height":
+                continue
             plane = {name: archive[f"{i}_{name}"] for name in _ARRAYS}
-            plane["signature"] = (tuple(shape), dtype, digest, tuple(window), power)
+            if window == "initial_half_height":
+                plane["initial_radius"] = tuple(entry["initial_radius"])
+            else:
+                window = tuple(window)
+            plane["signature"] = (tuple(shape), dtype, digest, window, power)
             plane["basis"] = {(y, x): v for y, x, v in entry["basis"]}
             state[tuple(entry["index"])] = plane
         return state
@@ -33,6 +39,8 @@ def _write(stream, state):
     arrays = {}
     for i, (index, plane) in enumerate(state.items()):
         entry = dict(index=list(map(int, index)), signature=plane["signature"])
+        if "initial_radius" in plane:
+            entry["initial_radius"] = plane["initial_radius"]
         entry["basis"] = [
             [int(y), int(x), float(v)] for (y, x), v in plane["basis"].items()
         ]
@@ -42,7 +50,7 @@ def _write(stream, state):
 
 
 @contextmanager
-def model_update_checkpoint(enabled, image_store, image, mode):
+def model_update_checkpoint(enabled, image_store, image, mode, *, fresh_model=False):
     """Resume a model update and atomically publish its state on successful exit.
 
     Each cube channel or continuum image owns its checkpoint. Coordinates
@@ -60,6 +68,9 @@ def model_update_checkpoint(enabled, image_store, image, mode):
         Image passed to the processing function.
     mode : str
         Imaging mode used to partition checkpoints.
+    fresh_model : bool, optional
+        Start a new image model. An initial half-height window belongs to the
+        model that measured it, even if the output path and PSF match.
     """
     if not enabled or image_store is None:
         yield
@@ -75,10 +86,11 @@ def model_update_checkpoint(enabled, image_store, image, mode):
             digest.update(values.tobytes())
     fs, root = fsspec.core.url_to_fs(str(image_store).rstrip("/") + ".autocorr")
     path = f"{root}/v2-{mode}-{digest.hexdigest()}.npz"
-    if fs.exists(path):
+    existing = fs.exists(path)
+    if existing:
         try:
             with fs.open(path, "rb") as stream:
-                image.encoding[_STATE] = _read(stream)
+                image.encoding[_STATE] = _read(stream, fresh_model=fresh_model)
         except (BadZipFile, KeyError, ValueError, EOFError):
             # As in LibRA, an incomplete product set starts a fresh fit.
             from toolviper.utils import logger
@@ -92,8 +104,10 @@ def model_update_checkpoint(enabled, image_store, image, mode):
     except BaseException:
         image.encoding.pop(_STATE, None)
         raise
-    state = image.encoding.pop(_STATE, None)
-    if not state:
+    state = image.encoding.pop(_STATE, {})
+    # Publish the empty state too when a fresh model supersedes a checkpoint
+    # but its first update makes no components. A later cycle may resume it.
+    if not state and not (fresh_model and existing):
         return
     fs.makedirs(root, exist_ok=True)
     if isinstance(fs, LocalFileSystem):

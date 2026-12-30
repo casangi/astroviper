@@ -1480,7 +1480,11 @@ def residual_update_continuum_single_field(
           ``autohogbom`` (False) starts directly in point mode. Consecutive
           point gains exceeding ``autotrigger`` (1) switch to point mode.
           ``autoxmask`` and ``autoymask`` are lag half-widths in pixels; two
-          zeros select the window from the first negative axis/diagonal lags.
+          zeros select the window from the first negative axis/diagonal lags
+          in the default ``autocorr_window_mode='libra'``. With both widths zero,
+          ``'initial_half_height'`` encloses the connected half-height core of the
+          first residual autocorrelation above its median in a centered box, trims
+          corners to the central lobe and reuses the box per plane across cycles.
           ``autocorr_refresh_steps`` (10) is the minimum number of actual
           subminor steps in a basis update that triggers an FFT rebuild. Zero
           rebuilds after every adaptive basis update.
@@ -4160,6 +4164,7 @@ def model_update_continuum_single_field(
         input_params.get("image_store"),
         img_xds,
         imager.name,
+        fresh_model=previous_model_xds is None,
     ):
         (
             deconvolve_dict,
