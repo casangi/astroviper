@@ -626,7 +626,7 @@ def test_channel_weighting_reads_observed_data_in_initial_gridding(
     monkeypatch.setattr(load_data, "load_processing_set", observe_load)
     processing_set = open_processing_set(str(generated_store))
     output = tmp_path / "channel.img.zarr"
-    weights = {"weighting": "uniform", "spectral_weighting": "relative_error_channel"}
+    weights = {"weighting": "uniform", "spectral_weighting": "relative_error"}
 
     def run(n_chunks):
         return continuum_tests._run_tw_hydra_continuum(
@@ -682,26 +682,26 @@ def test_global_channel_weights_match_across_partitions_and_weight_caches(
     weights = {
         "weighting": method,
         "weighting_scope": "global",
-        "spectral_weighting": "relative_error_channel",
     }
     if method == "briggs":
         weights["robust"] = 0
     reports = []
     residuals = []
-    for chunks, storage, vis_mode in [
-        (1, "in_memory", "in_memory"),
-        (2, "in_place", "in_place"),
-        (4, "in_memory", "recompute"),
+    for chunks, storage, vis_mode, spectral_name in [
+        (1, "in_memory", "in_memory", "relative_error"),
+        (2, "in_place", "in_place", "relative_error"),
+        (4, "in_memory", "recompute", "relative_error"),
+        (4, "in_memory", "recompute", "relative_error_channel"),
     ]:
         estimates.clear()
         observed_reads.clear()
         run, image = continuum_tests._run_tw_hydra_continuum(
             generated_store,
-            tmp_path / f"global-{chunks}.img.zarr",
+            tmp_path / f"global-{chunks}-{spectral_name}.img.zarr",
             ps,
             chunks,
             mode,
-            weights,
+            {**weights, "spectral_weighting": spectral_name},
             primary_beam_params={"telescope": "vla"},
             visibility_memory_mode=vis_mode,
             weight_memory_mode=storage,

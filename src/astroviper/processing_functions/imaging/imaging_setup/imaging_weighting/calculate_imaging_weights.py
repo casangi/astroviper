@@ -1260,30 +1260,15 @@ def calculate_imaging_weights(
 
     # for natural weighting, we can skip the gridding and degridding operations
     if _imaging_weights_params.get("weighting", "natural") == "natural":
-        relative_error = (
-            _imaging_weights_params.get("spectral_weighting") == "relative_error"
-        )
         description = "Natural imaging weights with equalized parallel-hand weights."
-        if relative_error:
-            description += " Scaled per band using noise-corrected visibility power."
         logger.debug(description)
 
         for ms_xdt in ps_xdt.values():
             data_weight = ms_xdt[ms_data_group_in["weight"]].values
-            if relative_error:
-                # Preserve the statistical weights for thermal-noise propagation.
-                data_weight = data_weight.copy()
             data_weight[ms_xdt[ms_data_group_in["flag"]] == 1] = np.nan
             data_weight = _equalize_parallel_hand_weights(
                 data_weight, casa_weighting_implementation
             )
-            if relative_error:
-                if "spectral_weight_scale" not in ms_xdt.attrs:
-                    raise ValueError(
-                        "relative_error requires band factors from the distributed continuum driver."
-                    )
-                data_weight *= ms_xdt.attrs["spectral_weight_scale"]
-
             n_pol = ms_xdt.sizes["polarization"]
             ms_xdt[ms_data_group_out["weight_imaging"]] = xr.DataArray(
                 np.tile(data_weight, (1, 1, 1, n_pol)),

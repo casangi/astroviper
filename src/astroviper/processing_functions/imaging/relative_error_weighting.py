@@ -5,25 +5,15 @@ import numpy as np
 from astroviper.processing_functions.imaging.weight_statistics import BLOCK_SAMPLES
 
 
-def visibility_power_sums(visibility, weight, flag, imaging_weight=None):
-    """Sum valid paired-hand samples, optionally including prepared spatial weights.
-
-    Power uses each hand's inverse noise variance. The global driver also
-    supplies the actual (equalized and density-weighted) imaging weights.
-    """
+def visibility_power_sums(visibility, weight, flag, imaging_weight):
+    """Sum valid paired-hand counts, statistical weights, power and spatial weights."""
     valid = np.all(
         ~flag & np.isfinite(visibility) & np.isfinite(weight) & (weight > 0),
         axis=-1,
     )
     w = weight[valid].astype(np.float64, copy=False)
-    if imaging_weight is None and not np.allclose(w[:, 0], w[:, 1], atol=0):
-        raise ValueError(
-            "relative_error requires equal statistical weights in both parallel hands."
-        )
     v = visibility[valid].astype(np.complex128, copy=False)
     sums = (w.size, w.sum(), np.sum(w * (v.real**2 + v.imag**2)))
-    if imaging_weight is None:
-        return sums
     effective = imaging_weight[valid]
     return (
         *sums,
@@ -40,39 +30,9 @@ def _signal_and_detection_limit(count, observed):
     return signal, 6 * np.sqrt(max(signal, 0) + count)
 
 
-def relative_error_factors(group_sums):
-    """Normalize inverse debiased signal sums over groups detected at >= 3 sigma."""
-    diagnostics = {}
-    inverse = {}
-    for group, sums in group_sums.items():
-        count, weight, observed = sums[:3]
-        imaging_weight = sums[3] if len(sums) == 4 else weight
-        signal, limit = _signal_and_detection_limit(count, observed)
-        detected = bool(count and signal >= limit)
-        diagnostics[group] = {
-            "corrected_power_jy2": float(signal / weight) if weight else None,
-            "natural_weight": float(weight),
-            "imaging_weight_sum": float(imaging_weight),
-            "n_valid": int(count),
-            "detected": detected,
-            "weight_scale": 1.0,
-        }
-        if detected and imaging_weight > 0:
-            inverse[group] = (weight / imaging_weight) / signal
-    if inverse:
-        median = np.median(list(inverse.values()))
-        for group, value in inverse.items():
-            diagnostics[group]["weight_scale"] = float(
-                np.clip(value / median, 1e-3, 1e3)
-            )
-    return diagnostics
-
-
-def selected_power_sums(ms, group, *, include_imaging_weights=False):
+def selected_power_sums(ms, group):
     """Accumulate selected cross-correlations from the already loaded partition."""
-    roles = ["correlated_data", "weight", "flag"]
-    if include_imaging_weights:
-        roles.append("weight_imaging")
+    roles = ("correlated_data", "weight", "flag", "weight_imaging")
     totals = np.zeros(len(roles), dtype=np.float64)
     cross = ms.baseline_antenna1_name.values != ms.baseline_antenna2_name.values
     block = max(1, BLOCK_SAMPLES // max(1, cross.sum() * ms.sizes["frequency"] * 2))
@@ -112,7 +72,7 @@ def apply_channel_relative_error(ps_xdt, group_name):
     sums = np.zeros(4)
     for ms in ps_xdt.values():
         group = ms.attrs["data_groups"][group_name]
-        sums += selected_power_sums(ms, group, include_imaging_weights=True)
+        sums += selected_power_sums(ms, group)
 
     count, weight, observed, spatial = sums
     signal, floor = _signal_and_detection_limit(count, observed)

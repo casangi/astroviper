@@ -1032,7 +1032,6 @@ def residual_update_continuum_single_field(
     primary_beam_params=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
-    spectral_weight_scales=None,
     global_weighting_xds=None,
     calculate_auto_sensitivity: bool = False,
     gridder="anti_alias",
@@ -1609,8 +1608,6 @@ def residual_update_continuum_single_field(
         using an input_params dictionary, its input_checked entry also carries this
         flag. Set it only for an unchanged configuration in the same imaging mode.
 
-    spectral_weight_scales : dict, optional
-        Resolved imaging-weight multiplier per MS, computed once by the driver.
     calculate_auto_sensitivity : bool, optional
         On the first cycle, return additive weight statistics for automatic
         cycle limits with zero threshold. Uses loaded weights, not visibility
@@ -1722,13 +1719,6 @@ def residual_update_continuum_single_field(
         load_correlated_data=not omit_observed_visibility,
         processing_function_threads=processing_function_threads,
     )
-    scale_prepared = (
-        spectral_weight_scales is not None
-        and imaging_weights_params.get("weighting", "natural") != "natural"
-    )
-    if spectral_weight_scales is not None and not scale_prepared:
-        for name, ms in ps_xdt.items():
-            ms.attrs["spectral_weight_scale"] = spectral_weight_scales[name]
     T_load = time.time() - start
 
     # =============================================================
@@ -1748,7 +1738,7 @@ def residual_update_continuum_single_field(
             ps_xdt,
             image_store,
             processing_set_data_group_name,
-            None if scale_prepared else persisted_imaging_weights,
+            persisted_imaging_weights,
         )
 
     elif is_first_cycle and not weight_cache_is_active:
@@ -1757,18 +1747,6 @@ def residual_update_continuum_single_field(
             ps_xdt,
             processing_set_data_group_name=(processing_set_data_group_name),
         )
-
-    if scale_prepared:
-        for name, ms in ps_xdt.items():
-            role = ms.attrs["data_groups"][processing_set_data_group_name][
-                "weight_imaging"
-            ]
-            # Always start from the unscaled cache, including on retries.
-            ms[role] = ms[role] * spectral_weight_scales[name]
-        if is_first_cycle and persisted_imaging_weights:
-            _write_continuum_weights_in_place(
-                ps_xdt, image_store, io_engine, persisted_imaging_weights
-            )
 
     from astroviper.processing_functions.imaging.imager_registry import IMAGERS
     from astroviper.utils.io.continuum_cache import kept_caches
@@ -2498,9 +2476,7 @@ def degrid_imaging_weights_continuum_node(
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
     data_group : dict or None, optional
-        Resolved data-group role mapping. Ordinary weight degridding loads
-        UVW, weights, and flags. Relative-error weighting also loads the
-        correlated-data variable to estimate signal power in this partition.
+        Resolved data-group role mapping. Weight degridding loads UVW, weights, and flags.
     input_data : xarray.DataTree or mapping or None, optional
         Preloaded Processing Set partition; when supplied, skip disk loading.
     task_id : int, optional
@@ -2541,9 +2517,7 @@ def degrid_imaging_weights_continuum_node(
     -------
     dict
         Task identifier, task-local weight datasets or disk-cache references,
-        and one-row node timing metadata. Relative-error weighting adds
-        per-MS sums of valid sample count, statistical weight, weighted
-        visibility power and spatial imaging weight.
+        and one-row node timing metadata.
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
@@ -2588,7 +2562,6 @@ def degrid_imaging_weights_continuum_node(
     T_make_empty_image = time.time() - start
 
     start = time.time()
-    spectral_weighting = imaging_weights_params.get("spectral_weighting")
     ps_xdt = load_task_visibilities(
         img_xds,
         input_data,
@@ -2599,7 +2572,7 @@ def degrid_imaging_weights_continuum_node(
         processing_set_data_group_name,
         instrument_polarization_basis,
         data_group,
-        load_correlated_data=spectral_weighting == "relative_error",
+        load_correlated_data=False,
         processing_function_threads=processing_function_threads,
     )
     T_load = time.time() - start
@@ -2632,7 +2605,6 @@ def degrid_imaging_weights_continuum_node(
     start = time.time()
 
     weight_datasets = {}
-    power_sums = {}
 
     for ms_name, ms_xds in ps_xdt.items():
         data_groups = ms_xds.attrs.get("data_groups", {})
@@ -2656,15 +2628,6 @@ def degrid_imaging_weights_continuum_node(
             raise KeyError(
                 f"The registered imaging-weight variable "
                 f"{weight_name!r} is absent from child {ms_name!r}."
-            )
-
-        if spectral_weighting == "relative_error":
-            from astroviper.processing_functions.imaging.relative_error_weighting import (
-                selected_power_sums,
-            )
-
-            power_sums[ms_name] = selected_power_sums(
-                ms_xds, data_group, include_imaging_weights=True
             )
 
         weight_da = ms_xds[weight_name]
@@ -2735,8 +2698,6 @@ def degrid_imaging_weights_continuum_node(
         "weight_datasets": weight_datasets,
         "timing_node_tasks": timing_df,
     }
-    if power_sums:
-        result["power_sums"] = power_sums
     prepare_continuum_result_for_transfer(result)
     return result
 

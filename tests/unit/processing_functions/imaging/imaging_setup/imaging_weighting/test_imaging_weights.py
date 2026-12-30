@@ -369,10 +369,9 @@ class TestCalculateImagingWeightsNatural(unittest.TestCase):
             overwrite=True,
         )
 
-    def test_relative_error_scales_only_imaging_weights(self):
+    def test_natural_spatial_weights_precede_relative_error_scaling(self):
         ds = _make_ms_ds(weight_per_pol=[2.0, 2.0])
         ds["FLAG"].values[0, 0, 0, 0] = 1
-        ds.attrs["spectral_weight_scale"] = 3.0
         ps = xr.DataTree.from_dict({"ms": ds})
         calculate_imaging_weights(
             ps,
@@ -383,8 +382,7 @@ class TestCalculateImagingWeightsNatural(unittest.TestCase):
             },
             input_checked=True,
         )
-        np.testing.assert_array_equal(ps["ms"].WEIGHT.values, 2.0)
-        expected = np.full_like(ds.WEIGHT.values, 6.0)
+        expected = np.full_like(ds.WEIGHT.values, 2.0)
         expected[0, 0, 0, :] = np.nan
         np.testing.assert_allclose(ps["ms"].WEIGHT_IMAGING.values, expected)
 

@@ -8,6 +8,7 @@ from astroviper.processing_functions.imaging.config_check.common import (
     makes_channel_images,
     require_boolean,
     require_mapping,
+    uses_relative_error,
 )
 from astroviper.processing_functions.imaging.config_check.predicates import (
     check_briggs_robust,
@@ -410,7 +411,7 @@ def check_residual_update(config, *, mode, require_complete=False):
         "casa_weighting_implementation",
     }
     if mode.imaging_kind == "continuum":
-        unknown_weight_parameters -= {"spectral_weighting", "spectral_groups"}
+        unknown_weight_parameters.discard("spectral_weighting")
     if unknown_weight_parameters:
         raise ValueError(
             f"Unknown imaging-weight parameters: {sorted(unknown_weight_parameters)}."
@@ -419,33 +420,13 @@ def check_residual_update(config, *, mode, require_complete=False):
     if weighting not in ("natural", "uniform", "briggs", "briggs_abs"):
         raise ValueError("weighting must be natural, uniform, briggs, or briggs_abs.")
 
-    if "spectral_weighting" in weights:
-        supported = weighting == "natural" or (
-            weighting in ("briggs", "uniform")
-            and weights.get("weighting_scope") == "global"
+    if "spectral_weighting" in weights and (
+        not uses_relative_error(weights)
+        or weighting not in ("natural", "briggs", "uniform")
+    ):
+        raise ValueError(
+            "spectral_weighting supports 'relative_error' with natural, Briggs, or uniform weighting."
         )
-        if weights["spectral_weighting"] == "relative_error_channel":
-            if weighting not in ("natural", "briggs", "uniform"):
-                raise ValueError(
-                    "spectral_weighting='relative_error_channel' requires natural, Briggs, or uniform weighting."
-                )
-        elif weights["spectral_weighting"] != "relative_error" or not supported:
-            raise ValueError(
-                "spectral_weighting supports 'relative_error' with natural, global Briggs, or global uniform weighting."
-            )
-    if "spectral_groups" in weights:
-        groups = weights["spectral_groups"]
-        if (
-            weights.get("spectral_weighting") != "relative_error"
-            or not isinstance(groups, dict)
-            or not all(
-                isinstance(k, str) and isinstance(v, str) and k and v
-                for k, v in groups.items()
-            )
-        ):
-            raise ValueError(
-                "spectral_groups requires relative_error and a mapping of window names to band names."
-            )
 
     # --- Weight-density scope ---
     # Validate the supplied value even when natural weighting does not use it.

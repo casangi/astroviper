@@ -131,7 +131,6 @@ CONTINUUM_IMAGING_TIMING_PHASES = [
         [
             ("grid weight density", "T_grid_weight_density"),
             ("degrid imaging weights", "T_degrid_imaging_weights"),
-            ("per-channel SED weights", "T_channel_relative_error"),
             ("extract imaging weights", "T_extract_imaging_weights"),
         ],
     ),
