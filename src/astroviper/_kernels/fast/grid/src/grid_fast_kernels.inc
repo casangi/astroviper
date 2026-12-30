@@ -88,6 +88,9 @@ void rows(const RowVisit& r) {
     for (int p = 0; p < r.n_pol; ++p) {
         if (!r.live[p]) continue;
         const double wr = r.wr[p], wi = kUv ? wr : r.wi[p];
+        if constexpr (!kUv) {
+            if (wr == 0.0 && wi == 0.0) continue;  // normalization only
+        }
         const v4d w4 = {wr, wi, wr, wi};
         const v2d w2 = {wr, wi};
         long long pol;

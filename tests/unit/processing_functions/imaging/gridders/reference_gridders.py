@@ -130,7 +130,7 @@ def anti_alias_grid_reference(
                             * weight[i_time, i_baseline, i_chan, i_pol]
                         )
 
-                        if (not np.isnan(weighted_data)) and (weighted_data != 0.0):
+                        if (not np.isnan(weighted_data)) and sel_weight != 0.0:
                             a_pol = pol_map[i_pol]
                             norm = 0.0
 
@@ -143,10 +143,10 @@ def anti_alias_grid_reference(
                                     conv_v = conv_v_values[i_v - start_support]
                                     conv = conv_u * conv_v
 
-                                    grid[a_time, a_chan, a_pol, u_indx, v_indx] = (
-                                        grid[a_time, a_chan, a_pol, u_indx, v_indx]
-                                        + conv * weighted_data
-                                    )
+                                    if weighted_data != 0.0:
+                                        grid[a_time, a_chan, a_pol, u_indx, v_indx] += (
+                                            conv * weighted_data
+                                        )
                                     norm = norm + conv
 
                             normalization[a_time, a_chan, a_pol] = (

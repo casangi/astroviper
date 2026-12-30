@@ -561,8 +561,8 @@ def _weights():
 
 
 def _zero_vis():
-    """Visibilities with +-0 parts: (+-0, +-0) is skipped (``wd == 0``), a
-    zero part beside a nonzero one is not."""
+    """Two signed-zero parts contribute only to normalization; a nonzero
+    part also contributes to the grid."""
     values = [
         complex(0.0, 0.0),
         complex(-0.0, -0.0),
@@ -795,11 +795,12 @@ def geometry(
     )
 
 
-def live(entry, geometry, n_pol, vis_data=None, weight=None):
+def live(entry, geometry, n_pol, vis_data=None, weight=None, *, normalization=False):
     """``(n_placed, n_pol)``: whether the reference adds (grid entries) or
     reads and may write (degrid) each placed (sample, polarization): grid,
     ``vis * weight`` has no NaN part and is not 0 + 0i; uv sampling, the
-    weight is neither NaN nor 0; degrid, the current ``vis_data`` has no NaN
+    weight is neither NaN nor 0. For normalization, zero residuals also
+    count at nonzero weight. For degrid, the current ``vis_data`` has no NaN
     part (``anti_alias_grid.cpp:161-165, 341-343``, ``anti_alias_degrid.cpp:
     119-122``)."""
     flat = geometry.index[:, None] * n_pol + np.arange(n_pol)[None, :]
@@ -812,6 +813,8 @@ def live(entry, geometry, n_pol, vis_data=None, weight=None):
             return ~np.isnan(w) & (w != 0.0)
         vis = np.asarray(vis_data).reshape(-1)[flat]
         wr, wi = vis.real * w, vis.imag * w
+        if normalization:
+            return ~(np.isnan(wr) | np.isnan(wi)) & (w != 0.0)
         return ~(np.isnan(wr) | np.isnan(wi)) & ~((wr == 0.0) & (wi == 0.0))
 
 
@@ -885,8 +888,24 @@ def _numpy_gridder(entry, v):
         else:
             re = (conv * w[:, None, None]).astype(part.dtype)
         np.add.at(part, 2 * cells, re.reshape(-1))
-        norm = _ordered_sum(conv.reshape(len(pairs), S * S))
-        np.add.at(v["normalization"].reshape(-1), plane, w * norm)
+        norm_pairs, norm_pols = np.nonzero(
+            live(entry, g, n_pol, v.get("vis_data"), v["weight"], normalization=True)
+        )
+        ns = g.index[norm_pairs]
+        planes = (
+            tmap[ns // (g.n_baseline * g.n_chan)] * m_chan + fmap[ns % g.n_chan]
+        ) * m_pol + pmap[norm_pols]
+        nw = (
+            np.asarray(v["weight"])
+            .reshape(-1)[ns * n_pol + norm_pols]
+            .astype(np.float64)
+        )
+        nc = g.ku[norm_pairs][:, :, None] * g.kv[norm_pairs][:, None, :]
+        np.add.at(
+            v["normalization"].reshape(-1),
+            planes,
+            nw * _ordered_sum(nc.reshape(len(ns), S * S)),
+        )
         return
     vis = v["vis_data"]
     cell = grid.reshape(-1)[cells].reshape(conv.shape)
@@ -1144,6 +1163,17 @@ def accesses(entry, v):
     )
     on = live(entry, g, n_pol, v.get("vis_data"), v.get("weight"))
     pairs, pols = np.nonzero(on)
+    if entry in GRID_ENTRIES:
+        npairs, npols = np.nonzero(
+            live(entry, g, n_pol, v.get("vis_data"), v["weight"], normalization=True)
+        )
+        if npairs.size:
+            ns = g.index[npairs]
+            planes = (
+                tmap.reshape(-1)[ns // (n_baseline * n_chan)] * m_chan
+                + fmap.reshape(-1)[ns % n_chan]
+            ) * m_pol + pmap.reshape(-1)[npols]
+            out["normalization"] = (int(planes.min()), int(planes.max()))
     if not pairs.size:
         return out
     samples = g.index[pairs]
@@ -1155,8 +1185,6 @@ def accesses(entry, v):
     if S > 0:
         cells = _cells(g, pairs, plane, m_u, m_v, S)
         out["grid"] = (int(cells.min()), int(cells.max()))
-    if entry in GRID_ENTRIES:
-        out["normalization"] = (int(plane.min()), int(plane.max()))
     return out
 
 
