@@ -53,6 +53,7 @@ DISTRIBUTED_APPLICATION_TIMING_PHASES = [
             ("open processing set", "T_open_processing_set"),
             ("interpolate data coords", "T_interpolate_data_coords"),
             ("input preflight", "T_input_preflight"),
+            ("relative-error band weights", "T_relative_error_weights"),
             ("write empty image", "T_write_empty_image"),
             ("get compute resources", "T_get_compute_resources"),
         ],
@@ -2230,6 +2231,16 @@ def image_continuum_single_field(
     density of the continuum image, and refuses ``"briggs_abs"``. Natural
     weights use no density, so the scope does not change them.
 
+    For an unresolved source with independent, equally weighted parallel hands
+    and calibrated inverse-variance weights, set ``spectral_weighting="relative_error"``
+    inside ``imaging_weights_params`` with natural weighting. A distributed
+    pass estimates noise-corrected signal power per spectral window. Optional
+    ``spectral_groups`` maps window names to band names to pool their samples.
+    Detected bands receive median-normalized inverse signal-power sums, limited
+    to [0.001, 1000]. Bands below three sigma retain unit scale. The returned
+    ``spectral_weighting`` dictionary and image attribute record each band's
+    scale, detection status, sample count, statistical weight and power.
+
     When ``deconvolver="mtmfs"``, ``cycle_control_params`` also accepts
     ``scales``, ``small_scale_bias``, and ``mask_threshold``. These names are
     passed unchanged through the Python and native layers.
@@ -3294,6 +3305,24 @@ def image_continuum_single_field(
         },
     )
 
+    select_correlations(node_task_data_mapping, correlation_selections)
+    data_group = get_data_group_of_tasks(
+        node_task_data_mapping, ps_xdt, processing_set_data_group_name
+    )
+    spectral_scales = None
+    if imaging_weights_params.get("spectral_weighting") == "relative_error":
+        if len(correlation_coords) != 2:
+            raise ValueError("relative_error requires two parallel hands.")
+        start = time.time()
+        spectral_scales, power_diagnostics = _relative_error_weights(
+            ps_store,
+            ps_xdt,
+            node_task_data_mapping,
+            data_group,
+            imaging_weights_params.get("spectral_groups", {}),
+        )
+        timing_distributed_application["T_relative_error_weights"] = time.time() - start
+
     start = time.time()
     image_store = write_zarr_image_store(img_xds, image_store, overwrite=overwrite)
     timing_distributed_application["T_write_empty_image"] = time.time() - start
@@ -3380,16 +3409,9 @@ def image_continuum_single_field(
     # Node-task loaders need the resolved role->variable mapping. In addition to
     # supporting the direct-Zarr path, this lets cached-grid MFS cycles omit the
     # observed correlated-data variable from ordinary eager loads.
-    input_params["data_group"] = get_data_group_of_tasks(
-        node_task_data_mapping, ps_xdt, processing_set_data_group_name
-    )
-
-    # Load only the correlations that are needed: their index positions are
-    # added to the selection of every measurement set that holds more (or
-    # differently ordered) correlations, for the weight and the imaging
-    # graphs alike. A set that holds exactly the needed ones keeps its
-    # selection unchanged.
-    select_correlations(node_task_data_mapping, correlation_selections)
+    input_params["data_group"] = data_group
+    if spectral_scales is not None:
+        input_params["spectral_weight_scales"] = spectral_scales
 
     if kept.get("wideband_primary_beam") == "in_place":
         start = time.time()
@@ -3903,6 +3925,10 @@ def image_continuum_single_field(
         return_dict["image"].attrs.setdefault("input_validation", {})[
             "spectral_design"
         ] = copy.deepcopy(spectral_diagnostics)
+        if spectral_scales is not None:
+            return_dict["spectral_weighting"] = power_diagnostics
+            output_image.attrs["spectral_weighting"] = power_diagnostics
+            return_dict["image"].attrs["spectral_weighting"] = power_diagnostics
         return_dict["input_validation"] = copy.deepcopy(
             output_image.attrs["input_validation"]
         )
@@ -3925,12 +3951,13 @@ def image_continuum_single_field(
         )
         if weight_memory_mode == "in_processing_set":
             persist_start = time.time()
+            provenance = imaging_weight_provenance(
+                imaging_weights_params, image_params, node_task_data_mapping, ps_xdt
+            )
+            if spectral_scales is not None:
+                provenance["spectral_weight_scales"] = spectral_scales
             publish_imaging_weights(
-                persisted_imaging_weights,
-                processing_set_data_group_name,
-                imaging_weight_provenance(
-                    imaging_weights_params, image_params, node_task_data_mapping, ps_xdt
-                ),
+                persisted_imaging_weights, processing_set_data_group_name, provenance
             )
             timing_distributed_application["T_persist_imaging_weights"] = (
                 time.time() - persist_start
@@ -3964,6 +3991,47 @@ def image_continuum_single_field(
     _log_continuum_task_timing(timing_graphs, return_dict)
 
     return return_dict
+
+
+def _relative_error_weights(ps_store, ps_xdt, tasks, data_group, groups):
+    """Reduce independent power estimates across partitions of each band."""
+    import dask
+    import numpy as np
+
+    from astroviper.node_tasks.imaging.relative_error_weighting import (
+        partition_power_sums,
+    )
+    from astroviper.processing_functions.imaging.relative_error_weighting import (
+        relative_error_factors,
+    )
+
+    windows = {
+        name: str(ps_xdt[name].frequency.attrs["spectral_window_name"])
+        for task in tasks.values()
+        for name in task["data_selection"]
+    }
+    unknown = set(groups) - set(windows.values())
+    if unknown:
+        raise ValueError(
+            f"spectral_groups contains unselected windows: {sorted(unknown)}"
+        )
+    bands = {name: groups.get(window, window) for name, window in windows.items()}
+    jobs = []
+    labels = []
+    for task in tasks.values():
+        for name, selection in task["data_selection"].items():
+            jobs.append(
+                dask.delayed(partition_power_sums)(
+                    ps_store, name, selection, data_group
+                )
+            )
+            labels.append(bands[name])
+    sums = {band: np.zeros(3) for band in bands.values()}
+    for label, partial in zip(labels, dask.compute(*jobs), strict=True):
+        sums[label] += partial
+    diagnostics = relative_error_factors(sums)
+    scales = {name: diagnostics[band]["weight_scale"] for name, band in bands.items()}
+    return scales, diagnostics
 
 
 def _kept_continuum_image_variables(

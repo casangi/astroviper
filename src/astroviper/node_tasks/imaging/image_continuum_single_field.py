@@ -1032,6 +1032,7 @@ def residual_update_continuum_single_field(
     primary_beam_params=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
+    spectral_weight_scales=None,
     calculate_auto_sensitivity: bool = False,
     gridder="anti_alias",
 ):
@@ -1604,6 +1605,8 @@ def residual_update_continuum_single_field(
         using an input_params dictionary, its input_checked entry also carries this
         flag. Set it only for an unchanged configuration in the same imaging mode.
 
+    spectral_weight_scales : dict, optional
+        Resolved imaging-weight multiplier per MS, computed once by the driver.
     calculate_auto_sensitivity : bool, optional
         On the first cycle, return additive weight statistics for automatic
         cycle limits with zero threshold. Uses loaded weights, not visibility
@@ -1715,6 +1718,9 @@ def residual_update_continuum_single_field(
         load_correlated_data=not omit_observed_visibility,
         processing_function_threads=processing_function_threads,
     )
+    if spectral_weight_scales is not None:
+        for name, ms in ps_xdt.items():
+            ms.attrs["spectral_weight_scale"] = spectral_weight_scales[name]
     T_load = time.time() - start
 
     # =============================================================
