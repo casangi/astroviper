@@ -758,10 +758,10 @@ def image_cube_single_field(
     clean_mask : str or None, optional
         Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:
         the path of a NumPy ``.npy`` file for the distributed applications and
-        the bool plane loaded from it
-        (:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values
-        greater than 0.5) for the layers below. It selects the pixels of every
-        residual plane eligible for CLEAN within the primary-beam cutoff in
+        the plane loaded from it for the layers below. Autocorr-CLEAN retains finite
+        mask weights for component centers and skips a plane if its maximum weight
+        is below 0.9. Other cleaners select mask values greater than 0.5. The
+        primary-beam cutoff also restricts the eligible centers in
         both cube and continuum imaging. Asp measures the noise of its significance test
         (``asp_scale_significance``) outside the pixels it cleans. Without
         ``auto_mask_params``, ``None`` keeps the primary-beam mask.
@@ -1211,7 +1211,11 @@ def image_cube_single_field(
 
         require_msv2_engine()
 
-    clean_mask_array = load_clean_mask(clean_mask, image_params["image_size"])
+    clean_mask_array = load_clean_mask(
+        clean_mask,
+        image_params["image_size"],
+        preserve_weights=deconvolver == "autocorr",
+    )
     image_data_variables_keep = _kept_image_variables(
         image_data_variables_keep,
         restore,

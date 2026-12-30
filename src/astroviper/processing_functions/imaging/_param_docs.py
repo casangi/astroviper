@@ -1335,10 +1335,10 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "clean_mask": (
         'Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:\n'
         "the path of a NumPy ``.npy`` file for the distributed applications and\n"
-        "the bool plane loaded from it\n"
-        "(:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values\n"
-        "greater than 0.5) for the layers below. It selects the pixels of every\n"
-        "residual plane eligible for CLEAN within the primary-beam cutoff in\n"
+        "the plane loaded from it for the layers below. Autocorr-CLEAN retains finite\n"
+        "mask weights for component centers and skips a plane if its maximum weight\n"
+        "is below 0.9. Other cleaners select mask values greater than 0.5. The\n"
+        "primary-beam cutoff also restricts the eligible centers in\n"
         "both cube and continuum imaging. Asp measures the noise of its significance test\n"
         "(``asp_scale_significance``) outside the pixels it cleans. Without\n"
         "``auto_mask_params``, ``None`` keeps the primary-beam mask."

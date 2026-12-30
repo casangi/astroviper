@@ -372,7 +372,11 @@ def test_autocorr_continuum_recovers_compact_and_extended_flux(
         tmp_path,
         continuum_mode,
         dict(
-            max_cycles=10,
+            # The cleaner completes each block before the controller tests the peak.
+            max_iter_per_cycle=10,
+            max_cycles=60,
+            autoxmask=6,
+            autoymask=6,
             max_iter=600,
             autothreshold=0.1,
             automaxiter=32,

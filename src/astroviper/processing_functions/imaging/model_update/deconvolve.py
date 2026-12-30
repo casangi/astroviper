@@ -354,6 +354,8 @@ def starting_statistics(
     image_data_group_in_name: str,
     image_data_group_out_name: str,
     zero_model: bool,
+    *,
+    weighted_mask: bool = False,
 ):
     """
     Compute per-plane starting peak residuals and model fluxes before
@@ -375,6 +377,9 @@ def starting_statistics(
         If ``True``, the starting model is assumed to be all zeros and
         ``start_model_flux`` is filled with zeros without reading
         ``model_arr``.
+
+    weighted_mask : bool
+        Use positive mask weights for the Autocorr-CLEAN starting peak.
 
     Returns
     -------
@@ -406,6 +411,8 @@ def starting_statistics(
             for pp in range(npol):
                 rp = residual_arr[tt, nn, pp]
                 mp = mask_arr[tt, nn, pp] if mask_arr is not None else None
+                if weighted_mask and mp is not None:
+                    mp = mp > 0
                 start_peakres[tt, nn, pp] = _plane_peak_abs_signed(rp, mask=mp)
                 start_peakres_nomask[tt, nn, pp] = _plane_peak_abs_signed(rp)
                 start_model_flux[tt, nn, pp] = (
@@ -545,7 +552,10 @@ def create_imaging_dict(
             for pp in range(npol):
                 rp = residual_arr[tt, nn, pp]
                 mp = mask_arr[tt, nn, pp] if mask_arr is not None else None
-                peakres = _plane_peak_abs_signed(rp, mask=mp)
+                if selected_calculations.get("weighted_mask") and mp is not None:
+                    peakres = _plane_peak_abs_signed(np.where(mp != 0, rp, 0) * mp)
+                else:
+                    peakres = _plane_peak_abs_signed(rp, mask=mp)
                 peakres_nomask = _plane_peak_abs_signed(rp)
                 model_flux = float(model_arr[tt, nn, pp].sum())
                 threshold_per_cycle = (
@@ -849,6 +859,7 @@ def deconvolve(
         image_data_group_in_name=image_data_group_in_name,
         image_data_group_out_name=image_data_group_out_name,
         zero_model=zero_model,
+        weighted_mask=deconvolver == "autocorr",
     )
 
     # Drive the CLEAN loop in C++. The helper owns the full
@@ -896,6 +907,7 @@ def deconvolve(
         deconvolve_params=deconvolve_params,
         selected_calculations={
             **start_stats,
+            "weighted_mask": deconvolver == "autocorr",
             "iters": iters,
             "min_psf_fraction": min_psf_fraction,
             "max_psf_fraction": max_psf_fraction,

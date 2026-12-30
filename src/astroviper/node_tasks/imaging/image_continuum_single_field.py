@@ -3464,6 +3464,7 @@ def continuum_cycle_append_node(
         img_xds,
         input_params.get("clean_mask"),
         input_params.get("image_data_group_in_name", "residual"),
+        preserve_weights=input_params.get("deconvolver") == "autocorr",
     )
 
     auto_mask_state = None
@@ -3999,8 +4000,16 @@ def model_update_continuum_single_field(
     from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
     imager = IMAGERS[_continuum_imager_name(input_params)]
+    from astroviper.processing_functions.imaging.utils.clean_mask import (
+        positive_mask_for_stop_test,
+    )
+
     residual_imaging_dict = imager.residual_imaging_dict(
-        img_xds, image_data_group_in_name, cycle_control_params
+        positive_mask_for_stop_test(img_xds, image_data_group_in_name)
+        if deconvolver == "autocorr"
+        else img_xds,
+        image_data_group_in_name,
+        cycle_control_params,
     )
     # The residual update of this cycle ran in the map tasks before this one:
     # its time is that of the longest of them.

@@ -29,7 +29,7 @@ def test_extended_component_with_sidelobes(dtype):
     beam[15, 20] = 1
     beam[14, 18] = beam[16, 22] = -0.12
     sky = np.zeros_like(beam)
-    sky[2, 3:13] = -1
+    sky[8, 10:20] = -1
     dirty = convolve2d(sky, beam, mode="same")
     residual = dirty.copy().reshape(shape)
     model = np.zeros_like(residual)
@@ -462,13 +462,8 @@ def test_thread_budget_reaches_subminor_and_native_maps(monkeypatch):
     assert set(shapes) == {residual.shape[-2:]}
 
 
-@pytest.mark.parametrize("threads", [1, 4])
-def test_native_products_against_libra_autocorrclean(threads, monkeypatch):
-    """Reference from AutoCleaner at 18665bb7, including incremental and FFT updates."""
-    from astroviper.processing_functions.imaging.model_update.deconvolvers import (
-        autocorr,
-    )
-
+@pytest.fixture
+def libra_planes():
     y, x = np.indices((31, 31)) - 15
     beam = np.exp(-(x * x + 2 * y * y) / 9) - 0.12 * np.exp(
         -((x - 5) ** 2 + (y + 3) ** 2) / 7
@@ -479,6 +474,19 @@ def test_native_products_against_libra_autocorrclean(threads, monkeypatch):
         beam, (4, -6), (0, 1)
     )
     residual = dirty.astype(np.float32)[None, None, None]
+    return residual, beam.astype(np.float32)[None, None, None]
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_native_products_against_libra_autocorrclean(
+    threads, monkeypatch, libra_planes
+):
+    """Reference from AutoCleaner at 18665bb7, including incremental and FFT updates."""
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import (
+        autocorr,
+    )
+
+    residual, beam = libra_planes
     model = np.zeros_like(residual)
     trace = []
     fit = autocorr._fit_cluster
@@ -491,7 +499,7 @@ def test_native_products_against_libra_autocorrclean(threads, monkeypatch):
     monkeypatch.setattr(autocorr, "_fit_cluster", record)
     clean(
         residual,
-        beam.astype(np.float32)[None, None, None],
+        beam,
         model,
         {
             **ACTIVE,
@@ -507,3 +515,94 @@ def test_native_products_against_libra_autocorrclean(threads, monkeypatch):
     assert [row[0] for row in trace] == [24, 4, 1, 2, 0, 1, 1, 24, 24, 24, 24]
     np.testing.assert_allclose(trace[1][1:], [0.761588, 0.217382], atol=1e-6)
     np.testing.assert_allclose(trace[-1][1:], [0.461074, 1.47804], atol=5e-6)
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize(
+    "weight,beam_scale,threshold,trigger,limit,points,peak,flux",
+    [
+        (0.95, 1, 0, 1, 1, 0, 0.766257048, 0.206513003),
+        (1, 2, 0, 1, 1, 0, 0.761587620, 0.217382133),
+        (1, 1, 0.75, 1, 10, 0, 0.461073995, 1.47803760),
+        (1, 1, 0, -1, 2, 1, 0.728532732, 0.45744589),
+    ],
+)
+def test_libra_mask_normalization_switch_and_stop(
+    libra_planes,
+    threads,
+    weight,
+    beam_scale,
+    threshold,
+    trigger,
+    limit,
+    points,
+    peak,
+    flux,
+):
+    """Counts, unweighted residual peaks and model sums from AutoCleaner 18665bb7."""
+    residual, beam = libra_planes
+    model = np.zeros_like(residual)
+    stats = clean(
+        residual,
+        beam_scale * beam,
+        model,
+        {
+            **ACTIVE,
+            "gain": 0.1,
+            "max_iter": limit,
+            "automaxiter": 24,
+            "autothreshold": 0.05,
+            "autoxmask": 6,
+            "autoymask": 6,
+            "threshold": threshold,
+            "autotrigger": trigger,
+        },
+        mask_cube=np.full_like(residual, weight),
+        processing_function_threads=threads,
+    )
+    assert stats["n_point_components"].item() == points
+    assert stats["n_scale_components"].item() == limit - points
+    np.testing.assert_allclose(
+        [abs(residual).max(), model.sum()], [peak, flux], rtol=2e-6
+    )
+
+
+def test_mask_admits_centers_and_clips_cluster_at_edge(libra_planes):
+    residual, beam = libra_planes
+    residual[:] = np.roll(residual, -15, axis=-2)
+    model = np.zeros_like(residual)
+    mask = np.zeros_like(residual)
+    mask[..., 0, 15] = 0.89
+    params = {**ACTIVE, "max_iter": 1, "gain": 0.1}
+    assert (
+        clean(residual, beam, model, params, mask_cube=mask)[
+            "iterations_performed"
+        ].item()
+        == 0
+    )
+    mask[..., 0, 15] = 1
+    stats = clean(residual, beam, model, params, mask_cube=mask)
+    assert stats["n_scale_components"].item() == 1
+    assert np.count_nonzero(model[mask == 0]) > 0
+    assert not model[..., -1, :].any()
+
+
+def test_long_point_run_tests_threshold_at_libra_block_boundary():
+    residual = np.ones((1, 1, 1, 1, 1), dtype=np.float64)
+    psf = residual.copy()
+    model = np.zeros_like(psf)
+    stats = clean(
+        residual,
+        psf,
+        model,
+        dict(
+            autohogbom=True,
+            hogbomgain=0.001,
+            max_iter=5000,
+            max_iter_per_cycle=5000,
+            threshold=0.5,
+        ),
+    )
+    assert stats["iterations_performed"].item() == 2000
+    assert stats["stop_code"].item() == 2
+    np.testing.assert_allclose(residual.item(), 0.999**2000)

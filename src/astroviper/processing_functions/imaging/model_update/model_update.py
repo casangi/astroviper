@@ -453,7 +453,10 @@ def model_update_continuum_single_field(
         },
     )
     support = continuum_clean_support(
-        img_xds, image_data_group_in_name, deconvolve_params
+        img_xds,
+        image_data_group_in_name,
+        deconvolve_params,
+        preserve_weights=deconvolver == "autocorr",
     )
     if support is not None:
         cube_xds["MASK"] = (cube_xds[residual_name].dims, support[:, None])

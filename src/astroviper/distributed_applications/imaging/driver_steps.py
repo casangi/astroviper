@@ -279,7 +279,7 @@ def log_driver_timing(timing, phases, total_key):
     )
 
 
-def load_clean_mask(clean_mask, image_size):
+def load_clean_mask(clean_mask, image_size, *, preserve_weights=False):
     """Load and validate an optional two-dimensional CLEAN mask.
 
     Parameters
@@ -289,10 +289,13 @@ def load_clean_mask(clean_mask, image_size):
     image_size : sequence of int
         Expected ``(l, m)`` shape of the plane.
 
+    preserve_weights : bool
+        Retain numeric mask weights for Autocorr-CLEAN.
+
     Returns
     -------
     numpy.ndarray or None
-        C-contiguous bool plane, ``True`` where the file holds a value greater
+        With preserve_weights, the input weights. Otherwise a C-contiguous bool plane, ``True`` where the file holds a value greater
         than 0.5; ``None`` when ``clean_mask`` is ``None``.
 
     Raises
@@ -316,6 +319,8 @@ def load_clean_mask(clean_mask, image_size):
     if not np.all(np.isfinite(clean_mask_array)):
         raise ValueError("clean_mask contains non-finite values.")
 
+    if preserve_weights:
+        return np.ascontiguousarray(clean_mask_array)
     clean_mask_array = np.ascontiguousarray(clean_mask_array > 0.5)
     if not np.any(clean_mask_array):
         raise ValueError("clean_mask does not select any pixels.")

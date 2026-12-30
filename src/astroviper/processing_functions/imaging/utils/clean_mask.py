@@ -1,6 +1,14 @@
 """User-supplied image masks and effective cube CLEAN support."""
 
 
+def positive_mask_for_stop_test(image, group_name):
+    """Use AutoCleaner's positive mask support before entering the iteration block."""
+    name = image.attrs["data_groups"][group_name].get("mask")
+    if name is None or image[name].dtype == bool:
+        return image
+    return image.assign({name: image[name] > 0})
+
+
 def cube_clean_mask(img_xds, group_name, limit):
     """Intersect a cube's CLEAN mask with the beam used for flat-sky output."""
     import numpy as np
@@ -56,7 +64,9 @@ def install_cube_clean_mask(img_xds, group_name, limit):
         )
 
 
-def install_clean_mask(img_xds, clean_mask, image_data_group_name="residual"):
+def install_clean_mask(
+    img_xds, clean_mask, image_data_group_name="residual", *, preserve_weights=False
+):
     """Install a 2-D CLEAN mask on every residual plane of an image.
 
     The mask is written to ``MASK`` with the dimensions of ``SKY_RESIDUAL`` and
@@ -67,10 +77,13 @@ def install_clean_mask(img_xds, clean_mask, image_data_group_name="residual"):
     img_xds : xarray.Dataset
         Image with ``SKY_RESIDUAL`` ending in ``(l, m)``. Modified in place.
     clean_mask : numpy.ndarray or None
-        Bool ``(l, m)`` plane (see
+        A ``(l, m)`` mask plane (see
         :func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`); ``None`` is a no-op.
     image_data_group_name : str, optional
         Data group that gets the mask. Default ``"residual"``.
+
+    preserve_weights : bool
+        Keep numeric pixel weights for Autocorr-CLEAN.
 
     Raises
     ------
@@ -100,7 +113,10 @@ def install_clean_mask(img_xds, clean_mask, image_data_group_name="residual"):
     mask_plane = np.asarray(clean_mask)
     if not np.all(np.isfinite(mask_plane)):
         raise ValueError("The clean mask contains non-finite values.")
-    mask_plane = np.asarray(mask_plane, dtype=bool)
+    if mask_plane.dtype != bool:
+        mask_plane = mask_plane.astype(
+            residual.dtype if preserve_weights else bool, copy=False
+        )
     expected_shape = (residual.sizes["l"], residual.sizes["m"])
     if mask_plane.shape != expected_shape:
         raise ValueError(

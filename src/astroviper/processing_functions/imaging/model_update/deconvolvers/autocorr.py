@@ -302,28 +302,28 @@ def _fit_cluster(products, params):
     return steps
 
 
-def _component(residual, psf_peak, mask, products):
-    """Choose a point or the cached cluster by normalized correlation."""
-    score = np.where(mask, abs(residual), 0)
-    point = np.unravel_index(score.argmax(), score.shape)
-    single = point, residual[point] / psf_peak, False
-    if products is None or not products.basis:
+def _peak(work, values, mask, box):
+    """Refresh the current work box and return the signed, mask-weighted peak."""
+    weights = mask[box]
+    dest = work[box]
+    dest.fill(0)
+    np.multiply(values[box], weights, out=dest, where=weights != 0)
+    high = np.unravel_index(work.argmax(), work.shape)
+    low = np.unravel_index(work.argmin(), work.shape)
+    pos = low if -work[low] > work[high] else high
+    return pos, work[pos]
+
+
+def _component(residual, single, point_peak, center, filtered_peak, products):
+    """Compare weighted center peaks in AutoCleaner's point and cluster units."""
+    if not products.basis:
         return single
-    allowed = mask.copy()
-    for lag in products.basis:
-        dst, src = _overlap(mask.shape, lag)
-        inside = np.zeros_like(mask)
-        inside[src] = mask[dst]
-        allowed &= inside
-    filtered = products.wr
-    score_cluster = np.where(allowed, abs(filtered), 0)
-    center = np.unravel_index(score_cluster.argmax(), mask.shape)
     norm = np.linalg.norm(list(products.basis.values()))
     curvature = products.wwb.max()
     beam_peak = products.wb.max()
-    if score_cluster[center] < score[point] * norm or curvature <= 0 or beam_peak <= 0:
+    if abs(filtered_peak) < abs(point_peak) * norm or curvature <= 0 or beam_peak <= 0:
         return single
-    strength = filtered[center] / curvature
+    strength = filtered_peak / curvature
     central = residual[center] / beam_peak
     return center, strength if abs(strength) > abs(central) else central, True
 
@@ -334,33 +334,39 @@ def _clean_plane(
     origin = np.unravel_index(psf.argmax(), psf.shape)
     requested = params["autoymask"], params["autoxmask"]
     products = None
-    scales = points = above = 0
-    minimum = np.inf
+    scales = points = 0
+    if not limit:
+        return 0, 0, 0
+    if np.max(mask) < np.float32(0.9):
+        return 0, 0, 3
+    # SDAlgorithmBase enters a block using the peak on positive mask pixels.
+    minimum = np.max(np.where(mask > 0, np.abs(residual), 0))
+    if not np.isfinite(minimum):
+        return 0, 0, 4
+    if minimum <= threshold:
+        return 0, 0, 2
+    block = limit if limit < 5000 else 2000
+    support = mask > 1e-6
+    rows = np.flatnonzero(support.any(axis=1))
+    cols = np.flatnonzero(support.any(axis=0))
+    mask_box = (slice(rows[0], rows[-1] + 1), slice(cols[0], cols[-1] + 1))
+    point_work = np.zeros_like(residual)
+    cluster_work = np.zeros(residual.shape, dtype=np.float64)
+    psf_peak = float(psf[origin])
+    model_scale = 1.0
     switched = params["autohogbom"]
     point_run = 0
     trigger = np.float32(0)
     previous = None
     signature = None
     saved = cache.get(key) if cache is not None else None
-    stop = 1 if limit else 0
-    for _ in range(limit):
-        active = np.where(mask, residual, 0)
-        peak = np.max(np.abs(active))
-        if not np.isfinite(peak):
-            stop = 4
-            break
-        if peak <= threshold:
-            stop = 2
-            break
-        energy = np.sum(np.square(active, dtype=np.float64))
-        if energy > minimum * (1 + params["gain"]) ** 2:
-            above += 1
-            if 0 <= params["max_iter_divergence"] <= above:
-                stop = 4
-                break
-        else:
-            above = 0
-        minimum = min(minimum, energy)
+    stop = 1
+    for iteration in range(limit):
+        if iteration % block == 0:
+            box = mask_box
+            point_work.fill(0)
+            cluster_work.fill(0)
+            previous = None
         adaptive = not switched and (
             saved is not None or (params["automaxiter"] > 0 and params["autogain"] > 0)
         )
@@ -386,34 +392,47 @@ def _clean_plane(
                 saved=saved,
                 pool=pool,
             )
+            # Products use the input beam units. AutoCleaner divides its beam
+            # by its peak and then by the L2 norm of that unit-peak beam.
+            # Its adaptive model divides out the latter factor again.
+            model_scale = psf_peak
             if saved is None:
                 _fit_cluster(products, params)
                 products.set_basis(initial=True)
-        center, strength, clustered = _component(
-            residual, psf[origin], mask, products if adaptive else None
-        )
+        point, point_peak = _peak(point_work, residual, mask, box)
+        single = point, point_peak / psf_peak, False
+        center, strength, clustered = single
+        if adaptive:
+            center, filtered_peak = _peak(cluster_work, products.wr, mask, box)
+            center, strength, clustered = _component(
+                residual, single, point_peak, center, filtered_peak, products
+            )
         if clustered and previous is not None and center == previous[0]:
             last = previous[1]
             optimum = strength * products.wb.max()
             if abs(abs(optimum) - abs(last)) < 0.1 * abs(optimum) and abs(
                 optimum + last
             ) < 0.1 * abs(optimum):
-                center, strength, clustered = _component(
-                    residual, psf[origin], mask, None
-                )
+                center, strength, clustered = single
         gain = params["gain"] if clustered else params["hogbomgain"]
         flux = gain * strength
-        if flux == 0:
+        if not np.isfinite(flux):
+            stop = 4
+            break
+        if flux == 0 and gain == 0 and not adaptive and not switched:
             stop = 5
             break
         if clustered:
             previous = center, strength * products.wb.max()
             for lag, weight in products.basis.items():
-                model[tuple(np.add(center, lag))] += flux * weight
+                y, x = center[0] + lag[0], center[1] + lag[1]
+                if 0 <= y < model.shape[0] and 0 <= x < model.shape[1]:
+                    model[y, x] += flux * model_scale * weight
         else:
-            model[center] += flux
+            model[center] += flux * model_scale
         if adaptive:
             residual -= products.subtract(center, flux, clustered)
+            box, _ = _overlap(psf.shape, np.subtract(center, origin))
         else:
             dst, src = _overlap(psf.shape, np.subtract(center, origin))
             residual[dst] -= flux * psf[src]
@@ -424,14 +443,29 @@ def _clean_plane(
             points += 1
             point_run += 1
             trigger += np.float32(params["hogbomgain"])
-            if "autocorr_point_run" in params:
-                switched |= point_run >= params["autocorr_point_run"]
-            else:
-                switched |= trigger > np.float32(params["autotrigger"])
         else:
             scales += 1
             point_run = 0
             trigger = np.float32(0)
+        switch_now = (
+            point_run >= params["autocorr_point_run"]
+            if "autocorr_point_run" in params
+            else trigger > np.float32(params["autotrigger"])
+        )
+        if adaptive and switch_now:
+            switched = True
+            # Permanent Högbom retains the normalized beam, and writes its
+            # entire scale factor to the model (no adaptive flux correction).
+            model_scale = np.sqrt(np.sum(np.square(psf, dtype=np.float64)))
+        if (iteration + 1) % block == 0 or iteration + 1 == limit:
+            peak = np.max(np.abs(np.where(mask != 0, residual, 0) * mask))
+            if not np.isfinite(peak) or peak > 1.1 * minimum:
+                stop = 4
+                break
+            if peak <= threshold:
+                stop = 2
+                break
+            minimum = min(minimum, peak)
     if cache is not None and products is not None:
         cache[key] = dict(products.checkpoint(), signature=signature)
     return points, scales, stop
@@ -502,6 +536,8 @@ class DeconvolverAutocorr(DeconvolverPixels):
             if params[name] < 0:
                 params[name] = fallback
         _check_cubes(residual_cube, psf_cube, model_cube, mask_cube, False)
+        if mask_cube is not None and not np.isfinite(mask_cube).all():
+            raise ValueError("mask_cube must contain finite weights.")
         if residual_cube.dtype not in (np.float32, np.float64) or not (
             model_cube.dtype == residual_cube.dtype == psf_cube.dtype
         ):
@@ -536,7 +572,9 @@ class DeconvolverAutocorr(DeconvolverPixels):
             for idx in np.ndindex(shape):
                 t, f, p = idx
                 psf = psf_cube[t, f, p % psf_cube.shape[2]]
-                mask = region if mask_cube is None else region & (mask_cube[idx] > 0.99)
+                mask = (
+                    region if mask_cube is None else np.where(region, mask_cube[idx], 0)
+                )
                 points[idx], scales[idx], stop[idx] = _clean_plane(
                     residual_cube[idx],
                     psf,

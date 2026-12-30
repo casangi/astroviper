@@ -98,3 +98,38 @@ def test_mask_installation_cannot_hide_nonfinite_values_by_casting(value):
     with pytest.raises(ValueError, match="clean mask contains non-finite"):
         install_clean_mask(image, np.full((2, 2), value))
     xr.testing.assert_identical(image, before)
+
+
+def test_autocorr_file_mask_retains_weights_through_model_update(tmp_path):
+    from astroviper.distributed_applications.imaging.driver_steps import load_clean_mask
+    from astroviper.processing_functions.imaging.model_update.continuum_clean_mask import (
+        continuum_clean_support,
+    )
+    from astroviper.processing_functions.imaging.utils.clean_mask import (
+        cube_clean_mask,
+        positive_mask_for_stop_test,
+    )
+
+    weights = np.array([[0, 0.25], [0.95, 1.0]], dtype=np.float32)
+    path = tmp_path / "weights.npy"
+    np.save(path, weights)
+    loaded = load_clean_mask(path, weights.shape, preserve_weights=True)
+    for mode in (CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD):
+        image = image_with_mask(mode, True, bool)
+        install_clean_mask(image, loaded, preserve_weights=True)
+        beam = xr.ones_like(image.SKY_RESIDUAL)
+        beam.values[..., 0, 1] = 0.1
+        image["PB"] = beam
+        image.attrs["data_groups"]["residual"]["primary_beam"] = "PB"
+        if mode == CUBE_SINGLE_FIELD:
+            effective = cube_clean_mask(image, "residual", 0.2).values
+        else:
+            effective = continuum_clean_support(
+                image, "residual", {"primary_beam_limit": 0.2}, preserve_weights=True
+            )
+        np.testing.assert_array_equal(effective.squeeze(), [[0, 0], [weights[1, 0], 1]])
+        np.testing.assert_array_equal(
+            positive_mask_for_stop_test(image, "residual").MASK.values.squeeze(),
+            weights > 0,
+        )
+        np.testing.assert_array_equal(image.MASK.values.squeeze(), weights)

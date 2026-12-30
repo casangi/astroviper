@@ -13,14 +13,17 @@ from astroviper.utils.param_docs import shares_param_docs
 
 
 @shares_param_docs
-def continuum_clean_support(img_xds, image_data_group_in_name, control_params):
+def continuum_clean_support(
+    img_xds, image_data_group_in_name, control_params, *, preserve_weights=False
+):
     """The pixels of Taylor term zero that may be cleaned, or ``None``.
 
     One support for the stop test (:func:`~astroviper.processing_functions.imaging.model_update.continuum_residual_statistics.build_continuum_residual_imaging_dict`)
     and every model update, so that a plane is never kept going
     for a peak its model update may not clean. A finite primary-beam gain
     must exceed the absolute ``primary_beam_limit``. A supplied CLEAN mask
-    further restricts the support to mask values above 0.5.
+    further restricts the Boolean support to mask values above 0.5. Autocorr-CLEAN
+    requests the mask weights themselves.
 
     Parameters
     ----------
@@ -33,10 +36,13 @@ def continuum_clean_support(img_xds, image_data_group_in_name, control_params):
         Cycle control or model update parameters; ``primary_beam_limit``
         (default 0) is read from it.
 
+    preserve_weights : bool
+        Keep the original mask amplitudes inside primary-beam support.
+
     Returns
     -------
     numpy.ndarray or None
-        Boolean support, shape ``(time, polarization, l, m)``; ``None`` when
+        Mask weights or Boolean support, shape ``(time, polarization, l, m)``; ``None`` when
         the data group has neither a mask nor a primary beam.
     """
     import numpy as np
@@ -47,19 +53,21 @@ def continuum_clean_support(img_xds, image_data_group_in_name, control_params):
     primary_beam_name = group.get("primary_beam")
     support = None
     if mask_name is not None:
-        support = plane_zero(img_xds[mask_name]).broadcast_like(residual_plane) > 0.5
+        support = plane_zero(img_xds[mask_name]).broadcast_like(residual_plane)
+        if not preserve_weights:
+            support = support > 0.5
     if primary_beam_name is not None:
         primary_beam = plane_zero(img_xds[primary_beam_name])
         primary_beam_limit = float(control_params.get("primary_beam_limit", 0.0))
         beam_support = primary_beam_support(
             primary_beam, primary_beam_limit
         ).broadcast_like(residual_plane)
-        support = beam_support if support is None else support & beam_support
+        support = beam_support if support is None else support.where(beam_support, 0)
     if support is None:
         return None
     return np.ascontiguousarray(
         support.transpose("time", "polarization", "l", "m").values,
-        dtype=bool,
+        dtype=None if preserve_weights else bool,
     )
 
 

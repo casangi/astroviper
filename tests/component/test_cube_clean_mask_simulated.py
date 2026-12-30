@@ -82,13 +82,17 @@ def run_cube(simulated, directory, deconvolver, clean_mask):
                         "autothreshold": 0.1,
                         "hogbomgain": 0.1,
                         "autopower": 2,
+                        # Mask weights constrain centers. Keep fitted clusters
+                        # smaller than the separation of the two sources.
+                        "autoxmask": 6,
+                        "autoymask": 6,
                     }
                     if deconvolver == "autocorr"
                     else {}
                 ),
                 "max_iter": 1000,
                 "max_cycles": 20,
-                "max_iter_per_cycle": 200,
+                "max_iter_per_cycle": 10 if deconvolver == "autocorr" else 200,
                 "threshold": 0.0,
                 "gain": 0.1,
                 "psf_sidelobe_factor": 1.0,

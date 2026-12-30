@@ -507,10 +507,10 @@ def imaging_cycle(
     clean_mask : numpy.ndarray or None, optional
         Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:
         the path of a NumPy ``.npy`` file for the distributed applications and
-        the bool plane loaded from it
-        (:func:`~astroviper.distributed_applications.imaging.driver_steps.load_clean_mask`, finite values
-        greater than 0.5) for the layers below. It selects the pixels of every
-        residual plane eligible for CLEAN within the primary-beam cutoff in
+        the plane loaded from it for the layers below. Autocorr-CLEAN retains finite
+        mask weights for component centers and skips a plane if its maximum weight
+        is below 0.9. Other cleaners select mask values greater than 0.5. The
+        primary-beam cutoff also restricts the eligible centers in
         both cube and continuum imaging. Asp measures the noise of its significance test
         (``asp_scale_significance``) outside the pixels it cleans. Without
         ``auto_mask_params``, ``None`` keeps the primary-beam mask.
@@ -690,6 +690,7 @@ def imaging_cycle(
     )
     from astroviper.processing_functions.imaging.utils.clean_mask import (
         install_clean_mask,
+        positive_mask_for_stop_test,
     )
 
     if image_data_variables_keep is None:
@@ -775,7 +776,9 @@ def imaging_cycle(
         timing["T_residual_update"] += t_residual_update
         accumulate_timing(timing, residual_return_df)
         if not model_exists:
-            install_clean_mask(img_xds, clean_mask)
+            install_clean_mask(
+                img_xds, clean_mask, preserve_weights=deconvolver == "autocorr"
+            )
         if auto_mask_params is not None:
             start = time.time()
             threshold_reached = None
@@ -814,7 +817,9 @@ def imaging_cycle(
         # residual update and the residual written is the one tested last.
         start = time.time()
         residual_imaging_dict = IMAGERS[imager].residual_imaging_dict(
-            img_xds,
+            positive_mask_for_stop_test(img_xds, "residual")
+            if deconvolver == "autocorr"
+            else img_xds,
             image_data_group_in_name="residual",
             cycle_control_params=cycle_control_params,
         )
