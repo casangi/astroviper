@@ -20,6 +20,20 @@ from astroviper.utils.value_checks import require_finite_real
 # -----------------------------------------------------------------------------
 
 
+def check_odd_image_size(shape):
+    """Require an odd number of pixels along each of the two spatial axes."""
+    size = np.asarray(shape)
+    if (
+        size.shape != (2,)
+        or size.dtype.kind not in "iu"
+        or np.any(size <= 0)
+        or np.any(size % 2 == 0)
+    ):
+        raise ValueError(
+            f"Autocorr-CLEAN requires odd lengths on both spatial axes, got image_size={shape}."
+        )
+
+
 def check_primary_beam_limit(value, *, corrected_restore=False):
     """Require a finite scalar cutoff in the inclusive interval [0, 1].
 

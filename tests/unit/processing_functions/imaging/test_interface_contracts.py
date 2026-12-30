@@ -330,7 +330,7 @@ def test_every_gridder_returns_the_structures_of_the_family(name):
 def test_every_deconvolver_returns_the_structures_of_its_family(name):
     deconvolver = DECONVOLVERS[name]
     if deconvolver.model_basis == "pixels":
-        n = 16
+        n = 17 if deconvolver.requires_odd_image_size else 16
         yy, xx = np.mgrid[0:n, 0:n]
         psf = np.exp(-((yy - n // 2) ** 2 + (xx - n // 2) ** 2) / (2 * 1.5**2))
         psf = np.broadcast_to(psf, (1, 1, 2, n, n)).copy()

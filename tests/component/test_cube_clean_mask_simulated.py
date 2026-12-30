@@ -63,7 +63,7 @@ def run_cube(simulated, directory, deconvolver, clean_mask):
             ps_store=ps_store,
             image_store=image_store,
             image_params={
-                "image_size": IMAGE_SIZE,
+                "image_size": np.load(clean_mask, mmap_mode="r").shape,
                 "cell_size": CELL_SIZE,
                 "phase_direction": fields.FIELD_PHASE_CENTER_DIRECTION.sel(
                     field_name=fields.attrs["center_field_name"]
@@ -123,7 +123,11 @@ def test_cube_cleans_only_inside_an_explicit_clean_mask(
     tmp_path, simulated, point_source_mask, deconvolver
 ):
     mask, mask_file = point_source_mask
-    image = run_cube(simulated, tmp_path, deconvolver, mask_file)
+    if deconvolver == "autocorr":
+        mask = np.pad(mask, ((0, 1), (0, 1)))
+        mask_file = tmp_path / "odd-mask.npy"
+        np.save(mask_file, mask)
+    image = run_cube(simulated, tmp_path, deconvolver, str(mask_file))
     _, truth = simulated
     boxes = source_boxes()
 

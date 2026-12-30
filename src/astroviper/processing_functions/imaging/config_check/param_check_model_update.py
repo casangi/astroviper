@@ -9,6 +9,7 @@ from astroviper.processing_functions.imaging.config_check.common import (
 )
 from astroviper.processing_functions.imaging.config_check.predicates import (
     check_auto_mask_params,
+    check_odd_image_size,
     check_primary_beam_limit,
     check_taylor_count,
 )
@@ -113,7 +114,9 @@ def check_model_update(config, *, mode, require_complete=False):
     # --- Deconvolver selection ---
     # Each imaging kind has its own set of implemented algorithms.
     if "deconvolver" in config:
-        check_deconvolver(deconvolver, mode=mode)
+        implementation = check_deconvolver(deconvolver, mode=mode)
+        if implementation.requires_odd_image_size and "image_size" in image_params:
+            check_odd_image_size(image_params["image_size"])
 
     # --- Kernel implementations ---
     # Fail before any model plane is changed if a selected implementation is not

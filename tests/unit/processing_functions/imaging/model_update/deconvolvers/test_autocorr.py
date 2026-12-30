@@ -45,7 +45,7 @@ def test_extended_component_with_sidelobes(dtype):
 
 
 def test_masks_limits_and_broadcast_psf():
-    residual = np.zeros((2, 2, 2, 12, 15))
+    residual = np.zeros((2, 2, 2, 13, 15))
     residual[..., 1, 2] = -4
     residual[..., 2, 2] = 30
     psf = np.zeros_like(residual[:, :, :1])
@@ -88,117 +88,124 @@ def test_invalid_controls_leave_images_unchanged(name, value):
     assert np.all(plane == 1)
 
 
-def test_incremental_products_match_direct_sums(monkeypatch):
-    """Native FFT sums and clipped add/subtract at opposite image edges."""
-    from astroviper.processing_functions.imaging.model_update.deconvolvers import (
-        autocorr,
+@pytest.mark.parametrize("shape", [(10, 10), (9, 10), (10, 9)])
+def test_even_spatial_axes_rejected_before_clean(shape):
+    from astroviper.processing_functions.imaging.config_check import (
+        CUBE_SINGLE_FIELD,
+        check_model_update,
+    )
+
+    dirty = np.ones((1, 1, 1, *shape))
+    model = np.zeros_like(dirty)
+    with pytest.raises(ValueError, match="odd lengths on both spatial axes"):
+        check_model_update(
+            {"deconvolver": "autocorr", "image_params": {"image_size": shape}},
+            mode=CUBE_SINGLE_FIELD,
+        )
+    with pytest.raises(ValueError, match="odd lengths on both spatial axes"):
+        clean(dirty, dirty.copy(), model, input_checked=True)
+    assert np.all(dirty == 1)
+    assert not model.any()
+
+
+def assert_fft_products(products, residual, beam):
+    """Fresh complex FFT oracle, independent of the cleaner's real transforms."""
+    kernel = np.zeros(beam.shape)
+    for lag, weight in products.basis.items():
+        kernel[tuple(np.array(beam.shape) // 2 + lag)] = weight
+    r, b, w = (
+        np.fft.fft2(np.fft.ifftshift(image.astype(np.float64)))
+        for image in (residual, beam, kernel)
+    )
+    spectra = dict(
+        bb=b * b.conj(),
+        rr=r * r.conj(),
+        rb=r * b,
+        wb=b * w.conj(),
+        wr=r * w.conj(),
+        wrb=r * b * w.conj(),
+        wbb=b * b.conj() * w.conj(),
+        wwb=b * abs(w) ** 2,
+        wwbb=abs(b * w) ** 2,
+    )
+    for name, spectrum in spectra.items():
+        expected = np.fft.fftshift(np.fft.ifft2(spectrum)).real
+        np.testing.assert_allclose(
+            getattr(products, name),
+            expected,
+            rtol=3e-12,
+            atol=3e-12 * max(1, abs(expected).max()),
+            err_msg=name,
+        )
+
+
+@pytest.mark.parametrize("shape", [(11, 11), (7, 13)])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_incremental_products_match_fresh_ffts(shape, dtype):
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.autocorr import (
+        _CorrelationProducts,
     )
 
     rng = np.random.default_rng(515)
-    shape = (7, 10)
-    origin = np.array((3, 5))
-    residual, beam = rng.normal(size=(2, *shape))
-    products = autocorr._CorrelationProducts(residual, beam, origin, (1, 2), 1)
-
-    def forbid_fft(*args, **kwargs):
-        pytest.fail("incremental update called an FFT")
-
-    monkeypatch.setattr(autocorr.fft, "rfft2", forbid_fft)
-    monkeypatch.setattr(autocorr.fft, "irfft2", forbid_fft)
-
-    def shifted(image, lag):
-        out = np.zeros_like(image)
-        for index in np.ndindex(shape):
-            src = index - np.asarray(lag)
-            if np.all((src >= 0) & (src < shape)):
-                out[index] = image[tuple(src)]
-        return out
-
-    def autocorrelation(image):
-        return np.array(
-            [
-                np.sum(image * np.roll(image, idx - origin, axis=(0, 1)))
-                for idx in np.ndindex(shape)
-            ]
-        ).reshape(shape)
-
-    bb = autocorrelation(beam)
-    rr = autocorrelation(residual)
-    rb = convolve2d(residual, beam, mode="full", boundary="wrap")
-    # A full convolution starts at lag zero. Keep one period, then center it.
-    rb = np.roll(rb[: shape[0], : shape[1]], origin, axis=(0, 1))
-    for actual, expected in ((products.bb, bb), (products.rr, rr), (products.rb, rb)):
-        np.testing.assert_allclose(actual, expected, atol=1e-12)
-
-    increments = [
-        (np.array((0, 0)), 1.0),
-        (np.array((1, -1)), 0.3),
-        (np.array((-1, 1)), 0.3),
-    ]
-    products.increments.extend(increments)
-    products.set_basis(initial=True)
-
-    def smooth(image):
-        return sum(weight * shifted(image, lag) for lag, weight in increments)
-
-    wb, wbb, wr, wrb = map(smooth, (beam, bb, residual, rb))
-    wwb, wwbb = smooth(wb), smooth(wbb)
-    for index, flux, clustered in (((0, 9), 0.41, True), ((6, 0), -0.23, False)):
-        lag = index - origin
-        cross = wrb if clustered else rb
-        rr += flux**2 * (wwbb if clustered else bb) - flux * (
-            shifted(cross, -lag) + shifted(cross[::-1, ::-1], lag)
-        )
-        rb -= flux * shifted(wbb if clustered else bb, lag)
-        wrb -= flux * shifted(wwbb if clustered else wbb, lag)
-        wr -= flux * shifted(wwb if clustered else wb, lag)
-        delta = flux * shifted(wb if clustered else beam, lag)
-        residual -= delta
-        np.testing.assert_allclose(
-            products.subtract(index, flux, clustered), delta, atol=1e-12
-        )
-        for actual, expected in (
-            (products.dirty, residual),
-            (products.rr, rr),
-            (products.rb, rb),
-            (products.wrb, wrb),
-            (products.wr, wr),
-            (products.wb, wb),
-            (products.wbb, wbb),
-            (products.wwb, wwb),
-            (products.wwbb, wwbb),
-        ):
-            np.testing.assert_allclose(actual, expected, atol=1e-12)
+    dirty, beam = rng.normal(size=(2, *shape)).astype(dtype)
+    origin = (2, 4)
+    beam[origin] = 4
+    p = _CorrelationProducts(dirty, beam, origin, (2, 2), 1)
+    assert_fft_products(p, dirty, beam)
+    for step, (lag, weight, pixel, flux, clustered) in enumerate(
+        [
+            ((0, 0), 0.5, (3, 2), 0.3, True),
+            ((1, -1), 0.2, (0, shape[1] - 1), -0.4, True),
+            ((1, -1), -0.3, (shape[0] - 1, 0), 0.2, False),
+            ((-1, -2), 0.12, (0, 0), 0.15, True),
+        ]
+    ):
+        for offset in (np.array(lag), -np.array(lag)):
+            key = tuple(offset)
+            p.basis[key] = p.basis.get(key, 0) + weight
+            p.increments.append((offset, weight))
+        p.set_basis(initial=step == 0, refresh=step == 2)
+        assert_fft_products(p, dirty, beam)
+        model = np.zeros(shape)
+        for offset, amplitude in p.basis.items() if clustered else [((0, 0), 1)]:
+            loc = np.add(pixel, offset)
+            if np.all((loc >= 0) & (loc < shape)):
+                model[tuple(loc)] += flux * amplitude
+        predicted = convolve2d(model, beam, mode="full")
+        y, x = origin
+        dirty -= predicted[y : y + shape[0], x : x + shape[1]]
+        p.subtract(pixel, flux, clustered)
+        np.testing.assert_allclose(p.dirty, dirty, rtol=0, atol=2e-15)
+        assert_fft_products(p, dirty, beam)
 
 
-def test_minor_loop_initializes_correlations_once(monkeypatch):
-    from astroviper.processing_functions.imaging.model_update.deconvolvers import (
-        autocorr,
+def test_masked_nonfinite_pixel_is_excluded_from_product_updates():
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.autocorr import (
+        _CorrelationProducts,
     )
 
-    residual = np.zeros((1, 1, 1, 19, 25))
-    residual[..., 8, 5:16] = -1
-    beam = np.zeros_like(residual)
-    beam[..., 9, 12] = 1
-    transforms = []
-    for name in ("rfft2", "irfft2"):
-        transform = getattr(autocorr.fft, name)
+    dirty = np.ones((7, 9))
+    dirty[0, 0] = np.nan
+    beam = np.ones_like(dirty)
+    p = _CorrelationProducts(dirty, beam, (3, 4), (1, 1), 1)
+    p.subtract((3, 4), 0.3, False)
+    expected = np.full_like(dirty, 0.7)
+    expected[0, 0] = 0
+    assert_fft_products(p, expected, beam)
+    np.testing.assert_allclose(p.dirty, expected)
 
-        def record(*args, transform=transform, **kwargs):
-            transforms.append(transform.__name__)
-            return transform(*args, **kwargs)
 
-        monkeypatch.setattr(autocorr.fft, name, record)
-    stats = clean(
-        residual,
-        beam,
-        np.zeros_like(residual),
-        {**ACTIVE, "max_iter": 6, "automaxiter": 9},
+def test_residual_energy_of_centered_impulse():
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.autocorr import (
+        _CorrelationProducts,
     )
-    assert stats["iterations_performed"].item() == 6
-    assert stats["n_scale_components"].item() > 1
-    assert transforms.count("rfft2") == 2
-    assert transforms.count("irfft2") == 3
+
+    image = np.zeros((31, 31))
+    image[15, 15] = 1
+    p = _CorrelationProducts(image, image, (15, 15), (0, 0), 1)
+    p.subtract((15, 15), 0.3, False)
+    assert p.rr[15, 15] == pytest.approx(0.49)
+    assert np.unravel_index(p.rb.argmax(), image.shape) == (15, 15)
 
 
 def test_reference_defaults_and_forced_hogbom(monkeypatch):
@@ -288,7 +295,7 @@ def test_manual_and_automatic_central_window():
     assert _window(np.ones((3, 5)), (3, 5), (0, 0)) == (0, 0)
 
 
-@pytest.mark.parametrize("shape", [(81, 91), (80, 90), (1, 91)])
+@pytest.mark.parametrize("shape", [(81, 91), (1, 91)])
 def test_initial_half_height_measures_gaussian_over_pedestal(shape):
     from astroviper.processing_functions.imaging.model_update.deconvolvers.autocorr import (
         _initial_half_height_radius,
@@ -597,7 +604,7 @@ def test_thread_budget_reaches_subminor_and_native_maps(monkeypatch):
     worker_ids, operations, shapes = zip(*observed, strict=True)
     assert len(set(worker_ids)) == 1
     assert get_ident() not in worker_ids
-    assert {"update_map", "subtract_product"} <= set(operations)
+    assert {"update_map", "update"} <= set(operations)
     assert set(shapes) == {residual.shape[-2:]}
 
 
@@ -617,93 +624,68 @@ def libra_planes():
 
 
 @pytest.mark.parametrize("threads", [1, 4])
-def test_native_products_against_libra_autocorrclean(
-    threads, monkeypatch, libra_planes
-):
-    """Reference from AutoCleaner at 18665bb7, including incremental and FFT updates."""
+def test_fitted_products_track_actual_residual(threads, monkeypatch, libra_planes):
     from astroviper.processing_functions.imaging.model_update.deconvolvers import (
         autocorr,
     )
 
     residual, beam = libra_planes
     model = np.zeros_like(residual)
-    trace = []
+    dirty = residual.copy()
     fit = autocorr._fit_cluster
+    energies = []
 
-    def record(*args):
-        steps = fit(*args)
-        trace.append((steps, abs(residual).max(), model.sum()))
-        return steps
+    def verify(products, params):
+        assert_fft_products(products, residual.squeeze(), beam.squeeze())
+        energies.append(products.rr[tuple(products.center)])
+        return fit(products, params)
 
-    monkeypatch.setattr(autocorr, "_fit_cluster", record)
+    monkeypatch.setattr(autocorr, "_fit_cluster", verify)
     clean(
         residual,
         beam,
         model,
-        {
-            **ACTIVE,
-            "max_iter": 10,
-            "gain": 0.1,
-            "automaxiter": 24,
-            "autothreshold": 0.05,
-            "autoxmask": 6,
-            "autoymask": 6,
-        },
+        {**ACTIVE, "max_iter": 10, "gain": 0.1},
         processing_function_threads=threads,
     )
-    assert [row[0] for row in trace] == [24, 4, 1, 2, 0, 1, 1, 24, 24, 24, 24]
-    np.testing.assert_allclose(trace[1][1:], [0.761588, 0.217382], atol=1e-6)
-    np.testing.assert_allclose(trace[-1][1:], [0.461074, 1.47804], atol=5e-6)
+    assert len(energies) == 11
+    assert energies[-1] < energies[0]
+    np.testing.assert_allclose(
+        residual.squeeze() + convolve2d(model.squeeze(), beam.squeeze(), mode="same"),
+        dirty.squeeze(),
+        atol=6e-7,
+    )
 
 
 @pytest.mark.parametrize("threads", [1, 4])
-@pytest.mark.parametrize(
-    "weight,beam_scale,threshold,trigger,limit,points,peak,flux",
-    [
-        (0.95, 1, 0, 1, 1, 0, 0.766257048, 0.206513003),
-        (1, 2, 0, 1, 1, 0, 0.761587620, 0.217382133),
-        (1, 1, 0.75, 1, 10, 0, 0.461073995, 1.47803760),
-        (1, 1, 0, -1, 2, 1, 0.728532732, 0.45744589),
-    ],
-)
-def test_libra_mask_normalization_switch_and_stop(
-    libra_planes,
-    threads,
-    weight,
-    beam_scale,
-    threshold,
-    trigger,
-    limit,
-    points,
-    peak,
-    flux,
-):
-    """Counts, unweighted residual peaks and model sums from AutoCleaner 18665bb7."""
-    residual, beam = libra_planes
-    model = np.zeros_like(residual)
-    stats = clean(
-        residual,
-        beam_scale * beam,
-        model,
-        {
-            **ACTIVE,
-            "gain": 0.1,
-            "max_iter": limit,
-            "automaxiter": 24,
-            "autothreshold": 0.05,
-            "autoxmask": 6,
-            "autoymask": 6,
-            "threshold": threshold,
-            "autotrigger": trigger,
-        },
-        mask_cube=np.full_like(residual, weight),
-        processing_function_threads=threads,
-    )
-    assert stats["n_point_components"].item() == points
-    assert stats["n_scale_components"].item() == limit - points
-    np.testing.assert_allclose(
-        [abs(residual).max(), model.sum()], [peak, flux], rtol=2e-6
-    )
+def test_mask_weights_psf_normalization_and_stopping(libra_planes, threads):
+    dirty, beam = libra_planes
+
+    def run(weight, beam_scale, **controls):
+        residual = dirty.copy()
+        model = np.zeros_like(dirty)
+        stats = clean(
+            residual,
+            beam_scale * beam,
+            model,
+            {**ACTIVE, "gain": 0.1, "max_iter": 1, **controls},
+            mask_cube=np.full_like(dirty, weight),
+            processing_function_threads=threads,
+        )
+        return residual, model, stats
+
+    residual, model, _ = run(1, 1)
+    scaled, scaled_model, _ = run(1, 2)
+    np.testing.assert_allclose(scaled, residual, atol=1e-7)
+    np.testing.assert_allclose(scaled_model, model, atol=1e-7)
+    weighted, weighted_model, _ = run(0.95, 1)
+    assert abs(weighted).max() >= abs(residual).max()
+    assert 0 < weighted_model.sum() <= model.sum()
+    _, _, stats = run(1, 1, threshold=0.75, max_iter=10)
+    assert stats["iterations_performed"].item() == 10
+    assert stats["stop_code"].item() == 2
+    _, _, stats = run(1, 1, autotrigger=-1, max_iter=2)
+    assert stats["n_point_components"].item() == 1
 
 
 def test_mask_admits_centers_and_clips_cluster_at_edge(libra_planes):

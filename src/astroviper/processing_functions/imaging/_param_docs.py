@@ -970,7 +970,8 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         '  deconvolvers of cube imaging only: ``deconvolver="asp"`` and\n'
         "  continuum imaging raise ``ValueError``. Default ``False``. No CASA\n"
         "  equivalent.\n"
-        "- Autocorr-CLEAN uses the LibRA synthesis controls. ``autothreshold`` is\n"
+        "- Autocorr-CLEAN requires odd lengths on both image axes and uses the\n"
+        "  LibRA synthesis controls. ``autothreshold`` is\n"
         "  the fractional subminor stopping threshold, ``automaxiter`` the cap,\n"
         "  ``autogain`` the subminor gain and ``hogbomgain`` the point gain. All\n"
         "  four default to zero. Set positive gains and a positive cap to clean\n"

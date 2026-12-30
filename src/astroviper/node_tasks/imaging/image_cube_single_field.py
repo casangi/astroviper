@@ -1031,7 +1031,8 @@ def image_cube_single_field(
           deconvolvers of cube imaging only: ``deconvolver="asp"`` and
           continuum imaging raise ``ValueError``. Default ``False``. No CASA
           equivalent.
-        - Autocorr-CLEAN uses the LibRA synthesis controls. ``autothreshold`` is
+        - Autocorr-CLEAN requires odd lengths on both image axes and uses the
+          LibRA synthesis controls. ``autothreshold`` is
           the fractional subminor stopping threshold, ``automaxiter`` the cap,
           ``autogain`` the subminor gain and ``hogbomgain`` the point gain. All
           four default to zero. Set positive gains and a positive cap to clean

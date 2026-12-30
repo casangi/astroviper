@@ -85,7 +85,7 @@ def model_update_checkpoint(enabled, image_store, image, mode, *, fresh_model=Fa
             digest.update(values.dtype.str.encode())
             digest.update(values.tobytes())
     fs, root = fsspec.core.url_to_fs(str(image_store).rstrip("/") + ".autocorr")
-    path = f"{root}/v2-{mode}-{digest.hexdigest()}.npz"
+    path = f"{root}/v3-{mode}-{digest.hexdigest()}.npz"
     existing = fs.exists(path)
     if existing:
         try:

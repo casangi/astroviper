@@ -144,7 +144,9 @@ def run_continuum_clean(
             image_store=image_store,
             primary_beam_params={"telescope": "vla"},
             image_params={
-                "image_size": IMAGE_SIZE,
+                "image_size": [n + 1 for n in IMAGE_SIZE]
+                if deconvolver == "autocorr"
+                else IMAGE_SIZE,
                 "cell_size": CELL_SIZE,
                 "phase_direction": fields.FIELD_PHASE_CENTER_DIRECTION.sel(
                     field_name=fields.attrs["center_field_name"]

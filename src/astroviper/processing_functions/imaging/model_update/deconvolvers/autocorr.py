@@ -2,8 +2,8 @@
 
 As in LibRA's AutoCleaner, a subminor CLEAN of the residual autocorrelation
 with the beam autocorrelation builds a centrosymmetric cluster of pixels.
-FFTs use the native image grid. Incremental updates translate the previous
-products with shifts clipped at the image boundary.
+Correlation lags are periodic on the native odd grid. Image-domain model
+components and their translated PSFs are clipped at the image boundary.
 """
 
 import hashlib
@@ -13,6 +13,9 @@ from contextlib import nullcontext
 import numpy as np
 
 from astroviper.processing_functions import fft
+from astroviper.processing_functions.imaging.config_check.predicates import (
+    check_odd_image_size,
+)
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_base import (
     DeconvolverPixels,
 )
@@ -121,7 +124,6 @@ def _initial_half_height_radius(acf):
     rows, cols = np.nonzero(basin & (acf >= background + (peak - background) * 0.5))
     if not rows.size:
         return (0, 0)
-    # Omit the unpaired Nyquist lags on even axes.
     ry = min(max(cy - rows.min(), rows.max() - cy), (acf.shape[0] - 1) // 2)
     rx = min(max(cx - cols.min(), cols.max() - cx), (acf.shape[1] - 1) // 2)
     box = basin[cy - ry : cy + ry + 1, cx - rx : cx + rx + 1]
@@ -170,18 +172,20 @@ class _CorrelationProducts:
         saved=None,
         pool=None,
     ):
+        check_odd_image_size(residual.shape)
+        self.dtype = residual.dtype
         self.pool = pool
         self.origin = np.asarray(origin)
         self.center = np.asarray(residual.shape) // 2
         self.beam = np.asarray(psf, dtype=np.float64)
         self.dirty = np.array(residual, dtype=np.float64, copy=True)
-        self.dirty[~np.isfinite(residual)] = 0
-        self.fft_kwargs = dict(
-            s=residual.shape, fft_backend="scipy", processing_function_threads=threads
-        )
+        finite = np.isfinite(residual)
+        self.valid = True if finite.all() else finite
+        self.dirty[~finite] = 0
+        self.threads = threads
 
         self.beam_fft = self._fft(self.beam) if saved is None else saved["beam_fft"]
-        rf = self._fft(self.dirty)
+        self.residual_fft = rf = self._fft(self.dirty)
         self.bb = (
             self._inverse(self.beam_fft * self.beam_fft.conj())
             if saved is None
@@ -218,18 +222,31 @@ class _CorrelationProducts:
         )
         self.increments = []
         if saved is None:
+            self.basis_fft = np.zeros_like(rf)
             self.wr = np.zeros_like(self.beam)
             self.wrb = np.zeros_like(self.beam)
         else:
-            wf = self._basis_fft()
+            self.basis_fft = wf = self._basis_fft()
             self.wr = self._inverse(rf * wf.conj())
-            self.wrb = self._inverse(self._fft(self.rb) * wf.conj())
+            self.wrb = self._inverse(rf * self.beam_fft * wf.conj())
 
     def _fft(self, image):
-        return fft.rfft2(image, **self.fft_kwargs)
+        return fft.rfft2(
+            fft.ifftshift(image),
+            s=self.beam.shape,
+            fft_backend="scipy",
+            processing_function_threads=self.threads,
+        )
 
     def _inverse(self, spectrum):
-        return fft.fftshift(fft.irfft2(spectrum, **self.fft_kwargs))
+        return fft.fftshift(
+            fft.irfft2(
+                spectrum,
+                s=self.beam.shape,
+                fft_backend="scipy",
+                processing_function_threads=self.threads,
+            )
+        )
 
     def checkpoint(self):
         return {
@@ -256,28 +273,32 @@ class _CorrelationProducts:
     def set_basis(self, *, initial=False, refresh=False):
         """Advance the six products from signed increments or rebuild them by FFT."""
         if refresh:
-            wf = self._basis_fft()
+            self.basis_fft = wf = self._basis_fft()
             self.wb = self._inverse(self.beam_fft * wf.conj())
-            self.wbb = self._inverse(self._fft(self.bb) * wf.conj())
-            self.wr = self._inverse(self._fft(self.dirty) * wf.conj())
-            self.wrb = self._inverse(self._fft(self.rb) * wf.conj())
-            self.wwb = self._inverse(self._fft(self.wb) * wf)
-            self.wwbb = self._inverse(self._fft(self.wbb) * wf)
+            self.wbb = self._inverse(abs(self.beam_fft) ** 2 * wf.conj())
+            self.wwb = self._inverse(self.beam_fft * abs(wf) ** 2)
+            self.wwbb = self._inverse(abs(self.beam_fft * wf) ** 2)
+            self.wr = self._inverse(self.residual_fft * wf.conj())
+            self.wrb = self._inverse(self.residual_fft * self.beam_fft * wf.conj())
         elif self.increments:
+            # Each subminor step contributes a matched pair, so the old and
+            # new kernels are symmetric. Both cross terms use the same shift.
+            weights = {}
+            for lag, weight in self.increments:
+                key = tuple(lag)
+                weights[key] = weights.get(key, 0.0) + weight
+
+            def add_kernel(dest, source):
+                for lag, weight in weights.items():
+                    shifted = np.roll(source, lag, axis=(0, 1)) if any(lag) else source
+                    dest += weight * shifted
 
             def update(linear, source, quadratic=None):
-                for lag, weight in self.increments:
-                    # Correlation adds the inverse shift to the linear map.
-                    # Read the old map for both cross terms before changing it.
-                    if quadratic is not None and not initial:
-                        quadratic += (weight * weight) * source
-                        _add_shift(quadratic, linear, lag, weight)
-                        _add_shift(quadratic, linear[::-1, ::-1], -lag, weight)
-                    _add_shift(linear, source, -lag, weight)
-                if quadratic is not None and initial:
-                    # The initial quadratic convolution uses the completed map.
-                    for lag, weight in self.increments:
-                        _add_shift(quadratic, linear, lag, weight)
+                if quadratic is not None and not initial:
+                    add_kernel(quadratic, linear)
+                add_kernel(linear, source)
+                if quadratic is not None:
+                    add_kernel(quadratic, linear)
 
             _update_together(
                 self.pool,
@@ -287,39 +308,45 @@ class _CorrelationProducts:
                 (self.wr, self.dirty),
                 (self.wrb, self.rb),
             )
+            # The DFT of a lag impulse is a phase ramp. Combine paired lags
+            # as a real cosine, including the zero-lag coefficient just once.
+            for (y, x), weight in weights.items():
+                if (y, x) == (0, 0):
+                    self.basis_fft += weight
+                elif (y, x) > (0, 0):
+                    ky = fft.fftfreq(self.beam.shape[0])[:, None]
+                    kx = fft.rfftfreq(self.beam.shape[1])
+                    self.basis_fft += 2 * weight * np.cos(2 * np.pi * (ky * y + kx * x))
         self.increments.clear()
 
     def subtract(self, center, flux, clustered):
-        """Advance native products using clipped shifts of the old cross map."""
-        response, cross, power = (
-            (self.wb, self.wrb, self.wwbb)
-            if clustered
-            else (self.beam, self.rb, self.bb)
-        )
-        lag = np.asarray(center) - self.center
-        # These two shifts must both read the cross map before its update.
-        self.rr += flux**2 * power
-        _add_shift(self.rr, cross, -lag, -flux)
-        _add_shift(self.rr, cross[::-1, ::-1], lag, -flux)
-        beam_shift = np.asarray(center) - self.origin
+        """Advance the residual spectrum by the actual finite-image subtraction."""
         delta = np.zeros_like(self.dirty)
+        components = self.basis.items() if clustered else [((0, 0), 1.0)]
+        for lag, weight in components:
+            pixel = np.add(center, lag)
+            if np.all((0 <= pixel) & (pixel < self.dirty.shape)):
+                _add_shift(delta, self.beam, pixel - self.origin, flux * weight)
 
-        def subtract_product(dest, source, shift):
-            if dest is self.dirty:
-                _add_shift(delta, source, shift, flux)
-                dest -= delta
-            else:
-                _add_shift(dest, source, shift, -flux)
-
-        _update_together(
-            self.pool,
-            subtract_product,
-            (self.dirty, response, beam_shift),
-            (self.rb, self.wbb if clustered else self.bb, lag),
-            (self.wrb, self.wwbb if clustered else self.wbb, lag),
-            (self.wr, self.wwb if clustered else self.wb, beam_shift),
-        )
-        return delta
+        # Use the change representable in the caller's residual dtype. A PSF
+        # clipped at the edge has a different spectrum from a periodic shift.
+        updated = (self.dirty - delta).astype(self.dtype)
+        if self.valid is not True:
+            updated[~self.valid] = 0
+        np.subtract(self.dirty, updated, out=delta)
+        self.dirty[:] = updated
+        self.residual_fft -= self._fft(delta)
+        rf = self.residual_fft
+        self.rr = self._inverse(rf * rf.conj())
+        self.rb = self._inverse(rf * self.beam_fft)
+        if len(self.basis) == 1 and (0, 0) in self.basis:
+            weight = self.basis[(0, 0)]
+            self.wr = self.dirty * weight
+            self.wrb = self.rb * weight
+        else:
+            filtered = rf * self.basis_fft.conj()
+            self.wr = self._inverse(filtered)
+            self.wrb = self._inverse(filtered * self.beam_fft)
 
 
 def _fit_cluster(products, params):
@@ -334,6 +361,7 @@ def _fit_cluster(products, params):
             powered = factor**power
             for lag in products.basis:
                 products.basis[lag] *= powered
+            products.basis_fft *= powered
             for array in (products.wb, products.wbb, products.wr, products.wrb):
                 array *= powered
             for array in (products.wwb, products.wwbb):
@@ -344,16 +372,24 @@ def _fit_cluster(products, params):
     steps = 0
 
     def update_map(dest, sign, lag, delta):
-        _add_shift(dest, products.fit_beam, lag, sign * delta)
-        _add_shift(dest, products.fit_beam, -lag, sign * delta)
+        for shift in (lag, -lag):
+            shifted = (
+                np.roll(products.fit_beam, shift, axis=(0, 1))
+                if np.any(shift)
+                else products.fit_beam
+            )
+            dest += sign * delta * shifted
 
     for _ in range(params["automaxiter"]):
         high = np.unravel_index(window.argmax(), window.shape)
         low = np.unravel_index(window.argmin(), window.shape)
         if max(abs(window[low]), abs(window[high])) <= threshold:
             break
-        # AutoCleaner tests the window-relative minimum against window_basis.
-        index = low if -window[low] >= window[high] and products.support[low] else high
+        index = (
+            low
+            if -window[low] >= window[high] and products.support[products.window][low]
+            else high
+        )
         lag = np.subtract(index, products.radius)
         delta = params["autogain"] * window[index]
         powered = np.sign(delta) * abs(delta) ** power
@@ -363,9 +399,7 @@ def _fit_cluster(products, params):
             products.increments.append((offset, powered))
         position = products.center + lag
         products.support[tuple(position)] = True
-        reflected = np.asarray(target.shape) - position
-        if np.all(reflected < target.shape):
-            products.support[tuple(reflected)] = True
+        products.support[tuple(products.center - lag)] = True
         _update_together(
             products.pool, update_map, (target, -1, lag, delta), (fitted, 1, lag, delta)
         )
@@ -392,6 +426,10 @@ def _component(residual, single, point_peak, center, filtered_peak, products):
     norm = np.linalg.norm(list(products.basis.values()))
     curvature = products.wwb.max()
     beam_peak = products.wb.max()
+    one_tap = len(products.basis) == 1 and products.basis.get((0, 0), 0) > 0
+    if one_tap:
+        center = single[0]
+        filtered_peak = point_peak * norm
     if abs(filtered_peak) < abs(point_peak) * norm or curvature <= 0 or beam_peak <= 0:
         return single
     strength = filtered_peak / curvature
@@ -435,7 +473,6 @@ def _clean_plane(
     stop = 1
     for iteration in range(limit):
         if iteration % block == 0:
-            box = mask_box
             point_work.fill(0)
             cluster_work.fill(0)
             previous = None
@@ -446,7 +483,9 @@ def _clean_plane(
             signature = (
                 psf.shape,
                 psf.dtype.str,
-                hashlib.blake2b(psf.tobytes(), digest_size=16).hexdigest(),
+                hashlib.blake2b(
+                    psf.tobytes(), digest_size=16, person=b"autocorr-v3"
+                ).hexdigest(),
                 "initial_half_height"
                 if initial_half_height
                 else tuple(map(int, requested)),
@@ -474,11 +513,11 @@ def _clean_plane(
             if saved is None:
                 _fit_cluster(products, params)
                 products.set_basis(initial=True)
-        point, point_peak = _peak(point_work, residual, mask, box)
+        point, point_peak = _peak(point_work, residual, mask, mask_box)
         single = point, point_peak / psf_peak, False
         center, strength, clustered = single
         if adaptive:
-            center, filtered_peak = _peak(cluster_work, products.wr, mask, box)
+            center, filtered_peak = _peak(cluster_work, products.wr, mask, mask_box)
             center, strength, clustered = _component(
                 residual, single, point_peak, center, filtered_peak, products
             )
@@ -506,8 +545,8 @@ def _clean_plane(
         else:
             model[center] += flux * model_scale
         if adaptive:
-            residual -= products.subtract(center, flux, clustered)
-            box, _ = _overlap(psf.shape, np.subtract(center, origin))
+            products.subtract(center, flux, clustered)
+            np.copyto(residual, products.dirty, where=products.valid)
         else:
             dst, src = _overlap(psf.shape, np.subtract(center, origin))
             residual[dst] -= flux * psf[src]
@@ -556,6 +595,7 @@ class DeconvolverAutocorr(DeconvolverPixels):
     label = "Autocorr-CLEAN"
     imaging_kinds = ("cube", "continuum")
     own_controls = (*DEFAULTS, *ALIASES, "autocorr_point_run")
+    requires_odd_image_size = True
     reuses_correlation_products = True
     peak_residual_can_rise = True
 
@@ -614,6 +654,7 @@ class DeconvolverAutocorr(DeconvolverPixels):
             if params[name] < 0:
                 params[name] = fallback
         _check_cubes(residual_cube, psf_cube, model_cube, mask_cube, False)
+        check_odd_image_size(residual_cube.shape[-2:])
         if mask_cube is not None and not np.isfinite(mask_cube).all():
             raise ValueError("mask_cube must contain finite weights.")
         if residual_cube.dtype not in (np.float32, np.float64) or not (
