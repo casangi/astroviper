@@ -20,7 +20,7 @@
         },
         "deconvolver": {
             "type": ["str"],
-            "allowed": ["hogbom", "asp", "mtmfs"]
+            "allowed": ["hogbom", "asp", "autocorr", "mtmfs"]
         },
         "continuum_mode": {
             "type": ["str"],

@@ -1453,7 +1453,7 @@ def residual_update_continuum_single_field(
           without one), so the record grows by seven float64 values per
           component. Asp counts in ``iter_done`` the iteration that ends a
           model update on one of its tests, which subtracts nothing. A
-          debugging and tuning tool for every deconvolver: the images are the
+          debugging and tuning tool for Asp, Högbom and MT-MFS: the images are the
           same to the bit with and without it, and the RMS comes from the sum
           of squares the peak search makes anyway, so it costs no extra pass
           over the image per component. Default ``False``. No CASA equivalent.
@@ -1472,6 +1472,18 @@ def residual_update_continuum_single_field(
           deconvolvers of cube imaging only: ``deconvolver="asp"`` and
           continuum imaging raise ``ValueError``. Default ``False``. No CASA
           equivalent.
+        - Autocorr-CLEAN uses the LibRA synthesis controls. ``autothreshold`` is
+          the fractional subminor stopping threshold, ``automaxiter`` the cap,
+          ``autogain`` the subminor gain and ``hogbomgain`` the point gain. All
+          four default to zero. Set positive gains and a positive cap to clean
+          adaptively. ``autopower`` (1) is applied per fitted increment.
+          ``autohogbom`` (False) starts directly in point mode. Consecutive
+          point gains exceeding ``autotrigger`` (1) switch to point mode.
+          ``autoxmask`` and ``autoymask`` are lag half-widths in pixels; two
+          zeros select the window from the first negative axis/diagonal lags.
+          ``autocorr_refresh_steps`` (10) is the minimum number of actual
+          subminor steps in a basis update that triggers an FFT rebuild. Zero
+          rebuilds after every adaptive basis update.
         - ``asp_stop_after_hogbom_run`` : If ``True``, an Asp model update ends
           after each of its Hogbom runs (51 or 510 point components) unless
           the RMS of the residual has fallen, by less than a factor 1.5, since
@@ -4132,21 +4144,29 @@ def model_update_continuum_single_field(
         model.attrs = previous_model.attrs.copy()
         img_xds["SKY_MODEL"] = model
 
-    (
-        deconvolve_dict,
-        model_update_return_df,
-    ) = imager.model_update(
+    from astroviper.utils.io.autocorr_checkpoint import model_update_checkpoint
+
+    with model_update_checkpoint(
+        DECONVOLVERS[deconvolver].reuses_correlation_products,
+        input_params.get("image_store"),
         img_xds,
-        deconvolver,
-        deconvolve_params,
-        processing_function_threads=processing_function_threads,
-        image_data_group_in_name=image_data_group_in_name,
-        image_data_group_out_name=image_data_group_out_name,
-        kernels=input_params.get("kernels"),
-        input_checked=True,
-        product_config=input_params,
-        hessian_cache=hessian_cache,
-    )
+        imager.name,
+    ):
+        (
+            deconvolve_dict,
+            model_update_return_df,
+        ) = imager.model_update(
+            img_xds,
+            deconvolver,
+            deconvolve_params,
+            processing_function_threads=processing_function_threads,
+            image_data_group_in_name=image_data_group_in_name,
+            image_data_group_out_name=image_data_group_out_name,
+            kernels=input_params.get("kernels"),
+            input_checked=True,
+            product_config=input_params,
+            hessian_cache=hessian_cache,
+        )
     copy_residual_statistics(deconvolve_dict, residual_imaging_dict)
 
     timing["T_model_update"] = time.time() - start

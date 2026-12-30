@@ -17,6 +17,9 @@ from astroviper.processing_functions.imaging.config_check.param_check_model_upda
 from astroviper.processing_functions.imaging.model_update.deconvolvers.aspclean.deconvolver_asp import (
     DeconvolverAsp,
 )
+from astroviper.processing_functions.imaging.model_update.deconvolvers.autocorr import (
+    DeconvolverAutocorr,
+)
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_base import (
     Deconvolver,
 )
@@ -38,6 +41,7 @@ from astroviper.utils.interface import Interface
 CONSTANTS = {
     "hogbom": ("pixels", ("cube", "continuum")),
     "hogbom_many_threads": ("pixels", ("cube",)),
+    "autocorr": ("pixels", ("cube", "continuum")),
     "asp": ("pixels", ("cube", "continuum")),
     "mtmfs": ("taylor_terms", ("continuum",)),
 }
@@ -48,6 +52,7 @@ CONSTANTS = {
 CAPABILITIES = {
     "hogbom": ("Högbom", (1, 1), True, True, False),
     "hogbom_many_threads": ("Högbom (many threads)", (1, 1), True, True, False),
+    "autocorr": ("Autocorr-CLEAN", (1, 1), False, False, True),
     "asp": ("Asp", (1, 1), True, False, True),
     "mtmfs": ("MT-MFS", (2, 4), True, False, False),
 }
@@ -70,6 +75,7 @@ def test_registry_maps_the_names_to_the_deconvolvers():
         ("hogbom", DeconvolverHogbom),
         ("hogbom_many_threads", DeconvolverHogbomManyThreads),
         ("asp", DeconvolverAsp),
+        ("autocorr", DeconvolverAutocorr),
         ("mtmfs", DeconvolverMtmfs),
     ]
 
@@ -93,13 +99,13 @@ def test_every_registered_deconvolver_declares_its_basis_and_imaging_kinds(name)
             CUBE_SINGLE_FIELD,
             "mtmfs",
             "Deconvolution algorithm 'mtmfs' not recognized; cube deconvolver must be "
-            "one of ('hogbom', 'hogbom_many_threads', 'asp'); received 'mtmfs'.",
+            "one of ('hogbom', 'hogbom_many_threads', 'asp', 'autocorr'); received 'mtmfs'.",
         ),
         (
             CONTINUUM_SINGLE_FIELD,
             "hogbom_many_threads",
             "Deconvolution algorithm 'hogbom_many_threads' not recognized; continuum "
-            "deconvolver must be one of ('hogbom', 'asp', 'mtmfs'); received "
+            "deconvolver must be one of ('hogbom', 'asp', 'autocorr', 'mtmfs'); received "
             "'hogbom_many_threads'.",
         ),
     ],

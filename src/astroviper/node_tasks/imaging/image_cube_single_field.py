@@ -1012,7 +1012,7 @@ def image_cube_single_field(
           without one), so the record grows by seven float64 values per
           component. Asp counts in ``iter_done`` the iteration that ends a
           model update on one of its tests, which subtracts nothing. A
-          debugging and tuning tool for every deconvolver: the images are the
+          debugging and tuning tool for Asp, Högbom and MT-MFS: the images are the
           same to the bit with and without it, and the RMS comes from the sum
           of squares the peak search makes anyway, so it costs no extra pass
           over the image per component. Default ``False``. No CASA equivalent.
@@ -1031,6 +1031,18 @@ def image_cube_single_field(
           deconvolvers of cube imaging only: ``deconvolver="asp"`` and
           continuum imaging raise ``ValueError``. Default ``False``. No CASA
           equivalent.
+        - Autocorr-CLEAN uses the LibRA synthesis controls. ``autothreshold`` is
+          the fractional subminor stopping threshold, ``automaxiter`` the cap,
+          ``autogain`` the subminor gain and ``hogbomgain`` the point gain. All
+          four default to zero. Set positive gains and a positive cap to clean
+          adaptively. ``autopower`` (1) is applied per fitted increment.
+          ``autohogbom`` (False) starts directly in point mode. Consecutive
+          point gains exceeding ``autotrigger`` (1) switch to point mode.
+          ``autoxmask`` and ``autoymask`` are lag half-widths in pixels; two
+          zeros select the window from the first negative axis/diagonal lags.
+          ``autocorr_refresh_steps`` (10) is the minimum number of actual
+          subminor steps in a basis update that triggers an FFT rebuild. Zero
+          rebuilds after every adaptive basis update.
         - ``asp_stop_after_hogbom_run`` : If ``True``, an Asp model update ends
           after each of its Hogbom runs (51 or 510 point components) unless
           the RMS of the residual has fallen, by less than a factor 1.5, since
@@ -1100,7 +1112,7 @@ def image_cube_single_field(
     deconvolver : str, optional
         Deconvolution algorithm for the model update. One of ``"hogbom"`` (C++, threaded across planes), ``"hogbom_many_threads"``
         (C++, threaded across *and* within planes -- faster when there are
-        few planes, e.g. single-channel imaging) or ``"asp"``.
+        few planes, e.g. single-channel imaging), ``"asp"`` or ``"autocorr"`` (adaptive clusters).
     instrument_polarization_basis : str, optional
         Correlation (instrument) polarization basis the gridding is performed in:
         ``"linear"`` or ``"circular"``. The residual update grids and degrids the
@@ -1551,6 +1563,13 @@ def image_cube_single_field(
         ]
 
     start = time.time()
+    from astroviper.processing_functions.imaging.config_check import CUBE_SINGLE_FIELD
+    from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+        check_deconvolver,
+    )
+    from astroviper.utils.io.autocorr_checkpoint import model_update_checkpoint
+
+    cleaner = check_deconvolver(deconvolver, mode=CUBE_SINGLE_FIELD)
     img_xds = make_task_image(image_params, task_coords, instrument_polarization_basis)
     img_xds = _with_image_spectral_reference(img_xds, image_frequency_attrs)
     T_make_empty_image = time.time() - start
@@ -1734,37 +1753,43 @@ def image_cube_single_field(
             )
         T_channel_bookkeeping += time.time() - start
 
-        timing_chan, imaging_dict_chan = pf.imaging.image_cube_single_field(
-            ps_chan,
+        with model_update_checkpoint(
+            cleaner.reuses_correlation_products,
+            image_store,
             img_chan,
-            image_params,
-            imaging_weights_params,
-            _channel_cycle_control_params(
-                cycle_control_params, task_coords, data_selection, chan_index
-            ),
-            processing_set_data_group_name=processing_set_data_group_name,
-            deconvolver=deconvolver,
-            instrument_polarization_basis=instrument_polarization_basis,
-            single_precision_image=single_precision_image,
-            processing_function_threads=processing_function_threads,
-            fft_backend=fft_backend,
-            image_data_variables_keep=image_data_variables_keep,
-            restore=restore,
-            restoration_output=restoration_output,
-            restoring_beam=restoring_beam,
-            psf_fitting_method=psf_fitting_method,
-            gridding_kernel_params=gridding_kernel_params,
-            primary_beam_params=primary_beam_params,
-            clean_mask=clean_mask,
-            auto_mask_params=auto_mask_params,
-            task_id=task_id,
-            kernels=kernels,
-            # The first channel checks the imaging settings of an unchecked
-            # call; the others have the same settings.
-            input_checked=input_checked or chan_index > 0,
-            gridder=gridder,
-            defer_beam_fallback=True,
-        )
+            "cube",
+        ):
+            timing_chan, imaging_dict_chan = pf.imaging.image_cube_single_field(
+                ps_chan,
+                img_chan,
+                image_params,
+                imaging_weights_params,
+                _channel_cycle_control_params(
+                    cycle_control_params, task_coords, data_selection, chan_index
+                ),
+                processing_set_data_group_name=processing_set_data_group_name,
+                deconvolver=deconvolver,
+                instrument_polarization_basis=instrument_polarization_basis,
+                single_precision_image=single_precision_image,
+                processing_function_threads=processing_function_threads,
+                fft_backend=fft_backend,
+                image_data_variables_keep=image_data_variables_keep,
+                restore=restore,
+                restoration_output=restoration_output,
+                restoring_beam=restoring_beam,
+                psf_fitting_method=psf_fitting_method,
+                gridding_kernel_params=gridding_kernel_params,
+                primary_beam_params=primary_beam_params,
+                clean_mask=clean_mask,
+                auto_mask_params=auto_mask_params,
+                task_id=task_id,
+                kernels=kernels,
+                # The first channel checks the imaging settings of an unchecked
+                # call; the others have the same settings.
+                input_checked=input_checked or chan_index > 0,
+                gridder=gridder,
+                defer_beam_fallback=True,
+            )
 
         start = time.time()
         _record_flat_noise_diagnostics(

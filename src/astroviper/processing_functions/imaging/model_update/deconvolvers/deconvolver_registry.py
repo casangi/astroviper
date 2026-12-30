@@ -3,6 +3,9 @@
 from astroviper.processing_functions.imaging.model_update.deconvolvers.aspclean.deconvolver_asp import (
     DeconvolverAsp,
 )
+from astroviper.processing_functions.imaging.model_update.deconvolvers.autocorr import (
+    DeconvolverAutocorr,
+)
 from astroviper.processing_functions.imaging.model_update.deconvolvers.hogbom.deconvolver_hogbom import (
     DeconvolverHogbom,
 )
@@ -16,5 +19,9 @@ from astroviper.utils.interface import make_registry
 
 # check_deconvolver lists the names of an imaging kind in this order.
 DECONVOLVERS = make_registry(
-    DeconvolverHogbom, DeconvolverHogbomManyThreads, DeconvolverAsp, DeconvolverMtmfs
+    DeconvolverHogbom,
+    DeconvolverHogbomManyThreads,
+    DeconvolverAsp,
+    DeconvolverAutocorr,
+    DeconvolverMtmfs,
 )

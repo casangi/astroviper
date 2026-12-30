@@ -347,6 +347,38 @@ def check_model_update(config, *, mode, require_complete=False):
                         "clean_box must fit the image geometry: xmax <= size of m, ymax <= size of l."
                     )
 
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.autocorr import (
+        ALIASES,
+    )
+
+    for alias, canonical in (*ALIASES.items(), ("autocorr_point_run", "autotrigger")):
+        if alias in controls and canonical in controls:
+            raise ValueError(f"Specify only one of {alias} and {canonical}.")
+    for name in (
+        "autothreshold",
+        "autogain",
+        "hogbomgain",
+        "autotrigger",
+        "autopower",
+        "autocorr_fraction",
+        "autocorr_gain",
+        "autocorr_power",
+    ):
+        if name in controls:
+            require_finite_real(name, controls[name], scalar=True)
+    if "autocorr_refresh_steps" in controls:
+        require_integer("autocorr_refresh_steps", controls["autocorr_refresh_steps"])
+    for name in ("autoxmask", "autoymask"):
+        if name in controls:
+            require_integer(name, controls[name])
+    for name in ("automaxiter", "autocorr_max_iter"):
+        if name in controls:
+            require_integer(name, controls[name], minimum=-np.inf)
+    if "autocorr_point_run" in controls:
+        require_integer("autocorr_point_run", controls["autocorr_point_run"], minimum=1)
+    if "autohogbom" in controls:
+        require_boolean("autohogbom", controls["autohogbom"])
+
     # --- Requested scales ---
     # Validate the exact list before the kernel can sort or discard any scale.
     if "scales" in controls:
@@ -1433,6 +1465,11 @@ def check_deconvolver(deconvolver, *, mode):
     mode : ImagingMode
         Spectral imaging kind and supported field layout.
 
+    Returns
+    -------
+    type
+        Registered deconvolver class and its declared capabilities.
+
     Notes
     -----
     Restoration needs the algorithm name without the iteration controls and
@@ -1454,6 +1491,7 @@ def check_deconvolver(deconvolver, *, mode):
             f"Deconvolution algorithm {deconvolver!r} not recognized; {mode.imaging_kind} deconvolver must be one of "
             f"{allowed_deconvolvers}; received {deconvolver!r}."
         )
+    return DECONVOLVERS[deconvolver]
 
 
 def check_imager(imager, *, imaging_kind):
@@ -1569,9 +1607,9 @@ def check_continuum_model_products(residual, psf, *, deconvolver, model=None):
     ----------
     residual, psf : xarray.DataArray
         Residual Taylor stack and corresponding PSF Taylor-order stack.
-    deconvolver : {"hogbom", "asp", "mtmfs"}
+    deconvolver : {"hogbom", "asp", "autocorr", "mtmfs"}
         Deconvolution algorithm for the model update. ``"hogbom"`` (C++,
-        threaded across planes) requires one Taylor term. Use ``"mtmfs"``
+        threaded across planes) and ``"autocorr"`` (adaptive clusters) require one Taylor term. Use ``"mtmfs"``
         for two to four terms. ``"asp"``
         (C++, adaptive scale pixel) cleans Taylor term zero only and needs
         ``image_params["n_taylor_terms"] = 1``. In MVC its significance test

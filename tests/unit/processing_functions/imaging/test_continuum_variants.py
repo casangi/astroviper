@@ -670,11 +670,11 @@ def test_native_mtmfs_cleans_the_support_the_stop_test_measures(
         assert fields["masksum"] == [expected.sum()]
 
 
-@pytest.mark.parametrize("deconvolver", ["hogbom", "asp"])
+@pytest.mark.parametrize("deconvolver", ["hogbom", "asp", "autocorr"])
 def test_cube_deconvolvers_clean_the_support_the_stop_test_measures(
     monkeypatch, deconvolver
 ):
-    """With a clean mask, Högbom and Asp clean its pixels where the primary
+    """With a clean mask, pixel deconvolvers clean its pixels where the primary
     beam exceeds the absolute primary_beam_limit, exactly those the
     stop test measures."""
     image, _, _ = make_single_term_continuum_image()
@@ -750,7 +750,7 @@ def _hogbom_continuum_image():
 
 
 @pytest.mark.parametrize("with_model", [False, True])
-@pytest.mark.parametrize("deconvolver", ["hogbom", "asp"])
+@pytest.mark.parametrize("deconvolver", ["hogbom", "asp", "autocorr"])
 def test_a_single_term_model_update_works_on_the_arrays_of_the_image(
     monkeypatch, deconvolver, with_model
 ):
@@ -780,6 +780,7 @@ def test_a_single_term_model_update_works_on_the_arrays_of_the_image(
         image,
         deconvolver,
         {
+            **({"hogbomgain": 0.1} if deconvolver == "autocorr" else {}),
             "max_iter": 20,
             "max_iter_per_cycle_updated": 20,
             "threshold_per_cycle": 0.0,

@@ -8,7 +8,7 @@ channel the deconvolver must clean the point source and leave the Gaussian in
 the residual. In the apparent-sky comparison, the model of the point source
 holds its flux within 8 percent (largest measured error: 3.77 percent), the
 model of the Gaussian contains less than 3 percent of its flux (measured:
-zero for both deconvolvers), and the largest model pixel lies in the mask.
+zero for the tested deconvolvers), and the largest model pixel lies in the mask.
 The Gaussian's residual peak is more than 10 times the largest residual in
 the mask (smallest measured ratio: 121.49). The written mask selects the requested
 pixels inside each plane's primary-beam support.
@@ -75,6 +75,17 @@ def run_cube(simulated, directory, deconvolver, clean_mask):
             },
             imaging_weights_params={"weighting": "natural"},
             cycle_control_params={
+                **(
+                    {
+                        "autogain": 0.25,
+                        "automaxiter": 32,
+                        "autothreshold": 0.1,
+                        "hogbomgain": 0.1,
+                        "autopower": 2,
+                    }
+                    if deconvolver == "autocorr"
+                    else {}
+                ),
                 "max_iter": 1000,
                 "max_cycles": 20,
                 "max_iter_per_cycle": 200,
@@ -103,7 +114,7 @@ def run_cube(simulated, directory, deconvolver, clean_mask):
         return stored.load()
 
 
-@pytest.mark.parametrize("deconvolver", ["hogbom", "asp"])
+@pytest.mark.parametrize("deconvolver", ["hogbom", "asp", "autocorr"])
 def test_cube_cleans_only_inside_an_explicit_clean_mask(
     tmp_path, simulated, point_source_mask, deconvolver
 ):

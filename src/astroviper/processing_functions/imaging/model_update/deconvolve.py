@@ -859,6 +859,10 @@ def deconvolve(
         DECONVOLVERS,
     )
 
+    if DECONVOLVERS[deconvolver].reuses_correlation_products:
+        deconvolve_params["_correlation_state"] = img_xds.encoding.setdefault(
+            "_correlation_state", {}
+        )
     results = DECONVOLVERS[deconvolver].deconvolve(
         residual_cube=residual_arr,
         psf_cube=psf_arr,

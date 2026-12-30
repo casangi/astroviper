@@ -5,6 +5,7 @@
 | `hogbom` | `DeconvolverPixels` | Pixels; one thread per plane | Cube, continuum with one Taylor term |
 | `hogbom_many_threads` | `DeconvolverPixels` | Pixels; all threads in one plane | Cube |
 | `asp` | `DeconvolverPixels` | Gaussian components of adaptive scale | Cube, continuum with one Taylor term |
+| `autocorr` | `DeconvolverPixels` | Adaptive pixel clusters fitted to the residual autocorrelation | Cube, continuum with one Taylor term |
 | `mtmfs` | `DeconvolverTaylorTerms` | Taylor terms on fixed scales | Continuum with two to four Taylor terms |
 
 There are two families because the algorithms work on different data.

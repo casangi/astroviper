@@ -253,7 +253,7 @@ def image_cube_single_field(
           without one), so the record grows by seven float64 values per
           component. Asp counts in ``iter_done`` the iteration that ends a
           model update on one of its tests, which subtracts nothing. A
-          debugging and tuning tool for every deconvolver: the images are the
+          debugging and tuning tool for Asp, Högbom and MT-MFS: the images are the
           same to the bit with and without it, and the RMS comes from the sum
           of squares the peak search makes anyway, so it costs no extra pass
           over the image per component. Default ``False``. No CASA equivalent.
@@ -272,6 +272,18 @@ def image_cube_single_field(
           deconvolvers of cube imaging only: ``deconvolver="asp"`` and
           continuum imaging raise ``ValueError``. Default ``False``. No CASA
           equivalent.
+        - Autocorr-CLEAN uses the LibRA synthesis controls. ``autothreshold`` is
+          the fractional subminor stopping threshold, ``automaxiter`` the cap,
+          ``autogain`` the subminor gain and ``hogbomgain`` the point gain. All
+          four default to zero. Set positive gains and a positive cap to clean
+          adaptively. ``autopower`` (1) is applied per fitted increment.
+          ``autohogbom`` (False) starts directly in point mode. Consecutive
+          point gains exceeding ``autotrigger`` (1) switch to point mode.
+          ``autoxmask`` and ``autoymask`` are lag half-widths in pixels; two
+          zeros select the window from the first negative axis/diagonal lags.
+          ``autocorr_refresh_steps`` (10) is the minimum number of actual
+          subminor steps in a basis update that triggers an FFT rebuild. Zero
+          rebuilds after every adaptive basis update.
         - ``asp_stop_after_hogbom_run`` : If ``True``, an Asp model update ends
           after each of its Hogbom runs (51 or 510 point components) unless
           the RMS of the residual has fallen, by less than a factor 1.5, since
@@ -326,7 +338,7 @@ def image_cube_single_field(
     deconvolver : str, optional
         Deconvolution algorithm for the model update. One of ``"hogbom"`` (C++, threaded across planes), ``"hogbom_many_threads"``
         (C++, threaded across *and* within planes -- faster when there are
-        few planes, e.g. single-channel imaging) or ``"asp"``.
+        few planes, e.g. single-channel imaging), ``"asp"`` or ``"autocorr"`` (adaptive clusters).
     instrument_polarization_basis : str, optional
         Correlation (instrument) polarization basis the gridding is performed in:
         ``"linear"`` or ``"circular"``. The residual update grids and degrids the

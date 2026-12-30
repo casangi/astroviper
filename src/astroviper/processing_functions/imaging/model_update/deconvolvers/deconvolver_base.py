@@ -35,6 +35,8 @@ class Deconvolver(metaclass=Interface):
     own_controls : tuple of str
         The keys of ``cycle_control_params`` that this deconvolver reads and
         that are not common to all deconvolvers.
+    reuses_correlation_products : bool
+        Whether model updates retain per-plane correlation checkpoints.
     records_iteration_history : bool
         Whether it supports ``record_iteration_history``.
     subtracts_double_size_psf : bool
@@ -59,6 +61,7 @@ class Deconvolver(metaclass=Interface):
     label = None
     n_taylor_terms_range = (1, 1)
     own_controls = ()
+    reuses_correlation_products = False
     records_iteration_history = False
     subtracts_double_size_psf = False
     peak_residual_can_rise = False

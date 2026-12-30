@@ -143,7 +143,7 @@ def residual_update_continuum_single_field(
 
     deconvolver : str, optional
         Deconvolution algorithm for the model update. ``"hogbom"`` (C++,
-        threaded across planes) requires one Taylor term. Use ``"mtmfs"``
+        threaded across planes) and ``"autocorr"`` (adaptive clusters) require one Taylor term. Use ``"mtmfs"``
         for two to four terms. ``"asp"``
         (C++, adaptive scale pixel) cleans Taylor term zero only and needs
         ``image_params["n_taylor_terms"] = 1``. In MVC its significance test

@@ -337,7 +337,15 @@ def test_every_deconvolver_returns_the_structures_of_its_family(name):
         residual = 3.0 * np.roll(psf, (-3, -2), axis=(3, 4))
         model = np.zeros_like(residual)
         results = deconvolver.deconvolve(
-            residual, psf, model, {"gain": 0.2, "max_iter": 5, "threshold": 0.0}
+            residual,
+            psf,
+            model,
+            {
+                "gain": 0.2,
+                "max_iter": 5,
+                "threshold": 0.0,
+                **({"hogbomgain": 0.2} if name == "autocorr" else {}),
+            },
         )
         assert isinstance(results, dict)
         assert {"iterations_performed", "stop_code"} <= set(results)

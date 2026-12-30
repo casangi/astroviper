@@ -20,7 +20,8 @@ dependencies = [
   "xradio>=1.4.0",
   "opt_einsum",
   "pyfftw",
-  "gdown"
+  "gdown",
+  "fsspec"
 ]
 
 [project.optional-dependencies]

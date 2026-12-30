@@ -28,7 +28,7 @@ def model_update_cube_single_field(
     deconvolver : str
         Deconvolution algorithm for the model update. One of ``"hogbom"`` (C++, threaded across planes), ``"hogbom_many_threads"``
         (C++, threaded across *and* within planes -- faster when there are
-        few planes, e.g. single-channel imaging) or ``"asp"``.
+        few planes, e.g. single-channel imaging), ``"asp"`` or ``"autocorr"`` (adaptive clusters).
     deconvolve_params : dict
         Per-cycle deconvolution / iteration control parameters passed straight
         to the deconvolver: ``gain``, the absolute ``threshold`` (floor) and
@@ -221,7 +221,7 @@ def model_update_continuum_single_field(
 
     deconvolver : str
         Deconvolution algorithm for the model update. ``"hogbom"`` (C++,
-        threaded across planes) requires one Taylor term. Use ``"mtmfs"``
+        threaded across planes) and ``"autocorr"`` (adaptive clusters) require one Taylor term. Use ``"mtmfs"``
         for two to four terms. ``"asp"``
         (C++, adaptive scale pixel) cleans Taylor term zero only and needs
         ``image_params["n_taylor_terms"] = 1``. In MVC its significance test
@@ -459,6 +459,10 @@ def model_update_continuum_single_field(
         cube_xds["MASK"] = (cube_xds[residual_name].dims, support[:, None])
         cube_xds.attrs["data_groups"][image_data_group_in_name]["mask"] = "MASK"
 
+    if DECONVOLVERS[deconvolver].reuses_correlation_products:
+        cube_xds.encoding["_correlation_state"] = img_xds.encoding.setdefault(
+            "_correlation_state", {}
+        )
     start_deconvolve = time.time()
     deconvolve_dict = deconvolve(
         cube_xds,

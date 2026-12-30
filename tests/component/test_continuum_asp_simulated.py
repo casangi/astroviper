@@ -125,8 +125,10 @@ def simulated(tmp_path_factory):
     return simulate_input(tmp_path_factory.mktemp("continuum_asp"))
 
 
-def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=None):
-    """Image a copy of the simulated processing set with continuum Asp
+def run_continuum_clean(
+    simulated, directory, continuum_mode, options, clean_mask=None, *, deconvolver="asp"
+):
+    """Image a copy of the simulated processing set with single-term continuum CLEAN
     (``clean_mask``: the path of an explicit clean mask, or ``None``)."""
     source_store, _ = simulated
     ps_store = str(directory / "input.ps.zarr")
@@ -135,7 +137,7 @@ def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=
     fields = processing_set.xr_ps.get_combined_field_and_source_xds()
     frequency = processing_set.xr_ps.get_freq_axis().values
     reference_frequency = float(np.mean(frequency))
-    image_store = str(directory / "asp.img.zarr")
+    image_store = str(directory / f"{deconvolver}.img.zarr")
     with dask.config.set(scheduler="synchronous"):
         result = image_continuum_single_field(
             ps_store=ps_store,
@@ -172,7 +174,7 @@ def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=
                 **options,
             },
             gridder="anti_alias",
-            deconvolver="asp",
+            deconvolver=deconvolver,
             clean_mask=clean_mask,
             continuum_mode=continuum_mode,
             instrument_polarization_basis="circular",
@@ -233,7 +235,7 @@ def test_continuum_asp_recovers_simulated_sources(
     tmp_path, simulated, monkeypatch, continuum_mode, options
 ):
     warnings = significance_warnings(monkeypatch)
-    result, image = run_continuum_asp(
+    result, image = run_continuum_clean(
         simulated, tmp_path, continuum_mode, OPTIONS[options]
     )
     _, truth = simulated
@@ -326,7 +328,7 @@ def test_continuum_asp_with_an_explicit_clean_mask(
     mask_file = tmp_path / "point_source_mask.npy"
     np.save(mask_file, mask)
 
-    result, image = run_continuum_asp(
+    result, image = run_continuum_clean(
         simulated,
         tmp_path,
         continuum_mode,
@@ -358,3 +360,37 @@ def test_continuum_asp_with_an_explicit_clean_mask(
     assert abs(model[gaussian_box].sum()) < 0.03 * float(truth[gaussian_box].sum())
     assert np.abs((residual * primary_beam)[mask]).max() < 0.03 * apparent["point"]
     assert residual[gaussian_box].max() > 10 * np.abs(residual[mask]).max()
+
+
+@pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
+def test_autocorr_continuum_recovers_compact_and_extended_flux(
+    tmp_path, simulated, continuum_mode
+):
+    """Exercise the public continuum application and the model updates across cycles."""
+    result, image = run_continuum_clean(
+        simulated,
+        tmp_path,
+        continuum_mode,
+        dict(
+            max_cycles=10,
+            max_iter=600,
+            autothreshold=0.1,
+            automaxiter=32,
+            autogain=0.25,
+            hogbomgain=0.1,
+            autopower=2,
+        ),
+        deconvolver="autocorr",
+    )
+    _, truth = simulated
+    model = image.SKY_MODEL.values[0, 0, 0]
+    for box in source_boxes().values():
+        np.testing.assert_allclose(model[box].sum(), truth[box].sum(), rtol=0.05)
+    assert result["cycle_control_state"]["cycles_done"] >= 2
+    assert (
+        sum(
+            np.sum(plane["n_scale_components"])
+            for plane in result["deconvolution"].values()
+        )
+        > 0
+    )

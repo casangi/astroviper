@@ -12,7 +12,7 @@
         },
         "deconvolver": {
             "type": ["str"],
-            "allowed": ["hogbom", "hogbom_many_threads", "asp"]
+            "allowed": ["hogbom", "hogbom_many_threads", "asp", "autocorr"]
         },
         "instrument_polarization_basis": {
             "type": ["str"],
