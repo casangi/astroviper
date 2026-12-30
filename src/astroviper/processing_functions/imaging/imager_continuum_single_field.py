@@ -49,6 +49,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         gridding_kernel_params=None,
         *,
         primary_beam_params=None,
+        global_weighting_xds=None,
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
@@ -104,6 +105,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
             processing_set_data_group_name=processing_set_data_group_name,
             image_data_group_out_name=image_data_group_out_name,
             processing_function_threads=processing_function_threads,
+            global_weighting_xds=global_weighting_xds,
             kernels=kernels,
         )
 

@@ -642,8 +642,7 @@ def degrid_imaging_weights_continuum(
 ) -> xr.DataTree:
     """Create per-visibility imaging weights from the global density grid.
 
-    This function implements the partition-local numerical stage of the second
-    distributed continuum weighting graph. It receives the globally accumulated
+    Initial gridding or a dedicated weight-lookup task supplies the accumulated
     collapsed weight-density grid and globally calculated Briggs factors, and
     degrids the common continuum plane onto each visibility channel.
 

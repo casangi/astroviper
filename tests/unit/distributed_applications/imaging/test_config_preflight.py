@@ -712,15 +712,17 @@ def test_global_channel_weights_match_across_partitions_and_weight_caches(
         frequencies = sorted(float(key) for key in report)
         assert len(frequencies) == 4
         assert sorted(estimates) == frequencies
-        # Degridding reads observed data once. Recompute then reads it in
-        # every residual graph, while either grid cache needs it only initially.
+        stages = {graph["stage"] for graph in run["timing_graphs"]}
+        assert "global weight density" in stages
+        assert "global weight degridding" not in stages
+        # Recompute reloads observed data on later residual cycles.
         imaging_reads = 1
         if vis_mode == "recompute":
             imaging_reads = sum(
                 g["stage_kind"] == "imaging_cycle" or g["stage"] == "final residual"
                 for g in run["timing_graphs"]
             )
-        assert sorted(observed_reads) == sorted(frequencies * (1 + imaging_reads))
+        assert sorted(observed_reads) == sorted(frequencies * imaging_reads)
         reports.append(report)
         residuals.append(image.SKY_RESIDUAL.values)
     for report, residual in zip(reports[1:], residuals[1:], strict=True):

@@ -1033,6 +1033,7 @@ def residual_update_continuum_single_field(
     kernels: str | dict | None = None,
     input_checked: bool = False,
     spectral_weight_scales=None,
+    global_weighting_xds=None,
     calculate_auto_sensitivity: bool = False,
     gridder="anti_alias",
 ):
@@ -1074,6 +1075,9 @@ def residual_update_continuum_single_field(
 
     Parameters
     ----------
+    global_weighting_xds : xarray.Dataset, optional
+        Global density and Briggs factors used to form spatial imaging weights
+        on the first cycle for per-channel relative-error weighting.
     primary_beam_params : dict, optional
         The primary beam of the imager, the power pattern that gives the clean
         mask and the primary beam correction. ``None`` is the textbook obscured
@@ -1897,6 +1901,7 @@ def residual_update_continuum_single_field(
         imager_params=imager_params,
         gridding_kernel_params=gridding_kernel_params,
         primary_beam_params=primary_beam_params,
+        global_weighting_xds=global_weighting_xds,
         kernels=kernels,
         input_checked=input_checked,
         gridder=gridder,
@@ -2594,8 +2599,7 @@ def degrid_imaging_weights_continuum_node(
         processing_set_data_group_name,
         instrument_polarization_basis,
         data_group,
-        load_correlated_data=spectral_weighting
-        in ("relative_error", "relative_error_channel"),
+        load_correlated_data=spectral_weighting == "relative_error",
         processing_function_threads=processing_function_threads,
     )
     T_load = time.time() - start
@@ -2622,19 +2626,6 @@ def degrid_imaging_weights_continuum_node(
     )
 
     T_degrid_imaging_weights = time.time() - start
-    channel_diagnostics = None
-    T_channel_relative_error = 0.0
-    if spectral_weighting == "relative_error_channel":
-        from astroviper.processing_functions.imaging.relative_error_weighting import (
-            apply_output_channel_weights,
-        )
-
-        start = time.time()
-        channel_diagnostics = apply_output_channel_weights(
-            ps_xdt, img_xds, processing_set_data_group_name
-        )
-        T_channel_relative_error = time.time() - start
-
     # -------------------------------------------------------------
     # Extract only the task-local imaging-weight arrays.
     # -------------------------------------------------------------
@@ -2721,7 +2712,6 @@ def degrid_imaging_weights_continuum_node(
             "T_load": [T_load],
             "T_make_empty_image": [T_make_empty_image],
             "T_degrid_imaging_weights": [T_degrid_imaging_weights],
-            "T_channel_relative_error": [T_channel_relative_error],
             "T_extract_imaging_weights": [T_extract_imaging_weights],
             "T_write_imaging_weights": [T_write_imaging_weights],
             "T_imaging_weight_degrid_node": [task_total_time],
@@ -2747,8 +2737,6 @@ def degrid_imaging_weights_continuum_node(
     }
     if power_sums:
         result["power_sums"] = power_sums
-    if channel_diagnostics is not None:
-        result["spectral_weighting"] = channel_diagnostics
     prepare_continuum_result_for_transfer(result)
     return result
 

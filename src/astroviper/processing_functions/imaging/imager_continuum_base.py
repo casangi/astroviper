@@ -79,6 +79,7 @@ class ImagerContinuum(Imager):
         gridding_kernel_params=None,
         *,
         primary_beam_params=None,
+        global_weighting_xds=None,
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
@@ -240,6 +241,9 @@ class ImagerContinuum(Imager):
             not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
             uses no kernel: ``gridding_kernel_params`` must then be ``None``.
 
+        global_weighting_xds : xarray.Dataset, optional
+            Shared continuum density and Briggs factors for spatial weight lookup
+            during initial gridding.
         kernels : str, dict or None, optional
             Implementations of the compute kernels: the DFT prediction (``dft``),
             the DFT imaging (``dft_image``), the Hogbom and Asp model updates

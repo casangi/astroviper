@@ -592,6 +592,7 @@ def compute_continuum_graph(
     reduce_n_batch,
     append_node=None,
     append_input_params=None,
+    global_weighting_xds=None,
 ):
     """The graph performs
 
@@ -623,6 +624,9 @@ def compute_continuum_graph(
         Global node executed after reduction.
     append_input_params : dict, optional
         Parameters forwarded to ``append_node``.
+    global_weighting_xds : xarray.Dataset, optional
+        Shared continuum density and Briggs factors for spatial weight lookup
+        during initial gridding.
 
     Returns
     -------
@@ -664,6 +668,13 @@ def compute_continuum_graph(
         monitor_resources_seconds=monitor_resources_seconds,
         task_priorities=task_priorities,
     )
+
+    # GraphViper deep-copies map parameters per task. Add the shared grid
+    # after mapping so all tasks refer to one Dask dependency.
+    if global_weighting_xds is not None:
+        density_dependency = dask.delayed(global_weighting_xds, traverse=False)
+        for task_params in viper_graph["map"]["input_params"]:
+            task_params["global_weighting_xds"] = density_dependency
 
     # Reduce stage: Combine uv grids
     viper_graph = reduce(
@@ -753,11 +764,11 @@ def prepare_continuum_imaging_weights_global(
     reduce_mode="tree",
     reduce_n_batch=2,
 ):
-    """Prepare global weights with density-reduction and lookup graphs.
+    """Prepare the global continuum density and its Briggs factors.
 
     Collapse density frequency planes before reduction, calculate Briggs
-    factors, then attach or persist each partition's imaging weights.
-    Return the weight mapping and graph timings.
+    factors, and return them for lookup in initial gridding when using
+    per-channel SED weights. Other options prepare partition weights here.
 
     Parameters
     ----------
@@ -784,6 +795,8 @@ def prepare_continuum_imaging_weights_global(
     -------
     weight_result : dict
         Task-indexed imaging-weight cache mapping and graph timing records.
+        Per-channel SED weighting returns the global density and Briggs factors
+        for the initial imaging tasks to evaluate.
     timings : dict
         Graph construction, execution, and Briggs-factor timings.
     """
@@ -954,6 +967,13 @@ def prepare_continuum_imaging_weights_global(
     # =============================================================
 
     global_weight_density_xds["BRIGGS_FACTORS"] = global_briggs_factors_da
+
+    if weight_params.get("spectral_weighting") == "relative_error_channel":
+        return {
+            "global_weighting_xds": global_weight_density_xds,
+            "weight_cache_mapping": None,
+            "timing_graphs": graph_records,
+        }, timings
 
     # =============================================================
     # Degridding
@@ -1918,7 +1938,7 @@ def combine_continuum_weight_density_chunks(
 
 
 def _merge_channel_diagnostics(inputs, result):
-    """Carry the small per-frequency reports through either preparation graph."""
+    """Carry the small per-frequency reports through the imaging reduction."""
     diagnostics = {}
     for child in inputs:
         diagnostics.update(child.get("spectral_weighting", {}))
@@ -2005,7 +2025,6 @@ def combine_continuum_imaging_weight_chunks(
         "weight_cache_mapping": weight_cache_mapping,
         "timing_node_tasks": gather_timing(input_data)[0],
     }
-    _merge_channel_diagnostics(input_data, result)
     if power_sums:
         result["power_sums"] = power_sums
     prepare_continuum_result_for_transfer(result)
@@ -2268,8 +2287,10 @@ def image_continuum_single_field(
     For a separate relative-error factor per output channel, use
     ``spectral_weighting="relative_error_channel"`` with natural, Briggs, or
     uniform weighting. Local weighting assigns one output channel to each initial
-    gridding task. Global Briggs and uniform weighting apply the same rule during
-    weight degridding, before caching the weights. A global task can own several
+    gridding task. Global Briggs and uniform weighting first prepare the UV density
+    using statistical weights and UVW. Initial gridding tasks evaluate the global
+    spatial weights and apply the same channel rule using the observed data
+    already loaded for imaging. A global task can own several
     output channels. Contributions from all selected measurement sets mapping to
     a channel share its factor.
     The factor is the inverse of total imaging weight times corrected power,
@@ -3621,8 +3642,6 @@ def image_continuum_single_field(
                     reduce_mode=reduce_mode,
                     reduce_n_batch=reduce_n_batch,
                 )
-                if channel_relative_error:
-                    power_diagnostics = weight_return_dict.pop("spectral_weighting")
                 if bands is not None:
                     from astroviper.processing_functions.imaging.relative_error_weighting import (
                         relative_error_factors,
@@ -3638,7 +3657,10 @@ def image_continuum_single_field(
                         for name, band in bands.items()
                     }
                     input_params["spectral_weight_scales"] = spectral_scales
-                if weight_memory_mode in ("in_place", "in_processing_set"):
+                if not channel_relative_error and weight_memory_mode in (
+                    "in_place",
+                    "in_processing_set",
+                ):
                     weight_return_dict["weight_cache_mapping"] = None
                     weight_cache_is_active = True
             else:
@@ -3806,6 +3828,9 @@ def image_continuum_single_field(
                 ps_xdt=ps_xdt,
                 node_task_data_mapping=cycle_node_task_data_mapping,
                 cycle_input_params=cycle_input_params,
+                global_weighting_xds=weight_return_dict.pop(
+                    "global_weighting_xds", None
+                ),
                 reduce_input_params=reduce_input_params,
                 disk_chunk_sizes=disk_chunk_sizes,
                 processing_set_data_group_name=processing_set_data_group_name,
@@ -3833,7 +3858,7 @@ def image_continuum_single_field(
             # Capture append-prepared state for the next cycle.
             # ---------------------------------------------------------
             if is_first_cycle:
-                if channel_relative_error and weighting_scope == "local":
+                if channel_relative_error:
                     power_diagnostics = cycle_return_dict.pop("spectral_weighting")
                 if "static_xds" not in cycle_return_dict:
                     raise KeyError(
@@ -3886,7 +3911,7 @@ def image_continuum_single_field(
                 )
             )
 
-            # Locally calculated weights either return to the driver or become
+            # Weights calculated during initial gridding return to the driver or become
             # visible through the Processing Set after the first graph completes.
             if (
                 is_first_cycle
@@ -3897,7 +3922,7 @@ def image_continuum_single_field(
 
                 if weight_cache_mapping is None:
                     raise RuntimeError(
-                        "The first imaging cycle did not return the locally calculated "
+                        "The first imaging cycle did not return the calculated "
                         "imaging-weight cache."
                     )
 
