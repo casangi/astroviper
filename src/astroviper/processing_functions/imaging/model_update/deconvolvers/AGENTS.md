@@ -37,6 +37,11 @@ terms of one image are solved together. All results have the same form.
   and `ASP_SCALE_SIZE` describe the basis per PSF plane. `ASP_SCALE_SPECTRUM_X`
   and `ASP_SCALE_SPECTRUM_Y` hold its separable spectra for nonzero scales.
   Polarizations with the same PSF share the basis. The delta needs no FFT.
+- MFS and MVC append nodes carry the same basis in the continuum `static_xds`.
+  Its singleton `asp_frequency` represents the effective Taylor-zero PSF, not
+  the individual visibility channels. Later appends return only a rebuilt
+  basis to the driver; cache hits borrow the spectra read-only. The next
+  append can therefore run on a different worker.
 - Pass `None` to recompute without retaining anything, or an empty dataset to
   build and reuse the basis. If flagging changes the PSF, invalidate before
   the next update (e.g. `del static_xds["ASP_PSF_WIDTH"]`); deleting any

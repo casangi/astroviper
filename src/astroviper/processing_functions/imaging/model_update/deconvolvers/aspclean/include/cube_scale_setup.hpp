@@ -13,21 +13,30 @@ struct CubeScaleSetup {
     std::vector<ScaleSetup> planes;
     CubeScaleSetup(py::tuple arrays, size_t n, size_t hx, size_t ny)
         : buffers(std::move(arrays)), planes(n) {
-        auto widths = buffers[0].cast<py::array_t<double, 0>>().mutable_data();
-        auto counts = buffers[1].cast<py::array_t<int, 0>>().mutable_data();
-        auto sizes = buffers[2].cast<py::array_t<double, 0>>().mutable_data();
-        auto x = buffers[3].cast<py::array_t<ScaleSetup::Complex, 0>>().mutable_data();
-        auto y = buffers[4].cast<py::array_t<ScaleSetup::Complex, 0>>().mutable_data();
+        auto widths = buffers[0].cast<py::array_t<double, 0>>();
+        auto counts = buffers[1].cast<py::array_t<int, 0>>();
+        auto sizes = buffers[2].cast<py::array_t<double, 0>>();
+        auto x = buffers[3].cast<py::array_t<ScaleSetup::Complex, 0>>();
+        auto y = buffers[4].cast<py::array_t<ScaleSetup::Complex, 0>>();
         for (size_t p = 0; p < n; ++p) {
             // A count of zero means missing; never index user-visible buffers
             // using a malformed count, including when several planes share a PSF.
-            if (counts[p] < 0 || counts[p] > 5) throw py::value_error("invalid ASP_SCALE_COUNT");
+            const int count = counts.data()[p];
+            if (count < 0 || count > 5) throw py::value_error("invalid ASP_SCALE_COUNT");
             auto& entry = planes[p];
-            entry.width = widths + p;
-            entry.count = counts + p;
-            entry.sizes = sizes + 5 * p;
-            entry.x = x + 4 * p * hx;
-            entry.y = y + 4 * p * ny;
+            if (count) {
+                entry.ready_count = count;
+                entry.ready_width = widths.data()[p];
+                entry.ready_sizes = sizes.data() + 5 * p;
+                entry.ready_x = x.data() + 4 * p * hx;
+                entry.ready_y = y.data() + 4 * p * ny;
+            } else {
+                entry.width = widths.mutable_data() + p;
+                entry.count = counts.mutable_data() + p;
+                entry.sizes = sizes.mutable_data() + 5 * p;
+                entry.x = x.mutable_data() + 4 * p * hx;
+                entry.y = y.mutable_data() + 4 * p * ny;
+            }
             entry.hx = hx;
             entry.ny = ny;
         }

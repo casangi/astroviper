@@ -1,4 +1,4 @@
-"""Internal cube ASP setup. The PSF owner invalidates these variables when the PSF changes."""
+"""Internal ASP setup. The PSF owner invalidates these variables when the PSF changes."""
 
 import numpy as np
 
@@ -11,8 +11,26 @@ ASP_SETUP_VARIABLES = (
 )
 
 
+def continuum_scale_setup(static_xds):
+    """Select only the effective Taylor-zero PSF's ASP variables for the append."""
+    import xarray as xr
+
+    # The carrier's frequency axis may describe many PB channels. The ASP
+    # frequency axis describes only the Taylor-zero cube view, never that PB.
+    basis = xr.Dataset(
+        {k: static_xds[k].variable for k in ASP_SETUP_VARIABLES if k in static_xds}
+    )
+    if "asp_frequency" in basis.dims:
+        basis = basis.rename_dims({"asp_frequency": "frequency"})
+    # Workers may share read-only input. Never fill missing planes in the
+    # incoming graph argument; update a small private copy in this case.
+    if "ASP_SCALE_COUNT" in basis and np.any(basis.ASP_SCALE_COUNT.data == 0):
+        basis = basis.copy(deep=True)
+    return basis
+
+
 def scale_buffers(static_xds, shape, dtype, backend, width, largest):
-    """Return writable NumPy buffers owned by static_xds (changed in place)."""
+    """Return native buffers; completed planes can be borrowed read-only after transport."""
     import xarray as xr
 
     if not isinstance(static_xds, xr.Dataset):
@@ -47,7 +65,6 @@ def scale_buffers(static_xds, shape, dtype, backend, width, largest):
             and isinstance(var.data, np.ndarray)
             and var.data.flags.c_contiguous
             and var.data.flags.aligned
-            and var.data.flags.writeable
         )
 
     if not (
@@ -57,6 +74,10 @@ def scale_buffers(static_xds, shape, dtype, backend, width, largest):
         )
         and tuple(static_xds["ASP_PSF_WIDTH"].attrs.get("setup_signature", ()))
         == signature
+        and (
+            np.all(static_xds.ASP_SCALE_COUNT.data != 0)
+            or all(static_xds[k].data.flags.writeable for k in ASP_SETUP_VARIABLES)
+        )
     ):
         # Treat the basis as a unit: deleting even one variable invalidates
         # all planes. Do not drop unrelated variables owned by other stages.

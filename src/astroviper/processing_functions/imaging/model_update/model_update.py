@@ -207,6 +207,7 @@ def model_update_continuum_single_field(
     input_checked: bool = False,
     product_config=None,
     hessian_cache=None,
+    static_xds=None,
 ):
     """Update the Taylor model of a continuum image from its residual.
 
@@ -214,7 +215,6 @@ def model_update_continuum_single_field(
     stacks. With one Taylor term a deconvolver of image planes (Hogbom, Asp)
     cleans that term, given as a view with one frequency plane.
 
-    Parameters
     Parameters
     ----------
     img_xds : xarray.Dataset
@@ -270,6 +270,10 @@ def model_update_continuum_single_field(
         (``asp_largest_scale``, ``asp_residual_components``,
         ``asp_scale_significance`` and the others) reach the Asp kernel
         unchanged.
+
+    static_xds : xarray.Dataset or None, optional
+        Internal ASP basis for the Taylor-zero PSF. An empty dataset is filled
+        on first use; None recomputes without retaining fitted widths or spectra.
 
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
@@ -467,6 +471,7 @@ def model_update_continuum_single_field(
     start_deconvolve = time.time()
     deconvolve_dict = deconvolve(
         cube_xds,
+        **({"static_xds": static_xds} if static_xds is not None else {}),
         deconvolver=deconvolver,
         deconvolve_params=deconvolve_params,
         processing_function_threads=processing_function_threads,

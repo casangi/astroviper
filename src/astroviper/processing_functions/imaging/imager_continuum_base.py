@@ -758,6 +758,7 @@ class ImagerContinuum(Imager):
         input_checked: bool = False,
         product_config=None,
         hessian_cache=None,
+        static_xds=None,
     ):
         """Update the Taylor model from the residual.
 
@@ -766,7 +767,7 @@ class ImagerContinuum(Imager):
 
         Parameters
         ----------
-        img_xds, deconvolver, deconvolve_params, processing_function_threads, image_data_group_in_name, image_data_group_out_name, input_checked, product_config, hessian_cache
+        img_xds, deconvolver, deconvolve_params, processing_function_threads, image_data_group_in_name, image_data_group_out_name, input_checked, product_config, hessian_cache, static_xds
             As for
             :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_continuum_single_field`.
         kernels : str, dict or None, optional
@@ -795,6 +796,7 @@ class ImagerContinuum(Imager):
             input_checked=input_checked,
             product_config=product_config,
             hessian_cache=hessian_cache,
+            **({"static_xds": static_xds} if static_xds is not None else {}),
         )
 
     @staticmethod

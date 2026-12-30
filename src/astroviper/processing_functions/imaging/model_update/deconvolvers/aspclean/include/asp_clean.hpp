@@ -178,11 +178,17 @@ struct ScaleSetup {
     int* count;
     Complex *x, *y;
     size_t hx, ny;
+    // Completed planes can arrive from distributed transport in read-only
+    // buffers. Only missing planes receive writable pointers from the binding.
+    int ready_count = 0;
+    double ready_width;
+    const double* ready_sizes;
+    const Complex *ready_x, *ready_y;
 
     template<class Build>
     void initialize(double& effective_width, int& n, std::vector<double>& scales,
                     Views& xs, Views& ys, Build build) {
-        std::call_once(initialized, [&] {
+        if (!ready_count) std::call_once(initialized, [&] {
             if (*count) return;  // the dataset already holds this plane's basis
             build();
             *width = effective_width;
@@ -193,14 +199,17 @@ struct ScaleSetup {
             }
             *count = n;  // publish only after both spectra are complete
         });
-        effective_width = *width;
-        n = *count;
-        scales.assign(sizes, sizes + n);
+        effective_width = ready_count ? ready_width : *width;
+        n = ready_count ? ready_count : *count;
+        const auto* source_sizes = ready_count ? ready_sizes : sizes;
+        const auto* source_x = ready_count ? ready_x : x;
+        const auto* source_y = ready_count ? ready_y : y;
+        scales.assign(source_sizes, source_sizes + n);
         xs.resize(n);
         ys.resize(n);
         for (int s = 1; s < n; ++s) {
-            xs[s] = {x + (s - 1) * hx, hx};
-            ys[s] = {y + (s - 1) * ny, ny};
+            xs[s] = {source_x + (s - 1) * hx, hx};
+            ys[s] = {source_y + (s - 1) * ny, ny};
         }
     }
 };
