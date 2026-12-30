@@ -126,3 +126,23 @@ def test_global_power_uses_raw_weights_and_paired_flags():
     flags = np.array([[False, False], [True, False], [False, False]])
     imaging = np.array([[1.0, 1.0], [50.0, 50.0], [0.25, 0.25]])
     assert visibility_power_sums(vis, raw, flags, imaging) == (4, 11, 111, 2.5)
+
+
+@pytest.mark.parametrize("method", ["natural", "briggs", "uniform"])
+def test_channel_relative_error_is_local_continuum_only(method):
+    weights = {"weighting": method, "spectral_weighting": "relative_error_channel"}
+    if method == "briggs":
+        weights["robust"] = 0
+    check_residual_update(
+        {"imaging_weights_params": weights}, mode=CONTINUUM_SINGLE_FIELD
+    )
+    for extra in ({"weighting_scope": "global"}, {"spectral_groups": {"a": "low"}}):
+        with pytest.raises(ValueError, match="spectral_"):
+            check_residual_update(
+                {"imaging_weights_params": {**weights, **extra}},
+                mode=CONTINUUM_SINGLE_FIELD,
+            )
+    with pytest.raises(ValueError, match="imaging-weight"):
+        check_residual_update(
+            {"imaging_weights_params": weights}, mode=CUBE_SINGLE_FIELD
+        )

@@ -2058,6 +2058,9 @@ def residual_update_continuum_single_field(
         "timing_node_tasks": timing_df,
     }
 
+    if is_first_cycle and "spectral_weighting" in img_xds.attrs:
+        return_dict["spectral_weighting"] = img_xds.attrs.pop("spectral_weighting")
+
     if auto_weight_sums is not None:
         return_dict["auto_weight_sums"] = auto_weight_sums
 
@@ -2652,7 +2655,7 @@ def degrid_imaging_weights_continuum_node(
             )
 
         if measure_power:
-            from astroviper.node_tasks.imaging.relative_error_weighting import (
+            from astroviper.processing_functions.imaging.relative_error_weighting import (
                 selected_power_sums,
             )
 
@@ -3627,6 +3630,8 @@ def continuum_cycle_append_node(
     # model_update_continuum_single_field constructs its own return dictionary,
     # so explicitly carry the first-cycle imaging-weight cache through the
     # append node to the distributed driver.
+    if "spectral_weighting" in input_data:
+        return_dict["spectral_weighting"] = input_data["spectral_weighting"]
     if weight_cache_mapping is not None:
         return_dict["weight_cache_mapping"] = weight_cache_mapping
 

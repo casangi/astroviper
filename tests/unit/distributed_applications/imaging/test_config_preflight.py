@@ -608,3 +608,44 @@ def test_the_imagers_take_numpy_and_refuse_misspelt_fft_backends(
     with expected:
         driver(str(tmp_path / "never-opened.ps.zarr"), str(output), **config)
     assert not output.exists()
+
+
+def test_channel_weighting_reads_observed_data_in_initial_gridding(
+    tmp_path, generated_store, monkeypatch
+):
+    from astroviper.node_tasks import load_data
+
+    reads = []
+    load = load_data.load_processing_set
+
+    def observe_load(*args, **kwargs):
+        if kwargs.get("load_correlated_data", True):
+            reads.extend(kwargs["frequency_coords"])
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(load_data, "load_processing_set", observe_load)
+    processing_set = open_processing_set(str(generated_store))
+    output = tmp_path / "channel.img.zarr"
+    weights = {"weighting": "uniform", "spectral_weighting": "relative_error_channel"}
+
+    def run(n_chunks):
+        return continuum_tests._run_tw_hydra_continuum(
+            generated_store,
+            output,
+            processing_set,
+            n_chunks,
+            "mfs",
+            weights,
+            primary_beam_params={"telescope": "vla"},
+            visibility_memory_mode="in_memory",
+        )
+
+    with pytest.raises(ValueError, match="one output channel per task"):
+        run(2)
+    assert not output.exists()
+    assert not reads
+    result, image = run(None)
+    diagnostics = result["spectral_weighting"]
+    assert image.attrs["spectral_weighting"] == diagnostics
+    assert sorted(reads) == sorted(float(key) for key in diagnostics)
+    assert len(diagnostics) == 4

@@ -1630,6 +1630,12 @@ def combine_continuum_chunks(input_data, input_params):
             combined = first + second
         return_dict["auto_weight_sums"] = combined
 
+    channel_diagnostics = {}
+    for result in input_data:
+        channel_diagnostics.update(result.get("spectral_weighting", {}))
+    if channel_diagnostics:
+        return_dict["spectral_weighting"] = channel_diagnostics
+
     if weight_cache_mapping:
         return_dict["weight_cache_mapping"] = weight_cache_mapping
 
@@ -2252,6 +2258,15 @@ def image_continuum_single_field(
     scale, detection status, sample count, statistical and imaging weight sums,
     and corrected power. To reuse observed grids during later CLEAN cycles, set
     ``visibility_memory_mode`` to ``"in_place"`` or ``"in_memory"``.
+
+    For a separate relative-error factor per output channel, use
+    ``spectral_weighting="relative_error_channel"`` with local natural, Briggs,
+    or uniform weighting. Each first-cycle task owns one channel (selected
+    automatically) and uses its loaded visibilities and prepared imaging weights.
+    The factor is the inverse of total imaging weight times corrected power,
+    with a three-sigma floor on power. Channel factors use no median or
+    cross-channel clipping. The returned diagnostics are keyed by frequency in Hz.
+    Subsequent cycles reuse the scaled imaging weights.
 
     When ``deconvolver="mtmfs"``, ``cycle_control_params`` also accepts
     ``scales``, ``small_scale_bias``, and ``mask_threshold``. These names are
@@ -3261,13 +3276,24 @@ def image_continuum_single_field(
     # Determine the mapping parallelism. Continuum imaging maps only over
     # frequency, matching the cube driver's public dictionary interface.
     start = time.time()
+    channel_relative_error = (
+        imaging_weights_params.get("spectral_weighting") == "relative_error_channel"
+    )
+    requested_chunks = (n_mapping_parallelism or {}).get("frequency")
+    if channel_relative_error:
+        if len(correlation_coords) != 2:
+            raise ValueError("relative_error_channel requires two parallel hands.")
+        channel_count = img_xds.sizes["frequency"]
+        if requested_chunks not in (None, channel_count):
+            raise ValueError(
+                "relative_error_channel requires one output channel per task."
+            )
+        requested_chunks = channel_count
     n_frequency_chunks = int(
         calculate_number_of_chunks_for_continuum_imaging(
             img_xds,
             single_precision_image,
-            None
-            if n_mapping_parallelism is None
-            else n_mapping_parallelism["frequency"],
+            requested_chunks,
             thread_info,
             n_taylor_terms=image_params["n_taylor_terms"],
             n_correlations=len(correlation_coords),
@@ -3323,6 +3349,7 @@ def image_continuum_single_field(
     )
     bands = None
     spectral_scales = None
+    power_diagnostics = None
     if imaging_weights_params.get("spectral_weighting") == "relative_error":
         if len(correlation_coords) != 2:
             raise ValueError("relative_error requires two parallel hands.")
@@ -3798,6 +3825,8 @@ def image_continuum_single_field(
             # Capture append-prepared state for the next cycle.
             # ---------------------------------------------------------
             if is_first_cycle:
+                if channel_relative_error:
+                    power_diagnostics = cycle_return_dict.pop("spectral_weighting")
                 if "static_xds" not in cycle_return_dict:
                     raise KeyError(
                         "The first continuum append node did not return 'static_xds'."
@@ -3971,7 +4000,7 @@ def image_continuum_single_field(
         return_dict["image"].attrs.setdefault("input_validation", {})[
             "spectral_design"
         ] = copy.deepcopy(spectral_diagnostics)
-        if spectral_scales is not None:
+        if power_diagnostics is not None:
             return_dict["spectral_weighting"] = power_diagnostics
             output_image.attrs["spectral_weighting"] = power_diagnostics
             return_dict["image"].attrs["spectral_weighting"] = power_diagnostics
@@ -4002,6 +4031,8 @@ def image_continuum_single_field(
             )
             if spectral_scales is not None:
                 provenance["spectral_weight_scales"] = spectral_scales
+            if channel_relative_error:
+                provenance["spectral_weighting"] = power_diagnostics
             publish_imaging_weights(
                 persisted_imaging_weights, processing_set_data_group_name, provenance
             )
