@@ -848,8 +848,16 @@ def _weight_node_params():
     }
 
 
-def test_first_cycle_does_not_rewrite_loaded_global_weights(monkeypatch):
-    """A global in-place weight cache is read once and never written back."""
+@pytest.mark.parametrize(
+    "scale,storage", [(None, "in_place"), (2.5, "in_place"), (2.5, "in_processing_set")]
+)
+def test_first_cycle_uses_base_cache_and_publishes_effective_weights(
+    monkeypatch, scale, storage
+):
+    """Scale the prepared weights once, publishing only the effective weights."""
+    transactions = (
+        {"ms": {"group_path": "ms"}} if storage == "in_processing_set" else {}
+    )
     monkeypatch.setattr("xradio.image.make_empty_sky_image", _empty_weight_image)
     weight = xr.DataArray(
         np.ones((1, 1, 2, 2)),
@@ -865,19 +873,25 @@ def test_first_cycle_does_not_rewrite_loaded_global_weights(monkeypatch):
     processing_kwargs = {}
 
     def fake_load_weights(ps_xdt, *args, **kwargs):
+        assert not args[-1]  # use the unscaled image-store cache
         calls["load"] += 1
         return ps_xdt
 
     monkeypatch.setattr(
         continuum_node, "_load_continuum_weights_in_place", fake_load_weights
     )
+
+    def write_effective(ps, store, engine, targets):
+        assert targets == transactions
+        np.testing.assert_array_equal(ps["ms"].WEIGHT_IMAGING.values, scale)
+        calls["write"] += 1
+
     monkeypatch.setattr(
-        continuum_node,
-        "_write_continuum_weights_in_place",
-        lambda *args, **kwargs: calls.__setitem__("write", calls["write"] + 1),
+        continuum_node, "_write_continuum_weights_in_place", write_effective
     )
 
     def fake_residual_update(ps_xdt, img_xds, *args, **kwargs):
+        np.testing.assert_array_equal(ps_xdt["ms"].WEIGHT_IMAGING.values, scale or 1.0)
         processing_kwargs.update(kwargs)
         return pd.DataFrame({"imaging_weights_calculated": [0.0]})
 
@@ -889,7 +903,9 @@ def test_first_cycle_does_not_rewrite_loaded_global_weights(monkeypatch):
     params.update(
         make_primary_beam_taylor=False,
         image_store="image.zarr",
-        weight_memory_mode="in_place",
+        weight_memory_mode=storage,
+        persisted_imaging_weights=transactions,
+        spectral_weight_scales=None if scale is None else {"ms": scale},
         weight_cache_is_active=True,
         imager="continuum_single_field",
         imager_params={"mvc_model_update_approximation": "local_beam_moments"},
@@ -899,7 +915,8 @@ def test_first_cycle_does_not_rewrite_loaded_global_weights(monkeypatch):
 
     result = continuum_node.residual_update_continuum_single_field(**params)
 
-    assert calls == {"load": 1, "write": 0}
+    assert calls == {"load": 1, "write": int(bool(transactions))}
+    np.testing.assert_array_equal(weight.values, 1.0)
     assert processing_kwargs["imager_params"] == {
         "mvc_model_update_approximation": "local_beam_moments"
     }
@@ -1077,7 +1094,8 @@ def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, sto
         np.testing.assert_array_equal(img_xds[name], made[name])
 
 
-def test_weight_density_node_returns_valid_reducer_leaf(monkeypatch):
+@pytest.mark.parametrize("spectral", [False, True])
+def test_weight_density_node_returns_valid_reducer_leaf(monkeypatch, spectral):
     """The first weighting node packages density products and timings."""
     monkeypatch.setattr("xradio.image.make_empty_sky_image", _empty_weight_image)
     load_kwargs = {}
@@ -1110,6 +1128,10 @@ def test_weight_density_node_returns_valid_reducer_leaf(monkeypatch):
         fake_grid,
     )
     params = _weight_node_params()
+    if spectral:
+        params["imaging_weights_params"].update(
+            weighting_scope="global", spectral_weighting="relative_error"
+        )
     params.update(
         input_data=None,
         data_group={"correlated_data": "VISIBILITY"},
@@ -1174,6 +1196,55 @@ def test_weight_degrid_node_extracts_only_registered_weight_arrays(monkeypatch):
         "thread_native_id",
         "worker_name",
     } <= set(result["timing_node_tasks"])
+
+
+@pytest.mark.parametrize("method", ["briggs", "uniform"])
+def test_global_spectral_degrid_reads_data_and_returns_sums(monkeypatch, method):
+    monkeypatch.setattr("xradio.image.make_empty_sky_image", _empty_weight_image)
+    dims = ("time", "baseline_id", "frequency", "polarization")
+    shape = (1, 2, 2, 2)
+    group = {"weight": "W", "flag": "F", "correlated_data": "V", "weight_imaging": "WI"}
+    ms = xr.Dataset(
+        {
+            "W": (dims, np.full(shape, 2.0)),
+            "F": (dims, np.zeros(shape, bool)),
+            "V": (dims, np.full(shape, 3j)),
+            "WI": (dims, np.full(shape, 0.5)),
+        },
+        coords={
+            "baseline_antenna1_name": ("baseline_id", ["A", "B"]),
+            "baseline_antenna2_name": ("baseline_id", ["A", "C"]),
+        },
+        attrs={"data_groups": {"base": group}},
+    )
+    reads = []
+
+    def load(*args, load_correlated_data, **kwargs):
+        reads.append(load_correlated_data)
+        return {"ms": ms}
+
+    monkeypatch.setattr(continuum_node, "load_task_visibilities", load)
+    monkeypatch.setattr(
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights."
+        "degrid_imaging_weights_continuum",
+        lambda *args, **kwargs: None,
+    )
+    params = _weight_node_params()
+    params.update(
+        imaging_weights_params={
+            "weighting": method,
+            "weighting_scope": "global",
+            "spectral_weighting": "relative_error",
+        },
+        global_weighting_xds=xr.Dataset(),
+        weight_memory_mode="in_memory",
+        image_store="unused",
+        input_checked=True,
+    )
+    result = continuum_node.degrid_imaging_weights_continuum_node(**params)
+    assert reads == [True]
+    np.testing.assert_array_equal(result["power_sums"]["ms"], [4, 8, 72, 2])
+    assert set(result["weight_datasets"]["ms"]) == {"WI"}
 
 
 def test_weight_degrid_node_writes_in_place_and_returns_no_array_cache(monkeypatch):

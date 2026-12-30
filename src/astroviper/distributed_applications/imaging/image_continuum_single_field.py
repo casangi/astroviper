@@ -1945,6 +1945,7 @@ def combine_continuum_imaging_weight_chunks(
         raise ValueError("combine_continuum_imaging_weight_chunks received no inputs.")
 
     weight_cache_mapping = {}
+    power_sums = {}
 
     for input_index, result in enumerate(input_data):
         if not isinstance(result, dict):
@@ -1952,6 +1953,9 @@ def combine_continuum_imaging_weight_chunks(
                 f"Weight-preparation input[{input_index}] must be a "
                 f"dictionary; received {type(result).__name__}."
             )
+
+        for name, values in result.get("power_sums", {}).items():
+            power_sums[name] = power_sums.get(name, 0) + values
 
         # Leaf result from the preparation map.
         if "task_id" in result:
@@ -1990,6 +1994,8 @@ def combine_continuum_imaging_weight_chunks(
         "weight_cache_mapping": weight_cache_mapping,
         "timing_node_tasks": gather_timing(input_data)[0],
     }
+    if power_sums:
+        result["power_sums"] = power_sums
     prepare_continuum_result_for_transfer(result)
     return result
 
@@ -2231,15 +2237,21 @@ def image_continuum_single_field(
     density of the continuum image, and refuses ``"briggs_abs"``. Natural
     weights use no density, so the scope does not change them.
 
-    For an unresolved source with independent, equally weighted parallel hands
-    and calibrated inverse-variance weights, set ``spectral_weighting="relative_error"``
-    inside ``imaging_weights_params`` with natural weighting. A distributed
-    pass estimates noise-corrected signal power per spectral window. Optional
-    ``spectral_groups`` maps window names to band names to pool their samples.
-    Detected bands receive median-normalized inverse signal-power sums, limited
+    For an unresolved source with two independent parallel hands and calibrated
+    inverse-variance weights, set ``spectral_weighting="relative_error"``
+    inside ``imaging_weights_params`` with natural, global Briggs, or global uniform
+    weighting. For the global methods, the density pass reads weights and UVW;
+    weight degridding reads the observed data and accumulates power and imaging-weight
+    sums. Gridding applies the band factors to the prepared weights. Natural
+    weighting requires equal parallel-hand weights and measures power in a
+    separate pass. The optional ``spectral_groups`` mapping pools windows by band.
+    Detected bands receive factors inversely proportional to corrected power
+    times total spatial imaging weight, normalized by their median and limited
     to [0.001, 1000]. Bands below three sigma retain unit scale. The returned
     ``spectral_weighting`` dictionary and image attribute record each band's
-    scale, detection status, sample count, statistical weight and power.
+    scale, detection status, sample count, statistical and imaging weight sums,
+    and corrected power. To reuse observed grids during later CLEAN cycles, set
+    ``visibility_memory_mode`` to ``"in_place"`` or ``"in_memory"``.
 
     When ``deconvolver="mtmfs"``, ``cycle_control_params`` also accepts
     ``scales``, ``small_scale_bias``, and ``mask_threshold``. These names are
@@ -3309,19 +3321,29 @@ def image_continuum_single_field(
     data_group = get_data_group_of_tasks(
         node_task_data_mapping, ps_xdt, processing_set_data_group_name
     )
+    bands = None
     spectral_scales = None
     if imaging_weights_params.get("spectral_weighting") == "relative_error":
         if len(correlation_coords) != 2:
             raise ValueError("relative_error requires two parallel hands.")
-        start = time.time()
-        spectral_scales, power_diagnostics = _relative_error_weights(
-            ps_store,
-            ps_xdt,
-            node_task_data_mapping,
-            data_group,
-            imaging_weights_params.get("spectral_groups", {}),
-        )
-        timing_distributed_application["T_relative_error_weights"] = time.time() - start
+        if weighting_scope == "global":
+            bands = _spectral_bands(
+                ps_xdt,
+                node_task_data_mapping,
+                imaging_weights_params.get("spectral_groups", {}),
+            )
+        else:
+            start = time.time()
+            spectral_scales, power_diagnostics = _relative_error_weights(
+                ps_store,
+                ps_xdt,
+                node_task_data_mapping,
+                data_group,
+                imaging_weights_params.get("spectral_groups", {}),
+            )
+            timing_distributed_application["T_relative_error_weights"] = (
+                time.time() - start
+            )
 
     start = time.time()
     image_store = write_zarr_image_store(img_xds, image_store, overwrite=overwrite)
@@ -3472,22 +3494,27 @@ def image_continuum_single_field(
         )
     input_params["persisted_imaging_weights"] = persisted_imaging_weights
     weight_cache_is_active = False
-    if weight_memory_mode == "in_place":
-        start = time.time()
-        _create_continuum_weight_cache_store(
-            ps_xdt,
-            ps_store,
-            image_store,
-            processing_set_data_group_name,
-            compressor,
-        )
-        timing_distributed_application["T_create_in_place_weight_cache"] = (
-            time.time() - start
-        )
-
+    # Keep the unscaled base cache separate from the published effective weights.
+    stage_scaled_weights = (
+        bands is not None and weight_memory_mode == "in_processing_set"
+    )
+    cache_in_image = weight_memory_mode == "in_place" or stage_scaled_weights
     # XRADIO keeps persisted targets unregistered until graph completion.
     # The finally block removes this run's unpublished staging targets.
     try:
+        if cache_in_image:
+            start = time.time()
+            _create_continuum_weight_cache_store(
+                ps_xdt,
+                ps_store,
+                image_store,
+                processing_set_data_group_name,
+                compressor,
+            )
+            timing_distributed_application["T_create_in_place_weight_cache"] = (
+                time.time() - start
+            )
+
         # Auto-detect native on-disk chunk sizes if not supplied by the caller.
         if disk_chunk_sizes == "Auto":
             disk_chunk_sizes = get_disk_chunk_sizes(ps_xdt, parallel_coords)
@@ -3541,6 +3568,10 @@ def image_continuum_single_field(
             "kernels": kernels,
         }
 
+        if stage_scaled_weights:
+            weight_preparation_input_params.update(
+                weight_memory_mode="in_place", persisted_imaging_weights={}
+            )
         if weighting in ("natural", "briggs", "briggs_abs", "uniform"):
             if weighting_scope == "global":
                 (
@@ -3557,6 +3588,21 @@ def image_continuum_single_field(
                     reduce_mode=reduce_mode,
                     reduce_n_batch=reduce_n_batch,
                 )
+                if bands is not None:
+                    from astroviper.processing_functions.imaging.relative_error_weighting import (
+                        relative_error_factors,
+                    )
+
+                    group_sums = {band: np.zeros(4) for band in bands.values()}
+                    ms_sums = weight_return_dict.pop("power_sums")
+                    for name, band in bands.items():
+                        group_sums[band] += ms_sums[name]
+                    power_diagnostics = relative_error_factors(group_sums)
+                    spectral_scales = {
+                        name: power_diagnostics[band]["weight_scale"]
+                        for name, band in bands.items()
+                    }
+                    input_params["spectral_weight_scales"] = spectral_scales
                 if weight_memory_mode in ("in_place", "in_processing_set"):
                     weight_return_dict["weight_cache_mapping"] = None
                     weight_cache_is_active = True
@@ -3964,7 +4010,7 @@ def image_continuum_single_field(
             )
     finally:
         discard_imaging_weights(persisted_imaging_weights)
-        if weight_memory_mode == "in_place" and os.path.isdir(
+        if cache_in_image and os.path.isdir(
             os.path.join(image_store, CONTINUUM_WEIGHT_CACHE_GROUP)
         ):
             start = time.time()
@@ -3993,6 +4039,21 @@ def image_continuum_single_field(
     return return_dict
 
 
+def _spectral_bands(ps_xdt, tasks, groups):
+    """Resolve each selected measurement set to its band."""
+    windows = {
+        name: str(ps_xdt[name].frequency.attrs["spectral_window_name"])
+        for task in tasks.values()
+        for name in task["data_selection"]
+    }
+    unknown = set(groups) - set(windows.values())
+    if unknown:
+        raise ValueError(
+            f"spectral_groups contains unselected windows: {sorted(unknown)}"
+        )
+    return {name: groups.get(window, window) for name, window in windows.items()}
+
+
 def _relative_error_weights(ps_store, ps_xdt, tasks, data_group, groups):
     """Reduce independent power estimates across partitions of each band."""
     import dask
@@ -4005,17 +4066,7 @@ def _relative_error_weights(ps_store, ps_xdt, tasks, data_group, groups):
         relative_error_factors,
     )
 
-    windows = {
-        name: str(ps_xdt[name].frequency.attrs["spectral_window_name"])
-        for task in tasks.values()
-        for name in task["data_selection"]
-    }
-    unknown = set(groups) - set(windows.values())
-    if unknown:
-        raise ValueError(
-            f"spectral_groups contains unselected windows: {sorted(unknown)}"
-        )
-    bands = {name: groups.get(window, window) for name, window in windows.items()}
+    bands = _spectral_bands(ps_xdt, tasks, groups)
     jobs = []
     labels = []
     for task in tasks.values():

@@ -420,9 +420,13 @@ def check_residual_update(config, *, mode, require_complete=False):
         raise ValueError("weighting must be natural, uniform, briggs, or briggs_abs.")
 
     if "spectral_weighting" in weights:
-        if weights["spectral_weighting"] != "relative_error" or weighting != "natural":
+        supported = weighting == "natural" or (
+            weighting in ("briggs", "uniform")
+            and weights.get("weighting_scope") == "global"
+        )
+        if weights["spectral_weighting"] != "relative_error" or not supported:
             raise ValueError(
-                "spectral_weighting supports 'relative_error' with natural weighting."
+                "spectral_weighting supports 'relative_error' with natural, global Briggs, or global uniform weighting."
             )
     if "spectral_groups" in weights:
         groups = weights["spectral_groups"]
