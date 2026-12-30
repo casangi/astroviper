@@ -7,6 +7,8 @@ and uses linear shifts with zero exterior support.
 """
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 import numpy as np
 
@@ -68,6 +70,18 @@ def _overlap(shape, shift):
     return dst, src
 
 
+def _update_together(pool, update, first, *others):
+    """Run independent writes, joining the whole group before the next phase."""
+    if pool is None:
+        for args in (first, *others):
+            update(*args)
+    else:
+        futures = [pool.submit(update, *args) for args in others]
+        update(*first)
+        for future in futures:
+            future.result()
+
+
 class _CorrelationProducts:
     """Image, beam and adaptive-basis products (Müller & Bhatnagar, Table 1).
 
@@ -79,8 +93,18 @@ class _CorrelationProducts:
     """
 
     def __init__(
-        self, residual, psf, origin, radius, threads, *, auto_window=False, saved=None
+        self,
+        residual,
+        psf,
+        origin,
+        radius,
+        threads,
+        *,
+        auto_window=False,
+        saved=None,
+        pool=None,
     ):
+        self.pool = pool
         self.image = tuple(slice(n) for n in residual.shape)
         padding = (
             tuple((n - 1) // 2 for n in residual.shape)
@@ -194,20 +218,27 @@ class _CorrelationProducts:
             return
         old_wb = self.wb.copy()
         old_wbb = self.wbb.copy()
-        for lag, weight in changes.items():
-            for dest, source in (
-                (self.wr, self.dirty),
-                (self.wb, self.beam),
-                (self.wbb, self.bb),
-                (self.wrb, self.rb),
-            ):
-                dest += weight * np.roll(source, lag, axis=(0, 1))
+
+        def update_product(dest, source):
+            for lag, weight in changes.items():
+                shifted = np.roll(source, lag, axis=(0, 1))
+                shifted *= weight
+                dest += shifted
+
+        _update_together(
+            self.pool,
+            update_product,
+            (self.wr, self.dirty),
+            (self.wb, self.beam),
+            (self.wbb, self.bb),
+            (self.wrb, self.rb),
+        )
         # W_new^2 - W_old^2 = (W_new - W_old) * (W_new + W_old)
         old_wb += self.wb
         old_wbb += self.wbb
-        for lag, weight in changes.items():
-            self.wwb += weight * np.roll(old_wb, lag, axis=(0, 1))
-            self.wwbb += weight * np.roll(old_wbb, lag, axis=(0, 1))
+        _update_together(
+            self.pool, update_product, (self.wwb, old_wb), (self.wwbb, old_wbb)
+        )
         self.basis = basis
 
     def subtract(self, center, flux, clustered):
@@ -222,15 +253,26 @@ class _CorrelationProducts:
         self.rr += flux**2 * power[np.ix_(*self.lags)] - flux * (
             cross_patch + cross_patch[::-1, ::-1]
         )
-        for dest, source in (
+        # The cross patch above must be read before rb or wrb is advanced.
+        # Keep only the image-sized dirty change after the padded update.
+        subtraction = np.empty_like(self.dirty[self.image])
+
+        def subtract_product(dest, source):
+            shifted = np.roll(source, center, axis=(0, 1))
+            shifted *= flux
+            dest -= shifted
+            if dest is self.dirty:
+                subtraction[:] = shifted[self.image]
+
+        _update_together(
+            self.pool,
+            subtract_product,
+            (self.dirty, response),
             (self.rb, self.wbb if clustered else self.bb),
             (self.wrb, self.wwbb if clustered else self.wbb),
             (self.wr, self.wwb if clustered else self.wb),
-        ):
-            dest -= flux * np.roll(source, center, axis=(0, 1))
-        subtraction = flux * np.roll(response, center, axis=(0, 1))
-        self.dirty -= subtraction
-        return subtraction[self.image]
+        )
+        return subtraction
 
 
 def _fit_cluster(products, params, atoms, weights, fitted):
@@ -248,6 +290,12 @@ def _fit_cluster(products, params, atoms, weights, fitted):
                 atoms[lag] /= peak
                 weights[lag] /= peak**power
     target -= fitted
+
+    # A task owns a map so both offsets are applied in order, even at zero lag.
+    def update_map(dest, operation, changes):
+        for change in changes:
+            operation(dest, change, out=dest)
+
     steps = 0
     for _ in range(params["automaxiter"]):
         if np.max(abs(target)) <= params["autothreshold"]:
@@ -260,15 +308,21 @@ def _fit_cluster(products, params, atoms, weights, fitted):
         delta = params["autogain"] * target[index]
         powered = np.sign(delta) * abs(delta) ** power
         # At zero lag the coincident pair contributes twice, as in AutoCleaner.
+        changes = []
         for offset in (lag, tuple(-v for v in lag)):
             atoms[offset] = atoms.get(offset, 0.0) + delta
             weights[offset] = weights.get(offset, 0.0) + powered
             patch = tuple(
                 slice(r - d, 3 * r - d + 1) for r, d in zip(radius, offset, strict=True)
             )
-            change = delta * products.fit_beam[patch]
-            fitted += change
-            target -= change
+            changes.append(delta * products.fit_beam[patch])
+
+        _update_together(
+            products.pool,
+            update_map,
+            (target, np.subtract, changes),
+            (fitted, np.add, changes),
+        )
         steps += 1
     return steps
 
@@ -300,7 +354,7 @@ def _component(residual, psf_peak, mask, products):
 
 
 def _clean_plane(
-    residual, psf, model, mask, limit, threshold, params, threads, cache, key
+    residual, psf, model, mask, limit, threshold, params, threads, cache, key, pool
 ):
     origin = np.unravel_index(psf.argmax(), psf.shape)
     requested = params["autoymask"], params["autoxmask"]
@@ -349,7 +403,14 @@ def _clean_plane(
             if saved is not None and saved["signature"] != signature:
                 saved = None
             products = _CorrelationProducts(
-                residual, psf, origin, requested, threads, auto_window=True, saved=saved
+                residual,
+                psf,
+                origin,
+                requested,
+                threads,
+                auto_window=True,
+                saved=saved,
+                pool=pool,
             )
             fitted = np.zeros(products.rr.shape)
             if saved is None:
@@ -435,7 +496,12 @@ class DeconvolverAutocorr(DeconvolverPixels):
         kernels: str | dict | None = None,
         input_checked=False,
     ):
-        """Run Autocorr-CLEAN with the inputs and outputs of DeconvolverPixels."""
+        """Run Autocorr-CLEAN with the inputs and outputs of DeconvolverPixels.
+
+        Each plane uses up to `processing_function_threads` for its FFTs,
+        independent correlation products, and subminor map updates. Each
+        component is selected after the preceding updates have finished.
+        """
         from astroviper.processing_functions.imaging.config_check import (
             CUBE_SINGLE_FIELD,
             check_model_update,
@@ -501,22 +567,26 @@ class DeconvolverAutocorr(DeconvolverPixels):
             region[:] = False
             region[y0:y1, x0:x1] = True
         points, scales, stop = (np.zeros(shape, dtype=np.int32) for _ in range(3))
-        for idx in np.ndindex(shape):
-            t, f, p = idx
-            psf = psf_cube[t, f, p % psf_cube.shape[2]]
-            mask = region if mask_cube is None else region & (mask_cube[idx] > 0.99)
-            points[idx], scales[idx], stop[idx] = _clean_plane(
-                residual_cube[idx],
-                psf,
-                model_cube[idx],
-                mask,
-                limits[idx],
-                thresholds[idx],
-                params,
-                max(processing_function_threads, 1),
-                params.get("_correlation_state"),
-                idx,
-            )
+        threads = max(1, processing_function_threads)
+        # The caller runs one update. FFTs use the same budget between groups.
+        with ThreadPoolExecutor(threads - 1) if threads > 1 else nullcontext() as pool:
+            for idx in np.ndindex(shape):
+                t, f, p = idx
+                psf = psf_cube[t, f, p % psf_cube.shape[2]]
+                mask = region if mask_cube is None else region & (mask_cube[idx] > 0.99)
+                points[idx], scales[idx], stop[idx] = _clean_plane(
+                    residual_cube[idx],
+                    psf,
+                    model_cube[idx],
+                    mask,
+                    limits[idx],
+                    thresholds[idx],
+                    params,
+                    threads,
+                    params.get("_correlation_state"),
+                    idx,
+                    pool,
+                )
         return dict(
             iterations_performed=points + scales,
             n_point_components=points,

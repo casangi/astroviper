@@ -352,3 +352,89 @@ def test_disk_checkpoint_rebases_residual_and_reuses_stationary_products(tmp_pat
             np.testing.assert_allclose(
                 getattr(products, name), getattr(fresh, name), atol=1e-12
             )
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("refresh_steps", [0, 33])
+def test_within_plane_threads_preserve_fit_and_checkpoint(dtype, refresh_steps):
+    shape = (1, 1, 1, 31, 41)
+    beam = np.zeros(shape, dtype=dtype)
+    beam[..., 15, 20] = 1
+    beam[..., 14, 18] = beam[..., 16, 22] = -0.12
+    sky = np.zeros(shape[-2:], dtype=dtype)
+    sky[7, 3:13] = -1
+    sky[22, 24] = 3
+    dirty = convolve2d(sky, beam.squeeze(), mode="same").reshape(shape)
+    params = {
+        **ACTIVE,
+        "max_iter": 6,
+        "gain": 0.35,
+        "autocorr_refresh_steps": refresh_steps,
+    }
+
+    def run(threads):
+        residual = dirty.copy()
+        model = np.zeros_like(residual)
+        state = {}
+        stats = clean(
+            residual,
+            beam,
+            model,
+            {**params, "_correlation_state": state},
+            processing_function_threads=threads,
+            input_checked=True,
+        )
+        assert stats["n_point_components"].item() > 0
+        assert stats["n_scale_components"].item() > 0
+        return residual, model, stats, state[(0, 0, 0)]
+
+    for serial, parallel in zip(run(1), run(4), strict=True):
+        if isinstance(serial, dict):
+            assert serial.keys() == parallel.keys()
+            for key in serial:
+                if key in {"signature", "basis", "atoms"}:
+                    assert serial[key] == parallel[key]
+                else:
+                    np.testing.assert_array_equal(serial[key], parallel[key])
+        else:
+            np.testing.assert_array_equal(serial, parallel)
+
+
+def test_thread_budget_reaches_subminor_and_padded_maps(monkeypatch):
+    from threading import get_ident
+
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import (
+        autocorr,
+    )
+
+    # Record the maps that worker threads actually update on this single plane.
+    observed = set()
+
+    class RecordingPool(autocorr.ThreadPoolExecutor):
+        def submit(self, update, dest, *args):
+            def record():
+                observed.add((get_ident(), dest.shape))
+                return update(dest, *args)
+
+            return super().submit(record)
+
+    monkeypatch.setattr(autocorr, "ThreadPoolExecutor", RecordingPool)
+    residual = np.zeros((1, 1, 1, 19, 25))
+    residual[..., 8, 5:16] = 1
+    beam = np.zeros_like(residual)
+    beam[..., 9, 12] = 1
+    for threads in (1, 2):
+        clean(
+            residual.copy(),
+            beam,
+            np.zeros_like(beam),
+            {**ACTIVE, "max_iter": 2},
+            processing_function_threads=threads,
+        )
+        if threads == 1:
+            assert not observed
+    worker_ids, shapes = zip(*observed, strict=True)
+    assert len(set(worker_ids)) == 1
+    assert get_ident() not in worker_ids
+    assert (7, 11) in shapes  # Autocorrelation fit window, half-widths 3 and 5.
+    assert any(y >= 2 * 19 - 1 and x >= 2 * 25 - 1 for y, x in shapes)
