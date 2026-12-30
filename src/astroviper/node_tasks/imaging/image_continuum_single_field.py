@@ -2583,7 +2583,7 @@ def degrid_imaging_weights_continuum_node(
     T_make_empty_image = time.time() - start
 
     start = time.time()
-    measure_power = imaging_weights_params.get("spectral_weighting") == "relative_error"
+    spectral_weighting = imaging_weights_params.get("spectral_weighting")
     ps_xdt = load_task_visibilities(
         img_xds,
         input_data,
@@ -2594,7 +2594,8 @@ def degrid_imaging_weights_continuum_node(
         processing_set_data_group_name,
         instrument_polarization_basis,
         data_group,
-        load_correlated_data=measure_power,
+        load_correlated_data=spectral_weighting
+        in ("relative_error", "relative_error_channel"),
         processing_function_threads=processing_function_threads,
     )
     T_load = time.time() - start
@@ -2621,6 +2622,18 @@ def degrid_imaging_weights_continuum_node(
     )
 
     T_degrid_imaging_weights = time.time() - start
+    channel_diagnostics = None
+    T_channel_relative_error = 0.0
+    if spectral_weighting == "relative_error_channel":
+        from astroviper.processing_functions.imaging.relative_error_weighting import (
+            apply_output_channel_weights,
+        )
+
+        start = time.time()
+        channel_diagnostics = apply_output_channel_weights(
+            ps_xdt, img_xds, processing_set_data_group_name
+        )
+        T_channel_relative_error = time.time() - start
 
     # -------------------------------------------------------------
     # Extract only the task-local imaging-weight arrays.
@@ -2654,7 +2667,7 @@ def degrid_imaging_weights_continuum_node(
                 f"{weight_name!r} is absent from child {ms_name!r}."
             )
 
-        if measure_power:
+        if spectral_weighting == "relative_error":
             from astroviper.processing_functions.imaging.relative_error_weighting import (
                 selected_power_sums,
             )
@@ -2708,6 +2721,7 @@ def degrid_imaging_weights_continuum_node(
             "T_load": [T_load],
             "T_make_empty_image": [T_make_empty_image],
             "T_degrid_imaging_weights": [T_degrid_imaging_weights],
+            "T_channel_relative_error": [T_channel_relative_error],
             "T_extract_imaging_weights": [T_extract_imaging_weights],
             "T_write_imaging_weights": [T_write_imaging_weights],
             "T_imaging_weight_degrid_node": [task_total_time],
@@ -2731,8 +2745,10 @@ def degrid_imaging_weights_continuum_node(
         "weight_datasets": weight_datasets,
         "timing_node_tasks": timing_df,
     }
-    if measure_power:
+    if power_sums:
         result["power_sums"] = power_sums
+    if channel_diagnostics is not None:
+        result["spectral_weighting"] = channel_diagnostics
     prepare_continuum_result_for_transfer(result)
     return result
 

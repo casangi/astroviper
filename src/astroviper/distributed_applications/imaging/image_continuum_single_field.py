@@ -1630,11 +1630,7 @@ def combine_continuum_chunks(input_data, input_params):
             combined = first + second
         return_dict["auto_weight_sums"] = combined
 
-    channel_diagnostics = {}
-    for result in input_data:
-        channel_diagnostics.update(result.get("spectral_weighting", {}))
-    if channel_diagnostics:
-        return_dict["spectral_weighting"] = channel_diagnostics
+    _merge_channel_diagnostics(input_data, return_dict)
 
     if weight_cache_mapping:
         return_dict["weight_cache_mapping"] = weight_cache_mapping
@@ -1921,6 +1917,15 @@ def combine_continuum_weight_density_chunks(
     return result
 
 
+def _merge_channel_diagnostics(inputs, result):
+    """Carry the small per-frequency reports through either preparation graph."""
+    diagnostics = {}
+    for child in inputs:
+        diagnostics.update(child.get("spectral_weighting", {}))
+    if diagnostics:
+        result["spectral_weighting"] = diagnostics
+
+
 def combine_continuum_imaging_weight_chunks(
     input_data,
     input_params,
@@ -2000,6 +2005,7 @@ def combine_continuum_imaging_weight_chunks(
         "weight_cache_mapping": weight_cache_mapping,
         "timing_node_tasks": gather_timing(input_data)[0],
     }
+    _merge_channel_diagnostics(input_data, result)
     if power_sums:
         result["power_sums"] = power_sums
     prepare_continuum_result_for_transfer(result)
@@ -2260,9 +2266,12 @@ def image_continuum_single_field(
     ``visibility_memory_mode`` to ``"in_place"`` or ``"in_memory"``.
 
     For a separate relative-error factor per output channel, use
-    ``spectral_weighting="relative_error_channel"`` with local natural, Briggs,
-    or uniform weighting. Each first-cycle task owns one channel (selected
-    automatically) and uses its loaded visibilities and prepared imaging weights.
+    ``spectral_weighting="relative_error_channel"`` with natural, Briggs, or
+    uniform weighting. Local weighting assigns one output channel to each initial
+    gridding task. Global Briggs and uniform weighting apply the same rule during
+    weight degridding, before caching the weights. A global task can own several
+    output channels. Contributions from all selected measurement sets mapping to
+    a channel share its factor.
     The factor is the inverse of total imaging weight times corrected power,
     with a three-sigma floor on power. Channel factors use no median or
     cross-channel clipping. The returned diagnostics are keyed by frequency in Hz.
@@ -3276,13 +3285,12 @@ def image_continuum_single_field(
     # Determine the mapping parallelism. Continuum imaging maps only over
     # frequency, matching the cube driver's public dictionary interface.
     start = time.time()
-    channel_relative_error = (
-        imaging_weights_params.get("spectral_weighting") == "relative_error_channel"
-    )
+    spectral_weighting = imaging_weights_params.get("spectral_weighting")
+    if spectral_weighting is not None and len(correlation_coords) != 2:
+        raise ValueError(f"{spectral_weighting} requires two parallel hands.")
+    channel_relative_error = spectral_weighting == "relative_error_channel"
     requested_chunks = (n_mapping_parallelism or {}).get("frequency")
-    if channel_relative_error:
-        if len(correlation_coords) != 2:
-            raise ValueError("relative_error_channel requires two parallel hands.")
+    if channel_relative_error and weighting_scope == "local":
         channel_count = img_xds.sizes["frequency"]
         if requested_chunks not in (None, channel_count):
             raise ValueError(
@@ -3350,9 +3358,7 @@ def image_continuum_single_field(
     bands = None
     spectral_scales = None
     power_diagnostics = None
-    if imaging_weights_params.get("spectral_weighting") == "relative_error":
-        if len(correlation_coords) != 2:
-            raise ValueError("relative_error requires two parallel hands.")
+    if spectral_weighting == "relative_error":
         if weighting_scope == "global":
             bands = _spectral_bands(
                 ps_xdt,
@@ -3615,6 +3621,8 @@ def image_continuum_single_field(
                     reduce_mode=reduce_mode,
                     reduce_n_batch=reduce_n_batch,
                 )
+                if channel_relative_error:
+                    power_diagnostics = weight_return_dict.pop("spectral_weighting")
                 if bands is not None:
                     from astroviper.processing_functions.imaging.relative_error_weighting import (
                         relative_error_factors,
@@ -3825,7 +3833,7 @@ def image_continuum_single_field(
             # Capture append-prepared state for the next cycle.
             # ---------------------------------------------------------
             if is_first_cycle:
-                if channel_relative_error:
+                if channel_relative_error and weighting_scope == "local":
                     power_diagnostics = cycle_return_dict.pop("spectral_weighting")
                 if "static_xds" not in cycle_return_dict:
                     raise KeyError(

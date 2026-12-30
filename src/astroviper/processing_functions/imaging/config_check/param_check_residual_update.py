@@ -425,12 +425,9 @@ def check_residual_update(config, *, mode, require_complete=False):
             and weights.get("weighting_scope") == "global"
         )
         if weights["spectral_weighting"] == "relative_error_channel":
-            if (
-                weighting not in ("natural", "briggs", "uniform")
-                or weights.get("weighting_scope", "local") != "local"
-            ):
+            if weighting not in ("natural", "briggs", "uniform"):
                 raise ValueError(
-                    "spectral_weighting='relative_error_channel' requires local natural, Briggs, or uniform weighting."
+                    "spectral_weighting='relative_error_channel' requires natural, Briggs, or uniform weighting."
                 )
         elif weights["spectral_weighting"] != "relative_error" or not supported:
             raise ValueError(

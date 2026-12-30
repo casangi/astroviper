@@ -131,3 +131,49 @@ def apply_channel_relative_error(ps_xdt, group_name):
         "detected": bool(count and signal >= floor),
         "weight_scale": scale,
     }
+
+
+def apply_output_channel_weights(ps_xdt, img_xds, group_name):
+    """Apply the relative-error scale of each output channel to its spatial weights.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or mapping
+        The task's selected measurement sets. Imaging weights are changed in place.
+    img_xds : xarray.Dataset
+        Output frequencies and their channel-assignment boundaries.
+    group_name : str
+        Data group registering visibilities, flags, and statistical and imaging weights.
+
+    Returns
+    -------
+    dict
+        Power diagnostics and applied scale keyed by output frequency in Hz.
+    """
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        get_frequency_map,
+    )
+
+    frequencies = img_xds.frequency.values
+    if len(frequencies) == 1:
+        return {
+            str(float(frequencies[0])): apply_channel_relative_error(ps_xdt, group_name)
+        }
+
+    # Pool every MS and every input channel mapped to an output plane. Basic
+    # slices keep the imaging weights writable through to the cached arrays.
+    selections = [[] for _ in frequencies]
+    for name, ms in ps_xdt.items():
+        mapping = get_frequency_map(img_xds, ms)
+        for source, output in enumerate(mapping):
+            selections[output].append((name, source))
+    diagnostics = {}
+    for frequency, channels in zip(frequencies, selections, strict=True):
+        views = {
+            (name, i): ps_xdt[name].isel(frequency=slice(i, i + 1))
+            for name, i in channels
+        }
+        diagnostics[str(float(frequency))] = apply_channel_relative_error(
+            views, group_name
+        )
+    return diagnostics

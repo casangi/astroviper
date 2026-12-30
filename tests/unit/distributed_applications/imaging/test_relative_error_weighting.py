@@ -129,19 +129,22 @@ def test_global_power_uses_raw_weights_and_paired_flags():
 
 
 @pytest.mark.parametrize("method", ["natural", "briggs", "uniform"])
-def test_channel_relative_error_is_local_continuum_only(method):
+def test_channel_relative_error_supports_both_continuum_scopes(method):
     weights = {"weighting": method, "spectral_weighting": "relative_error_channel"}
     if method == "briggs":
         weights["robust"] = 0
     check_residual_update(
         {"imaging_weights_params": weights}, mode=CONTINUUM_SINGLE_FIELD
     )
-    for extra in ({"weighting_scope": "global"}, {"spectral_groups": {"a": "low"}}):
-        with pytest.raises(ValueError, match="spectral_"):
-            check_residual_update(
-                {"imaging_weights_params": {**weights, **extra}},
-                mode=CONTINUUM_SINGLE_FIELD,
-            )
+    check_residual_update(
+        {"imaging_weights_params": {**weights, "weighting_scope": "global"}},
+        mode=CONTINUUM_SINGLE_FIELD,
+    )
+    with pytest.raises(ValueError, match="spectral_groups"):
+        check_residual_update(
+            {"imaging_weights_params": {**weights, "spectral_groups": {"a": "low"}}},
+            mode=CONTINUUM_SINGLE_FIELD,
+        )
     with pytest.raises(ValueError, match="imaging-weight"):
         check_residual_update(
             {"imaging_weights_params": weights}, mode=CUBE_SINGLE_FIELD

@@ -552,19 +552,12 @@ def prepare_continuum_setup(
 
         if imaging_weights_params.get("spectral_weighting") == "relative_error_channel":
             from astroviper.processing_functions.imaging.relative_error_weighting import (
-                apply_channel_relative_error,
+                apply_output_channel_weights,
             )
 
-            if img_xds.sizes["frequency"] != 1:
-                raise ValueError(
-                    "relative_error_channel requires one output channel per task."
-                )
-            frequency = str(float(img_xds.frequency.values[0]))
-            img_xds.attrs["spectral_weighting"] = {
-                frequency: apply_channel_relative_error(
-                    ps_xdt, processing_set_data_group_name
-                )
-            }
+            img_xds.attrs["spectral_weighting"] = apply_output_channel_weights(
+                ps_xdt, img_xds, processing_set_data_group_name
+            )
 
         weights_were_calculated = True
 

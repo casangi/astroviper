@@ -649,3 +649,81 @@ def test_channel_weighting_reads_observed_data_in_initial_gridding(
     assert image.attrs["spectral_weighting"] == diagnostics
     assert sorted(reads) == sorted(float(key) for key in diagnostics)
     assert len(diagnostics) == 4
+
+
+@pytest.mark.parametrize("mode,method", [("mfs", "briggs"), ("mvc", "uniform")])
+def test_global_channel_weights_match_across_partitions_and_weight_caches(
+    tmp_path, generated_store, mode, method, monkeypatch
+):
+    import numpy as np
+
+    from astroviper.node_tasks import load_data
+    from astroviper.processing_functions.imaging import (
+        relative_error_weighting as spectral,
+    )
+
+    observed_reads = []
+    estimates = []
+    load = load_data.load_processing_set
+    measure = spectral.apply_output_channel_weights
+
+    def traced_load(*args, **kw):
+        if kw.get("load_correlated_data", True):
+            observed_reads.extend(kw["frequency_coords"])
+        return load(*args, **kw)
+
+    def traced_measure(ps, image, group):
+        estimates.extend(image.frequency.values)
+        return measure(ps, image, group)
+
+    monkeypatch.setattr(load_data, "load_processing_set", traced_load)
+    monkeypatch.setattr(spectral, "apply_output_channel_weights", traced_measure)
+    ps = open_processing_set(str(generated_store))
+    weights = {
+        "weighting": method,
+        "weighting_scope": "global",
+        "spectral_weighting": "relative_error_channel",
+    }
+    if method == "briggs":
+        weights["robust"] = 0
+    reports = []
+    residuals = []
+    for chunks, storage, vis_mode in [
+        (1, "in_memory", "in_memory"),
+        (2, "in_place", "in_place"),
+        (4, "in_memory", "recompute"),
+    ]:
+        estimates.clear()
+        observed_reads.clear()
+        run, image = continuum_tests._run_tw_hydra_continuum(
+            generated_store,
+            tmp_path / f"global-{chunks}.img.zarr",
+            ps,
+            chunks,
+            mode,
+            weights,
+            primary_beam_params={"telescope": "vla"},
+            visibility_memory_mode=vis_mode,
+            weight_memory_mode=storage,
+            io_engine="chunk",
+        )
+        report = run["spectral_weighting"]
+        assert report == image.attrs["spectral_weighting"]
+        frequencies = sorted(float(key) for key in report)
+        assert len(frequencies) == 4
+        assert sorted(estimates) == frequencies
+        # Degridding reads observed data once. Recompute then reads it in
+        # every residual graph, while either grid cache needs it only initially.
+        imaging_reads = 1
+        if vis_mode == "recompute":
+            imaging_reads = sum(
+                g["stage_kind"] == "imaging_cycle" or g["stage"] == "final residual"
+                for g in run["timing_graphs"]
+            )
+        assert sorted(observed_reads) == sorted(frequencies * (1 + imaging_reads))
+        reports.append(report)
+        residuals.append(image.SKY_RESIDUAL.values)
+    for report, residual in zip(reports[1:], residuals[1:], strict=True):
+        for freq, stats in report.items():
+            assert stats == pytest.approx(reports[0][freq])
+        np.testing.assert_allclose(residual, residuals[0], rtol=1e-8, atol=1e-10)
