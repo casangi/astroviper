@@ -1054,7 +1054,11 @@ def check_wide_field_data(
         is_continuum,
     )
     sky_components, distance = _known_sources(
-        config.get("sky_components"), ps_xdt, img_xds, centers
+        config.get("sky_components"),
+        ps_xdt,
+        img_xds,
+        centers,
+        config.get("sky_components_frequency"),
     )
     distance_1ghz = (distance + pointing_offset) * frequency / 1e9
     of_beam_models = []
@@ -1308,9 +1312,15 @@ def _antennas_of_model(antennas, i_model):
     }
 
 
-def _known_sources(sky_components, ps_xdt, img_xds, phase_center_ra_dec):
+def _known_sources(
+    sky_components, ps_xdt, img_xds, phase_center_ra_dec, component_frequency=None
+):
     """The checked ``sky_components``, and the distances (rad) of each one from the nearest
-    and from the farthest of the phase centres, ``[n_component, 2]``."""
+    and from the farthest of the phase centres, ``[n_component, 2]``.
+
+    ``component_frequency``: the frequencies of their fluxes, ``None`` for those of
+    ``img_xds``. A continuum image has other channels than its request.
+    """
     # The simulator uses this module.
     from astroviper.processing_functions.simulation.sky_components import (
         normalize_sky_components,
@@ -1321,7 +1331,11 @@ def _known_sources(sky_components, ps_xdt, img_xds, phase_center_ra_dec):
     components = normalize_sky_components(
         sky_components,
         1,
-        img_xds.sizes["frequency"],
+        (
+            img_xds.sizes["frequency"]
+            if component_frequency is None
+            else len(component_frequency)
+        ),
         frame,
         polarization_basis_of(next(iter(ps_xdt.values())).polarization.values),
     )

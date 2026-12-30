@@ -302,7 +302,11 @@ def _prepare_run(ps_xdt, config, timing):
     measurement_equation, phase_centers = preflight_wide_field_inputs(
         band,
         img_xds,
-        {**config, "clean_mask": config["clean_mask_array"]},
+        {
+            **config,
+            "clean_mask": config["clean_mask_array"],
+            "sky_components_frequency": requested,
+        },
         mode=mode,
     )
     img_xds.attrs["measurement_equation"] = measurement_equation
