@@ -11,7 +11,7 @@ import fsspec
 import numpy as np
 from fsspec.implementations.local import LocalFileSystem
 
-_ARRAYS = ("beam_fft", "bb", "wb", "wbb", "wwb", "wwbb")
+_ARRAYS = ("beam_fft", "bb", "wb", "wbb", "wwb", "wwbb", "support", "fitted")
 _STATE = "_correlation_state"
 
 
@@ -23,8 +23,7 @@ def _read(stream):
             shape, dtype, digest, window, power = entry["signature"]
             plane = {name: archive[f"{i}_{name}"] for name in _ARRAYS}
             plane["signature"] = (tuple(shape), dtype, digest, tuple(window), power)
-            for name in ("atoms", "basis"):
-                plane[name] = {(y, x): v for y, x, v in entry[name]}
+            plane["basis"] = {(y, x): v for y, x, v in entry["basis"]}
             state[tuple(entry["index"])] = plane
         return state
 
@@ -34,10 +33,9 @@ def _write(stream, state):
     arrays = {}
     for i, (index, plane) in enumerate(state.items()):
         entry = dict(index=list(map(int, index)), signature=plane["signature"])
-        for name in ("atoms", "basis"):
-            entry[name] = [
-                [int(y), int(x), float(v)] for (y, x), v in plane[name].items()
-            ]
+        entry["basis"] = [
+            [int(y), int(x), float(v)] for (y, x), v in plane["basis"].items()
+        ]
         manifest.append(entry)
         arrays.update({f"{i}_{name}": plane[name] for name in _ARRAYS})
     np.savez(stream, manifest=json.dumps(manifest), **arrays)
@@ -76,7 +74,7 @@ def model_update_checkpoint(enabled, image_store, image, mode):
             digest.update(values.dtype.str.encode())
             digest.update(values.tobytes())
     fs, root = fsspec.core.url_to_fs(str(image_store).rstrip("/") + ".autocorr")
-    path = f"{root}/v1-{mode}-{digest.hexdigest()}.npz"
+    path = f"{root}/v2-{mode}-{digest.hexdigest()}.npz"
     if fs.exists(path):
         try:
             with fs.open(path, "rb") as stream:

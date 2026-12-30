@@ -87,18 +87,16 @@ def test_invalid_controls_leave_images_unchanged(name, value):
 
 
 def test_incremental_products_match_direct_sums(monkeypatch):
-    """Change the cluster, clean at opposite edges, and remove a lag pair."""
+    """Native FFT sums and clipped add/subtract at opposite image edges."""
     from astroviper.processing_functions.imaging.model_update.deconvolvers import (
         autocorr,
     )
 
     rng = np.random.default_rng(515)
-    residual = rng.normal(size=(7, 10))
-    beam = rng.normal(size=residual.shape)
-    origin = (2, 6)
-    radius = (1, 2)
-    cache = autocorr._CorrelationProducts(residual, beam, origin, radius, 1)
-    dirty = cache.dirty.copy()
+    shape = (7, 10)
+    origin = np.array((3, 5))
+    residual, beam = rng.normal(size=(2, *shape))
+    products = autocorr._CorrelationProducts(residual, beam, origin, (1, 2), 1)
 
     def forbid_fft(*args, **kwargs):
         pytest.fail("incremental update called an FFT")
@@ -106,48 +104,69 @@ def test_incremental_products_match_direct_sums(monkeypatch):
     monkeypatch.setattr(autocorr.fft, "rfft2", forbid_fft)
     monkeypatch.setattr(autocorr.fft, "irfft2", forbid_fft)
 
-    def correlate(left, right):
-        # Direct definition on the padded translation grid.
+    def shifted(image, lag):
+        out = np.zeros_like(image)
+        for index in np.ndindex(shape):
+            src = index - np.asarray(lag)
+            if np.all((src >= 0) & (src < shape)):
+                out[index] = image[tuple(src)]
+        return out
+
+    def autocorrelation(image):
         return np.array(
             [
-                np.sum(left * np.roll(right, lag, axis=(0, 1)))
-                for lag in np.ndindex(left.shape)
+                np.sum(image * np.roll(image, idx - origin, axis=(0, 1)))
+                for idx in np.ndindex(shape)
             ]
-        ).reshape(left.shape)
+        ).reshape(shape)
 
-    def smooth(array, basis):
-        return sum(
-            weight * np.roll(array, lag, axis=(0, 1)) for lag, weight in basis.items()
+    bb = autocorrelation(beam)
+    rr = autocorrelation(residual)
+    rb = convolve2d(residual, beam, mode="full", boundary="wrap")
+    # A full convolution starts at lag zero. Keep one period, then center it.
+    rb = np.roll(rb[: shape[0], : shape[1]], origin, axis=(0, 1))
+    for actual, expected in ((products.bb, bb), (products.rr, rr), (products.rb, rb)):
+        np.testing.assert_allclose(actual, expected, atol=1e-12)
+
+    increments = [
+        (np.array((0, 0)), 1.0),
+        (np.array((1, -1)), 0.3),
+        (np.array((-1, 1)), 0.3),
+    ]
+    products.increments.extend(increments)
+    products.set_basis(initial=True)
+
+    def smooth(image):
+        return sum(weight * shifted(image, lag) for lag, weight in increments)
+
+    wb, wbb, wr, wrb = map(smooth, (beam, bb, residual, rb))
+    wwb, wwbb = smooth(wb), smooth(wbb)
+    for index, flux, clustered in (((0, 9), 0.41, True), ((6, 0), -0.23, False)):
+        lag = index - origin
+        cross = wrb if clustered else rb
+        rr += flux**2 * (wwbb if clustered else bb) - flux * (
+            shifted(cross, -lag) + shifted(cross[::-1, ::-1], lag)
         )
-
-    diag = {(0, 0): 1.0, (1, -1): 0.3, (-1, 1): 0.3}
-    broad = {**diag, (0, 2): 0.6, (0, -2): 0.6}
-    bb = correlate(cache.beam, cache.beam)
-    for basis, center, flux, clustered in (
-        (diag, (0, 9), 0.41, True),
-        (broad, (6, 0), -0.23, False),
-        ({**diag, (0, 0): 0.8}, (3, 4), -0.37, True),
-    ):
-        cache.set_basis(basis)
-        wb = smooth(cache.beam, basis)
-        delta = flux * np.roll(wb if clustered else cache.beam, center, axis=(0, 1))
-        dirty -= delta
+        rb -= flux * shifted(wbb if clustered else bb, lag)
+        wrb -= flux * shifted(wwbb if clustered else wbb, lag)
+        wr -= flux * shifted(wwb if clustered else wb, lag)
+        delta = flux * shifted(wb if clustered else beam, lag)
+        residual -= delta
         np.testing.assert_allclose(
-            cache.subtract(center, flux, clustered), delta[cache.image], atol=1e-12
+            products.subtract(index, flux, clustered), delta, atol=1e-12
         )
-        rb = correlate(dirty, cache.beam)
-        rr = correlate(dirty, dirty)[np.ix_(np.arange(-1, 2), np.arange(-2, 3))]
         for actual, expected in (
-            (cache.rr, rr),
-            (cache.rb, rb),
-            (cache.wrb, smooth(rb, basis)),
-            (cache.wr, smooth(dirty, basis)),
-            (cache.wb, wb),
-            (cache.wwb, smooth(wb, basis)),
-            (cache.wbb, smooth(bb, basis)),
-            (cache.wwbb, smooth(smooth(bb, basis), basis)),
+            (products.dirty, residual),
+            (products.rr, rr),
+            (products.rb, rb),
+            (products.wrb, wrb),
+            (products.wr, wr),
+            (products.wb, wb),
+            (products.wbb, wbb),
+            (products.wwb, wwb),
+            (products.wwbb, wwbb),
         ):
-            np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(actual, expected, atol=1e-12)
 
 
 def test_minor_loop_initializes_correlations_once(monkeypatch):
@@ -293,9 +312,9 @@ def test_refresh_uses_actual_subminor_iteration_count(
         original_fit(*args)
         return steps
 
-    def record(self, basis, *, refresh=False):
+    def record(self, *, initial=False, refresh=False):
         events.append(refresh)
-        original_basis(self, basis, refresh=refresh)
+        original_basis(self, initial=initial, refresh=refresh)
 
     monkeypatch.setattr(autocorr, "_fit_cluster", fit)
     monkeypatch.setattr(autocorr._CorrelationProducts, "set_basis", record)
@@ -346,9 +365,12 @@ def test_disk_checkpoint_rebases_residual_and_reuses_stationary_products(tmp_pat
         fresh = autocorr._CorrelationProducts(
             residual, psf, (5, 7), (3, 5), 1, auto_window=True
         )
-        fresh.set_basis(saved["basis"], refresh=True)
+        fresh.basis = saved["basis"].copy()
+        fresh.set_basis(refresh=True)
         assert products.bb is saved["bb"]
-        for name in ("rb", "rr", "wr", "wrb", "wb", "wwb", "wbb", "wwbb"):
+        for name in ("wb", "wwb", "wbb", "wwbb", "support", "fitted"):
+            np.testing.assert_array_equal(getattr(products, name), saved[name])
+        for name in ("rb", "rr", "wr", "wrb"):
             np.testing.assert_allclose(
                 getattr(products, name), getattr(fresh, name), atol=1e-12
             )
@@ -392,7 +414,7 @@ def test_within_plane_threads_preserve_fit_and_checkpoint(dtype, refresh_steps):
         if isinstance(serial, dict):
             assert serial.keys() == parallel.keys()
             for key in serial:
-                if key in {"signature", "basis", "atoms"}:
+                if key in {"signature", "basis"}:
                     assert serial[key] == parallel[key]
                 else:
                     np.testing.assert_array_equal(serial[key], parallel[key])
@@ -400,7 +422,7 @@ def test_within_plane_threads_preserve_fit_and_checkpoint(dtype, refresh_steps):
             np.testing.assert_array_equal(serial, parallel)
 
 
-def test_thread_budget_reaches_subminor_and_padded_maps(monkeypatch):
+def test_thread_budget_reaches_subminor_and_native_maps(monkeypatch):
     from threading import get_ident
 
     from astroviper.processing_functions.imaging.model_update.deconvolvers import (
@@ -413,7 +435,7 @@ def test_thread_budget_reaches_subminor_and_padded_maps(monkeypatch):
     class RecordingPool(autocorr.ThreadPoolExecutor):
         def submit(self, update, dest, *args):
             def record():
-                observed.add((get_ident(), dest.shape))
+                observed.add((get_ident(), update.__name__, dest.shape))
                 return update(dest, *args)
 
             return super().submit(record)
@@ -433,8 +455,55 @@ def test_thread_budget_reaches_subminor_and_padded_maps(monkeypatch):
         )
         if threads == 1:
             assert not observed
-    worker_ids, shapes = zip(*observed, strict=True)
+    worker_ids, operations, shapes = zip(*observed, strict=True)
     assert len(set(worker_ids)) == 1
     assert get_ident() not in worker_ids
-    assert (7, 11) in shapes  # Autocorrelation fit window, half-widths 3 and 5.
-    assert any(y >= 2 * 19 - 1 and x >= 2 * 25 - 1 for y, x in shapes)
+    assert {"update_map", "subtract_product"} <= set(operations)
+    assert set(shapes) == {residual.shape[-2:]}
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_native_products_against_libra_autocorrclean(threads, monkeypatch):
+    """Reference from AutoCleaner at 18665bb7, including incremental and FFT updates."""
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import (
+        autocorr,
+    )
+
+    y, x = np.indices((31, 31)) - 15
+    beam = np.exp(-(x * x + 2 * y * y) / 9) - 0.12 * np.exp(
+        -((x - 5) ** 2 + (y + 3) ** 2) / 7
+    )
+    beam /= beam.max()
+    extended = ((2 * x - y) ** 2 + 4 * (y + 1) ** 2 < 69).astype(float)
+    dirty = convolve2d(extended, beam, mode="same") / 20 + 0.5 * np.roll(
+        beam, (4, -6), (0, 1)
+    )
+    residual = dirty.astype(np.float32)[None, None, None]
+    model = np.zeros_like(residual)
+    trace = []
+    fit = autocorr._fit_cluster
+
+    def record(*args):
+        steps = fit(*args)
+        trace.append((steps, abs(residual).max(), model.sum()))
+        return steps
+
+    monkeypatch.setattr(autocorr, "_fit_cluster", record)
+    clean(
+        residual,
+        beam.astype(np.float32)[None, None, None],
+        model,
+        {
+            **ACTIVE,
+            "max_iter": 10,
+            "gain": 0.1,
+            "automaxiter": 24,
+            "autothreshold": 0.05,
+            "autoxmask": 6,
+            "autoymask": 6,
+        },
+        processing_function_threads=threads,
+    )
+    assert [row[0] for row in trace] == [24, 4, 1, 2, 0, 1, 1, 24, 24, 24, 24]
+    np.testing.assert_allclose(trace[1][1:], [0.761588, 0.217382], atol=1e-6)
+    np.testing.assert_allclose(trace[-1][1:], [0.461074, 1.47804], atol=5e-6)
