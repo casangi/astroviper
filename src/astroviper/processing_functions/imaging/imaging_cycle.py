@@ -720,8 +720,9 @@ def imaging_cycle(
     T_setup = time.time() - start
     cache_key = DECONVOLVERS[deconvolver].cube_setup_cache_key
     if mode.imaging_kind == "cube" and cache_key is not None:
-        # Owned by this loop only: its PSF and scale controls are fixed.
-        setup_deconvolve_params[cache_key] = {}
+        # Default to loop-local reuse, but respect an imager's explicit None
+        # (always recompute) or its own empty, invalidatable cache.
+        setup_deconvolve_params.setdefault(cache_key, {})
 
     # Per-chunk timing accumulator, grouped by pipeline phase. The preparation
     # (setup) sub-timings are namespaced (``T_prep_*``) because several of them

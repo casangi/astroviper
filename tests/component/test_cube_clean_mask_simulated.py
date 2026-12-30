@@ -134,6 +134,55 @@ def test_cube_cleans_only_inside_an_explicit_clean_mask(
         assert residual[boxes["gaussian"]].max() > 10 * np.abs(residual[clean]).max()
 
 
+def test_cube_asp_reuses_scale_setup_across_imaging_cycles(
+    tmp_path, simulated, point_source_mask, monkeypatch
+):
+    """Each cube task reuses its own setup and writes the same science products as recomputing."""
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import (
+        aspclean,
+    )
+
+    clean = aspclean.clean_cube
+    reused = []
+
+    def observe(**kwargs):
+        cache = kwargs["_setup_cache"]
+        previous = cache.get("reference")
+        result = clean(**kwargs)
+        if previous is not None:
+            reused.append(previous is cache["reference"])
+        return result
+
+    monkeypatch.setattr(aspclean, "clean_cube", observe)
+    _, mask_file = point_source_mask
+    cached = run_cube(simulated, tmp_path / "cached", "asp", mask_file)
+    assert reused and all(reused), "later model updates must reuse their PSF setup"
+
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    base = IMAGERS["cube_single_field"]
+
+    class RecomputingCube(base):
+        @staticmethod
+        def imaging_setup(*args, **kwargs):
+            timings, setup = base.imaging_setup(*args, **kwargs)
+            setup["_asp_scale_setup"] = None
+            return timings, setup
+
+    monkeypatch.setitem(IMAGERS, "cube_single_field", RecomputingCube)
+
+    def recompute(**kwargs):
+        assert kwargs["_setup_cache"] is None
+        return clean(**kwargs)
+
+    monkeypatch.setattr(aspclean, "clean_cube", recompute)
+    fresh = run_cube(simulated, tmp_path / "fresh", "asp", mask_file)
+    for name in ("SKY_MODEL", "SKY_RESIDUAL", "PRIMARY_BEAM", "MASK"):
+        np.testing.assert_array_equal(
+            cached[name].values, fresh[name].values, err_msg=name
+        )
+
+
 def test_cube_refuses_an_invalid_clean_mask_before_writing(tmp_path, simulated):
     mask_file = tmp_path / "wrong_shape.npy"
     np.save(mask_file, np.ones((IMAGE_SIZE[0] + 1, IMAGE_SIZE[1]), dtype=bool))

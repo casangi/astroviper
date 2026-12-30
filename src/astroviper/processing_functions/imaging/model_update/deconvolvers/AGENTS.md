@@ -34,7 +34,12 @@ terms of one image are solved together. All results have the same form.
 
 - The cube imaging loop owns one small setup entry per distinct PSF plane.
   It fits the PSF width (unless supplied) and transforms the fixed scale
-  profiles once. These entries assume an unchanged PSF within the loop;
+  profiles once. A heuristic that updates the PSF in place must clear
+  `setup_deconvolve_params["_asp_scale_setup"]` (the dictionary's `clear()`)
+  before the next model update. That update repopulates it from the current
+  PSF. Set the entry to `None` instead to recompute without retaining anything;
+  assign a fresh `{}` to enable reuse again. This is internal loop state,
+  not an imaging parameter. Cache entries assume an unchanged PSF until cleared;
   they do not retain masks, the padded PSF spectrum or residual-derived data.
   Without the loop-owned cache, the native cleaner computes its setup afresh.
 - Each component is a Gaussian. Its amplitude, scale and position are fitted
