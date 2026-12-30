@@ -2624,8 +2624,11 @@ def test_the_bound_parameters_are_the_bindings(entry):
     """asp=gpu binds the arguments by the binding's own parameters, in order,
     with its defaults."""
     expected = [
-        (name, None if default is None else _printed(default))
-        for name, (_, default) in gpu_asp._PARAMETERS[entry].items()
+        (
+            name,
+            None if kind is gpu_asp._ARRAY and default is None else _printed(default),
+        )
+        for name, (kind, default) in gpu_asp._PARAMETERS[entry].items()
     ]
     assert _signature(DEV[entry]) == expected
     assert _signature(fast_suite.REFERENCE[entry]) == expected

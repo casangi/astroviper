@@ -12,7 +12,7 @@ the same exception type and message. Small inputs (at most 256^2), but for a
 and a 480 x 8192 plane, whose scale convolutions do not fit the fused pass.
 
 * The entries are the reference's: the docstrings (so the names, types and
-  defaults of the parameters, ``asp_min_mask_coverage = 0.995`` last), the
+  defaults of the parameters, including the optional cube setup cache), the
   refused control values (``ValueError``), the binding's checks, any thread
   count, pickled arrays, misaligned arrays (the PSF and mask read in place,
   the residual and model through aligned copies), aliased arrays, empty
@@ -1212,14 +1212,15 @@ def test_empty_planes(entry, ny, nx):
 
 # ---------------------------------------------------------------- the entries
 def test_entries_are_the_references():
-    """The same names, parameters (types, defaults, order: asp_min_mask_coverage
-    = 0.995 last) and documentation, as pybind11 writes them."""
+    """Both entries keep the reference signature; only the cube accepts a setup cache."""
     for entry in ENTRIES:
         assert FAST[entry].__name__ == REFERENCE[entry].__name__ == entry
         assert FAST[entry].__doc__ == REFERENCE[entry].__doc__
         signature = FAST[entry].__doc__.splitlines()[0]
+        suffix = r", _setup_cache: object = None" if entry == "clean_cube" else ""
         assert re.search(
-            r", asp_min_mask_coverage: [^,]+ = 0\.995\) -> dict$", signature
+            r", asp_min_mask_coverage: [^,]+ = 0\.995" + suffix + r"\) -> dict$",
+            signature,
         )
     assert ext.ISA == "generic"
 

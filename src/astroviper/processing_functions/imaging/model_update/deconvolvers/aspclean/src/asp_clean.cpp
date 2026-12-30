@@ -476,7 +476,10 @@ private:
     int nInitScales_ = 5;
     // itsInitScaleXfrs, kept separable: the spectrum of initial scale s is
     // initScaleXfrX_[s](kx) * initScaleXfrY_[s](ky) (half spectrum along x).
-    std::vector<std::vector<cd>> initScaleXfrX_, initScaleXfrY_;
+    // Borrow the immutable cache vectors; without a cache this cleaner owns them.
+    aspclean::ScaleSetup::Spectra ownedX_, ownedY_;
+    aspclean::ScaleSetup::Spectra& initScaleXfrX_ = options_.scale_setup ? options_.scale_setup->x : ownedX_;
+    aspclean::ScaleSetup::Spectra& initScaleXfrY_ = options_.scale_setup ? options_.scale_setup->y : ownedY_;
     std::vector<Mat> initScaleMasks_;        // itsInitScaleMasks
     std::vector<Box> initScaleMaskBoxes_;    // where each scale mask can be nonzero
     std::vector<Mat> dirtyConvInitScales_;   // itsDirtyConvInitScales (scale 0: the residual)
@@ -566,6 +569,22 @@ private:
         }
         psfCutouts_ = PsfCutoutSpectra{psfd_.data(), nx_, ny_, &fftThreads_, {}};
 
+        if (options_.scale_setup)
+            options_.scale_setup->initialize(psfWidth_, nInitScales_, initScaleSizes_, [&] { computeScaleBasis(); });
+        else
+            computeScaleBasis();
+        setInitScaleMasks();
+
+        if (noClean_) return;
+
+        if (options_.asp_scale_significance || options_.asp_residual_components)
+            estimateScaleNoise();
+        std::vector<double> scaleSizes = getActiveSetAspen();
+        scaleSizes.push_back(0.0);
+        defineAspScales(scaleSizes);
+    }
+
+    void computeScaleBasis() {
         // getPsfGaussianWidth (or use the supplied width).
         if (psfWidthInput_ > 0.0) {
             psfWidth_ = psfWidthInput_;
@@ -575,17 +594,6 @@ private:
         if (psfWidth_ < 1.0) psfWidth_ = 1.0;
 
         setInitScaleXfrs();
-        setInitScaleMasks();
-
-        if (noClean_) return;
-
-        if (options_.asp_scale_significance || options_.asp_residual_components)
-            estimateScaleNoise();
-
-        // getActiveSetAspen() once to seed the first optimum, then defineAspScales.
-        std::vector<double> scaleSizes = getActiveSetAspen();
-        scaleSizes.push_back(0.0);
-        defineAspScales(scaleSizes);
     }
 
     // Robust (1.4826 MAD) noise of the residual (scale 0) and of the
@@ -1737,13 +1745,16 @@ void aspclean_cube(T* residual, T* model, const T* psf, const T* mask, int nt,
             const T* maskp = mask ? mask + img_off : nullptr;
             // Iteration control is independent per plane: each (t, f, p)
             // plane uses its own threshold and iteration limit.
+            auto plane_options = options;
+            if (options.scale_setup)
+                plane_options.scale_setup += (tt * nf + nn) * np_psf + pidx;
             results[p] = clean_plane<T>(residual + img_off, model + img_off,
                                            psf + psf_off, maskp, nx, ny, gain,
                                            astroviper::scalar_load(threshold_per_cycle, p), astroviper::scalar_load(max_iter_per_cycle_updated, p),
                                            asp_fused_threshold, asp_psf_width, asp_largest_scale,
                                            asp_stop_point_mode, asp_scale_normalization_method,
                                            asp_stop_after_hogbom_run, false, divergence,
-                                           fft_threads, options);
+                                           fft_threads, plane_options);
         }
         active.fetch_sub(1, std::memory_order_relaxed);
     };

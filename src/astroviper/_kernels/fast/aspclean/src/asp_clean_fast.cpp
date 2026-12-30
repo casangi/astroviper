@@ -848,7 +848,10 @@ private:
     CutoutSpectra psfCutouts_;
     std::vector<double> initScaleSizes_;
     int nInitScales_ = 5;
-    std::vector<std::vector<cd>> initScaleXfrX_, initScaleXfrY_;
+    // Borrow the immutable cache vectors; without a cache this cleaner owns them.
+    aspclean::ScaleSetup::Spectra ownedX_, ownedY_;
+    aspclean::ScaleSetup::Spectra& initScaleXfrX_ = options_.scale_setup ? options_.scale_setup->x : ownedX_;
+    aspclean::ScaleSetup::Spectra& initScaleXfrY_ = options_.scale_setup ? options_.scale_setup->y : ownedY_;
     std::vector<Mat> initScaleMasks_;
     std::vector<Box> initScaleMaskBoxes_;
     Mat maskMat_;
@@ -1715,6 +1718,21 @@ private:
         psfCutouts_.threads = &fftThreads_;
         psfCutouts_.cache.clear();
 
+        if (options_.scale_setup)
+            options_.scale_setup->initialize(psfWidth_, nInitScales_, initScaleSizes_, [&] { computeScaleBasis(); });
+        else
+            computeScaleBasis();
+        setInitScaleMasks();
+        if (noClean_) return;
+
+        if (options_.asp_scale_significance || options_.asp_residual_components)
+            estimateScaleNoise();
+        std::vector<double> scaleSizes = getActiveSetAspen();
+        scaleSizes.push_back(0.0);
+        defineAspScales(scaleSizes);
+    }
+
+    void computeScaleBasis() {
         // An empty plane has no PSF to measure (the reference reads past the
         // end of it, and crashes): it takes the floor width.
         if (psfWidthInput_ > 0.0) psfWidth_ = psfWidthInput_;
@@ -1722,12 +1740,6 @@ private:
         if (psfWidth_ < 1.0) psfWidth_ = 1.0;
 
         setInitScaleXfrs();
-        setInitScaleMasks();
-        if (noClean_) return;
-        if (options_.asp_scale_significance || options_.asp_residual_components) estimateScaleNoise();
-        std::vector<double> scaleSizes = getActiveSetAspen();
-        scaleSizes.push_back(0.0);
-        defineAspScales(scaleSizes);
     }
 
     // Robust noise of the residual and of its convolution with each initial
@@ -3203,12 +3215,15 @@ void aspclean_cube(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, i
             const int pidx = (np_psf == 1) ? 0 : pp;
             const std::size_t img_off = ((static_cast<std::size_t>(tt) * nf + nn) * np_img + pp) * plane;
             const std::size_t psf_off = ((static_cast<std::size_t>(tt) * nf + nn) * np_psf + pidx) * plane;
+            auto plane_options = options;
+            if (options.scale_setup)
+                plane_options.scale_setup += (tt * nf + nn) * np_psf + pidx;
             results[p] = clean_plane<T>(residual + img_off, model + img_off, psf.at(psf_off), mask.at(img_off), nx,
                                         ny, gain, threshold_per_cycle[p], max_iter_per_cycle_updated[p],
                                         asp_fused_threshold,
                                         asp_psf_width, asp_largest_scale, asp_stop_point_mode,
                                         asp_scale_normalization_method, asp_stop_after_hogbom_run, false, divergence,
-                                        fft_threads, options);
+                                        fft_threads, plane_options);
         }
         active.fetch_sub(1, std::memory_order_relaxed);
     };

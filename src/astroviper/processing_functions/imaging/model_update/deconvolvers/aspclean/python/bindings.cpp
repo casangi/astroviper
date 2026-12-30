@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../include/asp_clean.hpp"
+#include "../include/cube_scale_setup.hpp"
 #include "../include/asp_lbfgs.hpp"
 
 namespace py = pybind11;
@@ -206,7 +207,8 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
                           int asp_scale_normalization_method,
                           int processing_function_threads, int max_iter_divergence,
                           double divergence_rms_factor, double divergence_peak_factor,
-                          bool asp_stop_after_hogbom_run, const aspclean::AspOptions& options) {
+                          bool asp_stop_after_hogbom_run, aspclean::AspOptions options,
+                          py::object setup_cache) {
     const int nt = static_cast<int>(residual.shape(0));
     const int nf = static_cast<int>(residual.shape(1));
     const int np_img = static_cast<int>(residual.shape(2));
@@ -229,6 +231,9 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
             "psf polarization axis must equal residual's or be 1 (broadcast)");
     const std::vector<py::ssize_t> pshp = {nt, nf, np_psf, ny, nx};
     py::buffer_info pi = check_array<T>(psf, "psf", 5, pshp, false);
+    const auto setup = aspclean::cube_scale_setup(
+        setup_cache, "reference", psf, pshp, asp_psf_width, asp_largest_scale);
+    if (setup) options.scale_setup = setup->planes.data();
 
     const T* mask_ptr = nullptr;
     py::buffer_info ki;
@@ -353,7 +358,8 @@ static py::dict clean_cube_dispatch(py::array residual, py::array psf,
                                     bool asp_residual_component_floor_at_threshold,
                                     bool asp_residual_component_positive_only,
                                     double asp_significance_gain, double asp_no_change_tolerance,
-                                    bool record_iteration_history, double asp_min_mask_coverage) {
+                                    bool record_iteration_history, double asp_min_mask_coverage,
+                                    py::object setup_cache) {
     aspclean::AspOptions options;
     options.asp_scale_significance = asp_scale_significance;
     options.asp_significance = asp_significance;
@@ -378,14 +384,14 @@ static py::dict clean_cube_dispatch(py::array residual, py::array psf,
                                 asp_largest_scale, asp_stop_point_mode,
                                 asp_scale_normalization_method, processing_function_threads,
                                 max_iter_divergence, divergence_rms_factor,
-                                divergence_peak_factor, asp_stop_after_hogbom_run, options);
+                                divergence_peak_factor, asp_stop_after_hogbom_run, options, setup_cache);
     if (dt.equal(py::dtype::of<double>()))
         return cube_impl<double>(residual, psf, model, mask, gain, threshold_per_cycle,
                                  max_iter_per_cycle_updated, asp_fused_threshold, asp_psf_width,
                                  asp_largest_scale, asp_stop_point_mode,
                                  asp_scale_normalization_method, processing_function_threads,
                                  max_iter_divergence, divergence_rms_factor,
-                                 divergence_peak_factor, asp_stop_after_hogbom_run, options);
+                                 divergence_peak_factor, asp_stop_after_hogbom_run, options, setup_cache);
     throw std::runtime_error(astroviper::dtype_error(residual, "residual", "float32 or float64"));
 }
 
@@ -541,7 +547,9 @@ PYBIND11_MODULE(_aspclean_ext, m) {
           py::arg("asp_residual_component_positive_only") = false,
           py::arg("asp_significance_gain") = 0.0, py::arg("asp_no_change_tolerance") = 0.0,
           py::arg("record_iteration_history") = false,
-          py::arg("asp_min_mask_coverage") = 0.995);
+          py::arg("asp_min_mask_coverage") = 0.995, py::arg("_setup_cache") = py::none());
+    py::class_<aspclean::CubeScaleSetup, std::shared_ptr<aspclean::CubeScaleSetup>>(
+        m, "_CubeScaleSetup", py::module_local());
 
     m.def("psf_gaussian_width", &psf_width_helper,
           "Estimate the PSF Gaussian width (mean FWHM in pixels) used to seed "

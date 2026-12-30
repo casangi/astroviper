@@ -49,7 +49,9 @@
 // scale collapses to zero. See the .cpp for the per-step correspondence with
 // the CASA source.
 
+#include <complex>
 #include <cstddef>
+#include <mutex>
 #include <vector>
 
 #include "../../include/plane_stop_test.hpp"
@@ -164,6 +166,28 @@ struct AspResult {
 //     mask pixels where it has this share; a fit that falls short of it is
 //     cut back to the widest Gaussian that has it, or to a point, with its
 //     amplitude fitted again. With 0 only the centre must be on the mask.
+// One lazy entry per immutable cube PSF plane, shared by broadcast polarizations.
+// Never retain the padded PSF transform, masks, residuals, or Cleaner workspace.
+struct ScaleSetup {
+    std::once_flag initialized;
+    double width = 0.0;
+    std::vector<double> sizes;
+    using Spectra = std::vector<std::vector<std::complex<double>>>;
+    Spectra x, y;
+
+    template<class Build>
+    void initialize(double& effective_width, int& count, std::vector<double>& scales, Build build) {
+        std::call_once(initialized, [&] {
+            build();
+            width = effective_width;
+            sizes = scales;
+        });
+        effective_width = width;
+        scales = sizes;
+        count = static_cast<int>(sizes.size());
+    }
+};
+
 struct AspOptions {
     bool asp_scale_significance = false;
     double asp_significance = 0.0;
@@ -182,6 +206,8 @@ struct AspOptions {
     double asp_no_change_tolerance = 0.0;
     bool record_iteration_history = false;
     double asp_min_mask_coverage = 0.995;
+    // Base of the cube's per-PSF entries; a plane cleaner receives its entry.
+    ScaleSetup* scale_setup = nullptr;
 };
 
 // Estimate the PSF Gaussian width (mean FWHM in pixels) that seeds the Asp

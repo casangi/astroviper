@@ -1594,6 +1594,11 @@ def asp_clean(
         threshold_per_cycle=threshold_per_cycle,
         max_iter_per_cycle_updated=max_iter_per_cycle_updated,
         asp_fused_threshold=deconvolve_params.get("asp_fused_threshold", 0.0),
+        **(
+            {"_setup_cache": deconvolve_params["_asp_scale_setup"]}
+            if "_asp_scale_setup" in deconvolve_params
+            else {}
+        ),
         asp_psf_width=deconvolve_params.get("asp_psf_width", -1.0),
         asp_largest_scale=deconvolve_params.get("asp_largest_scale", -1),
         asp_stop_point_mode=deconvolve_params.get("asp_stop_point_mode", -1),

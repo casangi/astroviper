@@ -32,6 +32,11 @@ terms of one image are solved together. All results have the same form.
 
 ## Asp
 
+- The cube imaging loop owns one small setup entry per distinct PSF plane.
+  It fits the PSF width (unless supplied) and transforms the fixed scale
+  profiles once. These entries assume an unchanged PSF within the loop;
+  they do not retain masks, the padded PSF spectrum or residual-derived data.
+  Without the loop-owned cache, the native cleaner computes its setup afresh.
 - Each component is a Gaussian. Its amplitude, scale and position are fitted
   with L-BFGS (`include/asp_lbfgs.hpp`, exposed as `aspclean.lbfgs_minimize`).
 - Convolutions are linear. A component near an edge has no response at the

@@ -656,13 +656,15 @@ def imaging_cycle(
         check_imager(imager, imaging_kind="cube")
         check_config(locals(), mode=imaging_mode(imager))
     mode = imaging_mode(imager)
-
     import time
 
     import numpy as np
     import pandas as pd
     import toolviper.utils.logger as logger
 
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
     from astroviper.processing_functions.imaging.utils import (
         accumulate_timing,
         check_convergence,
@@ -716,6 +718,10 @@ def imaging_cycle(
         gridder=gridder,
     )
     T_setup = time.time() - start
+    cache_key = DECONVOLVERS[deconvolver].cube_setup_cache_key
+    if mode.imaging_kind == "cube" and cache_key is not None:
+        # Owned by this loop only: its PSF and scale controls are fixed.
+        setup_deconvolve_params[cache_key] = {}
 
     # Per-chunk timing accumulator, grouped by pipeline phase. The preparation
     # (setup) sub-timings are namespaced (``T_prep_*``) because several of them

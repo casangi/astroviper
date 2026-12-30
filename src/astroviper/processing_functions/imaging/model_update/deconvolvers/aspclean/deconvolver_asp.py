@@ -11,6 +11,7 @@ class DeconvolverAsp(DeconvolverPixels):
     name = "asp"
     imaging_kinds = ("cube", "continuum")
     label = "Asp"
+    cube_setup_cache_key = "_asp_scale_setup"
     own_controls = (
         "asp_stop_after_hogbom_run",
         "asp_residual_components",

@@ -921,6 +921,7 @@ _PARAMETERS = {
         "asp_no_change_tolerance": (float, 0.0),
         "record_iteration_history": (bool, False),
         "asp_min_mask_coverage": (float, 0.995),
+        "_setup_cache": (dict, None),
     },
 }
 
@@ -984,6 +985,10 @@ def _bind(entry, args, kwargs):
         value = bound.get(name, default)
         if kind is _ARRAY:
             if name in bound and type(value) is not np.ndarray:
+                return None
+        elif kind is dict:
+            # The native host cleaner owns its setup; it does not change GPU placement.
+            if value is not None and type(value) is not dict:
                 return None
         else:
             values[name] = _CONVERT[kind](value)
