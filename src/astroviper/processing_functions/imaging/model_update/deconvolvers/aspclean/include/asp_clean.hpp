@@ -49,7 +49,9 @@
 // scale collapses to zero. See the .cpp for the per-step correspondence with
 // the CASA source.
 
+#include <algorithm>
 #include <complex>
+#include <span>
 #include <cstddef>
 #include <mutex>
 #include <vector>
@@ -169,22 +171,37 @@ struct AspResult {
 // One lazy entry per immutable cube PSF plane, shared by broadcast polarizations.
 // Never retain the padded PSF transform, masks, residuals, or Cleaner workspace.
 struct ScaleSetup {
-    std::once_flag initialized;
-    double width = 0.0;
-    std::vector<double> sizes;
-    using Spectra = std::vector<std::vector<std::complex<double>>>;
-    Spectra x, y;
+    using Complex = std::complex<double>;
+    using Views = std::vector<std::span<const Complex>>;
+    std::once_flag initialized;  // synchronizes broadcast polarizations in this call
+    double *width, *sizes;
+    int* count;
+    Complex *x, *y;
+    size_t hx, ny;
 
     template<class Build>
-    void initialize(double& effective_width, int& count, std::vector<double>& scales, Build build) {
+    void initialize(double& effective_width, int& n, std::vector<double>& scales,
+                    Views& xs, Views& ys, Build build) {
         std::call_once(initialized, [&] {
+            if (*count) return;  // the dataset already holds this plane's basis
             build();
-            width = effective_width;
-            sizes = scales;
+            *width = effective_width;
+            std::copy(scales.begin(), scales.end(), sizes);
+            for (int s = 1; s < n; ++s) {
+                std::copy(xs[s].begin(), xs[s].end(), x + (s - 1) * hx);
+                std::copy(ys[s].begin(), ys[s].end(), y + (s - 1) * ny);
+            }
+            *count = n;  // publish only after both spectra are complete
         });
-        effective_width = width;
-        scales = sizes;
-        count = static_cast<int>(sizes.size());
+        effective_width = *width;
+        n = *count;
+        scales.assign(sizes, sizes + n);
+        xs.resize(n);
+        ys.resize(n);
+        for (int s = 1; s < n; ++s) {
+            xs[s] = {x + (s - 1) * hx, hx};
+            ys[s] = {y + (s - 1) * ny, ny};
+        }
     }
 };
 
@@ -206,7 +223,7 @@ struct AspOptions {
     double asp_no_change_tolerance = 0.0;
     bool record_iteration_history = false;
     double asp_min_mask_coverage = 0.995;
-    // Base of the cube's per-PSF entries; a plane cleaner receives its entry.
+    // Per-call views, not an owner: a plane cleaner borrows its dataset buffers.
     ScaleSetup* scale_setup = nullptr;
 };
 

@@ -544,16 +544,29 @@ class TestCube:
         psf, dirty = self._make_cube(1, 2, 2, 64, 64, dtype)
         psf = psf[:, :, :1].copy()
         psf[0, 1, 0] = _centered_psf(64, 64, 3.0, dtype)
-        cache = {}
+        import xarray as xr
+
+        from astroviper.processing_functions.imaging.model_update.deconvolvers.aspclean.static_setup import (
+            ASP_SETUP_VARIABLES,
+        )
+
+        cache = xr.Dataset({"UNRELATED": ((), 17)})
         model = np.zeros_like(dirty)
         previous = None
         for step in range(8):
+            if step == 1:
+                # A new Dataset containing independent copies of just the data
+                # variables must be sufficient: no native setup handle is needed.
+                cache = cache.copy(deep=True)
+                previous = cache["ASP_SCALE_SPECTRUM_X"].data
             if step == 3:
                 psf = psf[:, ::-1].copy()
+                # The PSF owner invalidates its derived variables when replacing the PSF.
+                del cache["ASP_PSF_WIDTH"]
             if step == 5:
                 # Same ndarray, new weights/PSF: invalidate before cleaning.
                 psf[0, 0, 0] = _centered_psf(64, 64, 4.0, dtype)
-                cache.clear()
+                del cache["ASP_SCALE_SPECTRUM_X"]
             residual = dirty.copy() / (step + 1)
             mask = np.ones_like(residual)
             mask[..., : step * 4, :] = 0
@@ -573,10 +586,17 @@ class TestCube:
                 residual=expected_residual, model=expected_model, **controls
             )
             actual = clean(
-                residual=residual, model=model, _setup_cache=cache, **controls
+                residual=residual, model=model, _static_xds=cache, **controls
             )
-            assert (cache[backend] is previous) == (step in (1, 4, 6))
-            previous = cache[backend]
+            assert set(cache.data_vars) == {"UNRELATED", *ASP_SETUP_VARIABLES}
+            assert cache["UNRELATED"].item() == 17
+            assert (cache["ASP_SCALE_SPECTRUM_X"].data is previous) == (
+                step in (1, 4, 6)
+            )
+            previous = cache["ASP_SCALE_SPECTRUM_X"].data
+            assert cache["ASP_SCALE_COUNT"].shape == psf.shape[:3]
+            assert np.all(cache["ASP_SCALE_COUNT"].values > 0)
+            assert np.all(cache["ASP_PSF_WIDTH"].values > 0)
             assert np.any(actual["iterations_performed"])
             np.testing.assert_array_equal(residual, expected_residual)
             np.testing.assert_array_equal(model, expected_model)

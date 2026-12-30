@@ -32,16 +32,17 @@ terms of one image are solved together. All results have the same form.
 
 ## Asp
 
-- The cube imaging loop owns one small setup entry per distinct PSF plane.
-  It fits the PSF width (unless supplied) and transforms the fixed scale
-  profiles once. A heuristic that updates the PSF in place must clear
-  `setup_deconvolve_params["_asp_scale_setup"]` (the dictionary's `clear()`)
-  before the next model update. That update repopulates it from the current
-  PSF. Set the entry to `None` instead to recompute without retaining anything;
-  assign a fresh `{}` to enable reuse again. This is internal loop state,
-  not an imaging parameter. Cache entries assume an unchanged PSF until cleared;
-  they do not retain masks, the padded PSF spectrum or residual-derived data.
-  Without the loop-owned cache, the native cleaner computes its setup afresh.
+- Cube model updates receive a task-local `static_xds`, separate from imaging
+  controls and from the image that is written. `ASP_PSF_WIDTH`, `ASP_SCALE_COUNT`
+  and `ASP_SCALE_SIZE` describe the basis per PSF plane. `ASP_SCALE_SPECTRUM_X`
+  and `ASP_SCALE_SPECTRUM_Y` hold its separable spectra for nonzero scales.
+  Polarizations with the same PSF share the basis. The delta needs no FFT.
+- Pass `None` to recompute without retaining anything, or an empty dataset to
+  build and reuse the basis. If flagging changes the PSF, invalidate before
+  the next update (e.g. `del static_xds["ASP_PSF_WIDTH"]`); deleting any
+  basis variable rebuilds the group without dropping unrelated variables.
+  A changed layout, backend or scale control also invalidates the group.
+  Masks, padded PSF spectra and residual-dependent products stay per-update.
 - Each component is a Gaussian. Its amplitude, scale and position are fitted
   with L-BFGS (`include/asp_lbfgs.hpp`, exposed as `aspclean.lbfgs_minimize`).
 - Convolutions are linear. A component near an edge has no response at the

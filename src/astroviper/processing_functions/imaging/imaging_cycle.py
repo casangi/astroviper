@@ -718,11 +718,13 @@ def imaging_cycle(
         gridder=gridder,
     )
     T_setup = time.time() - start
-    cache_key = DECONVOLVERS[deconvolver].cube_setup_cache_key
-    if mode.imaging_kind == "cube" and cache_key is not None:
-        # Default to loop-local reuse, but respect an imager's explicit None
-        # (always recompute) or its own empty, invalidatable cache.
-        setup_deconvolve_params.setdefault(cache_key, {})
+    static_xds = None
+    if mode.imaging_kind == "cube" and DECONVOLVERS[deconvolver].uses_cube_static_setup:
+        import xarray as xr
+
+        # Separate derived arrays from controls. An explicit None disables
+        # reuse; otherwise this task owns the dataset until its loop finishes.
+        static_xds = setup_deconvolve_params.pop("static_xds", xr.Dataset())
 
     # Per-chunk timing accumulator, grouped by pipeline phase. The preparation
     # (setup) sub-timings are namespaced (``T_prep_*``) because several of them
@@ -875,6 +877,7 @@ def imaging_cycle(
                 img_xds,
                 deconvolver,
                 deconvolve_params,
+                **({"static_xds": static_xds} if static_xds is not None else {}),
                 processing_function_threads=processing_function_threads,
                 image_data_group_in_name="residual",
                 image_data_group_out_name="model",
@@ -911,8 +914,8 @@ def imaging_cycle(
             logger.debug(f"  *** CONVERGED: {stopdesc} ***")
             break
 
-    # The PSF of twice the image size is freed before the restore.
-    setup_deconvolve_params = deconvolve_params = None
+    # Neither the subtraction PSF nor the model-update setup is needed by restoration.
+    static_xds = setup_deconvolve_params = deconvolve_params = None
 
     # Every run publishes flat-sky model and residual planes. The convolution
     # and its timing are optional.

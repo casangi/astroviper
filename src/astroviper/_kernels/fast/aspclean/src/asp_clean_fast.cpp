@@ -848,10 +848,10 @@ private:
     CutoutSpectra psfCutouts_;
     std::vector<double> initScaleSizes_;
     int nInitScales_ = 5;
-    // Borrow the immutable cache vectors; without a cache this cleaner owns them.
-    aspclean::ScaleSetup::Spectra ownedX_, ownedY_;
-    aspclean::ScaleSetup::Spectra& initScaleXfrX_ = options_.scale_setup ? options_.scale_setup->x : ownedX_;
-    aspclean::ScaleSetup::Spectra& initScaleXfrY_ = options_.scale_setup ? options_.scale_setup->y : ownedY_;
+    // Reads use spans into the dataset on cache hits, or local FFT results
+    // when recomputing. No spectrum is copied on a cache hit.
+    std::vector<std::vector<cd>> ownedX_, ownedY_;
+    aspclean::ScaleSetup::Views initScaleXfrX_, initScaleXfrY_;
     std::vector<Mat> initScaleMasks_;
     std::vector<Box> initScaleMaskBoxes_;
     Mat maskMat_;
@@ -1521,7 +1521,7 @@ private:
         const bool fused = totalRows * hx * sizeof(cpx) <= (std::size_t(96) << 20);
         auto productInverse = [&](int s, std::size_t k0, std::size_t nl, const cv* F, cv* P) {
             const cv xs = aspfft2::vlanes(initScaleXfrX_[static_cast<std::size_t>(s)].data(), k0, nl);
-            const std::vector<cd>& Y = initScaleXfrY_[static_cast<std::size_t>(s)];
+            const auto& Y = initScaleXfrY_[static_cast<std::size_t>(s)];
             for (std::size_t ky = 0; ky < ny; ++ky)
                 P[ky] = aspfft2::vmul(F[ky], aspfft2::vmul(xs, aspfft2::vbroadcast(Y[ky])));
             plan->exec(P, 1.0, false);
@@ -1719,7 +1719,8 @@ private:
         psfCutouts_.cache.clear();
 
         if (options_.scale_setup)
-            options_.scale_setup->initialize(psfWidth_, nInitScales_, initScaleSizes_, [&] { computeScaleBasis(); });
+            options_.scale_setup->initialize(psfWidth_, nInitScales_, initScaleSizes_, initScaleXfrX_, initScaleXfrY_,
+                                             [&] { computeScaleBasis(); });
         else
             computeScaleBasis();
         setInitScaleMasks();
@@ -2086,6 +2087,8 @@ private:
     void setInitScaleXfrs() {
         nInitScales_ = 5;
         setInitScales();
+        ownedX_.resize(nInitScales_);
+        ownedY_.resize(nInitScales_);
         initScaleXfrX_.assign(nInitScales_, {});
         initScaleXfrY_.assign(nInitScales_, {});
         auto wrapped_profile = [](int n, double sigma) {
@@ -2099,10 +2102,12 @@ private:
         };
         for (int s = 1; s < nInitScales_; ++s) {
             const double size = initScaleSizes_[s];
-            initScaleXfrX_[s] = aspfft::rfft1d_half(wrapped_profile(nx_, size));
-            initScaleXfrY_[s] = aspfft::fft1d_forward(wrapped_profile(ny_, size));
+            ownedX_[s] = aspfft::rfft1d_half(wrapped_profile(nx_, size));
+            ownedY_[s] = aspfft::fft1d_forward(wrapped_profile(ny_, size));
             const double norm = 1.0 / (kSqrtTwoPi * size);
-            for (cd& v : initScaleXfrY_[s]) v *= norm;
+            for (cd& v : ownedY_[s]) v *= norm;
+            initScaleXfrX_[s] = ownedX_[s];
+            initScaleXfrY_[s] = ownedY_[s];
         }
     }
 

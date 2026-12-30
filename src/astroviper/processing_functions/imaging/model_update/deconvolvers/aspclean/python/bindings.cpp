@@ -208,7 +208,7 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
                           int processing_function_threads, int max_iter_divergence,
                           double divergence_rms_factor, double divergence_peak_factor,
                           bool asp_stop_after_hogbom_run, aspclean::AspOptions options,
-                          py::object setup_cache) {
+                          py::object static_xds) {
     const int nt = static_cast<int>(residual.shape(0));
     const int nf = static_cast<int>(residual.shape(1));
     const int np_img = static_cast<int>(residual.shape(2));
@@ -232,7 +232,7 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
     const std::vector<py::ssize_t> pshp = {nt, nf, np_psf, ny, nx};
     py::buffer_info pi = check_array<T>(psf, "psf", 5, pshp, false);
     const auto setup = aspclean::cube_scale_setup(
-        setup_cache, "reference", psf, pshp, asp_psf_width, asp_largest_scale);
+        static_xds, "reference", psf, pshp, asp_psf_width, asp_largest_scale);
     if (setup) options.scale_setup = setup->planes.data();
 
     const T* mask_ptr = nullptr;
@@ -359,7 +359,7 @@ static py::dict clean_cube_dispatch(py::array residual, py::array psf,
                                     bool asp_residual_component_positive_only,
                                     double asp_significance_gain, double asp_no_change_tolerance,
                                     bool record_iteration_history, double asp_min_mask_coverage,
-                                    py::object setup_cache) {
+                                    py::object static_xds) {
     aspclean::AspOptions options;
     options.asp_scale_significance = asp_scale_significance;
     options.asp_significance = asp_significance;
@@ -384,14 +384,14 @@ static py::dict clean_cube_dispatch(py::array residual, py::array psf,
                                 asp_largest_scale, asp_stop_point_mode,
                                 asp_scale_normalization_method, processing_function_threads,
                                 max_iter_divergence, divergence_rms_factor,
-                                divergence_peak_factor, asp_stop_after_hogbom_run, options, setup_cache);
+                                divergence_peak_factor, asp_stop_after_hogbom_run, options, static_xds);
     if (dt.equal(py::dtype::of<double>()))
         return cube_impl<double>(residual, psf, model, mask, gain, threshold_per_cycle,
                                  max_iter_per_cycle_updated, asp_fused_threshold, asp_psf_width,
                                  asp_largest_scale, asp_stop_point_mode,
                                  asp_scale_normalization_method, processing_function_threads,
                                  max_iter_divergence, divergence_rms_factor,
-                                 divergence_peak_factor, asp_stop_after_hogbom_run, options, setup_cache);
+                                 divergence_peak_factor, asp_stop_after_hogbom_run, options, static_xds);
     throw std::runtime_error(astroviper::dtype_error(residual, "residual", "float32 or float64"));
 }
 
@@ -547,9 +547,7 @@ PYBIND11_MODULE(_aspclean_ext, m) {
           py::arg("asp_residual_component_positive_only") = false,
           py::arg("asp_significance_gain") = 0.0, py::arg("asp_no_change_tolerance") = 0.0,
           py::arg("record_iteration_history") = false,
-          py::arg("asp_min_mask_coverage") = 0.995, py::arg("_setup_cache") = py::none());
-    py::class_<aspclean::CubeScaleSetup, std::shared_ptr<aspclean::CubeScaleSetup>>(
-        m, "_CubeScaleSetup", py::module_local());
+          py::arg("asp_min_mask_coverage") = 0.995, py::arg("_static_xds") = py::none());
 
     m.def("psf_gaussian_width", &psf_width_helper,
           "Estimate the PSF Gaussian width (mean FWHM in pixels) used to seed "

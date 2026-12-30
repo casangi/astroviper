@@ -346,6 +346,7 @@ class ImagerCube(Imager):
         image_data_group_in_name="residual",
         image_data_group_out_name="model",
         *,
+        static_xds=None,
         kernels: str | dict | None = None,
         input_checked: bool = False,
     ):
@@ -353,6 +354,9 @@ class ImagerCube(Imager):
 
         Parameters
         ----------
+        static_xds : xarray.Dataset or None, optional
+            Cube-local ASP setup, changed in place. None recomputes without retention.
+            Invalidate the basis before reusing the dataset with a changed PSF.
         img_xds, deconvolver, deconvolve_params, processing_function_threads, image_data_group_in_name, image_data_group_out_name, input_checked
             As for
             :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_cube_single_field`.

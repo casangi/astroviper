@@ -921,7 +921,7 @@ _PARAMETERS = {
         "asp_no_change_tolerance": (float, 0.0),
         "record_iteration_history": (bool, False),
         "asp_min_mask_coverage": (float, 0.995),
-        "_setup_cache": (dict, None),
+        "_static_xds": (object, None),
     },
 }
 
@@ -986,10 +986,9 @@ def _bind(entry, args, kwargs):
         if kind is _ARRAY:
             if name in bound and type(value) is not np.ndarray:
                 return None
-        elif kind is dict:
-            # The native host cleaner owns its setup; it does not change GPU placement.
-            if value is not None and type(value) is not dict:
-                return None
+        elif kind is object:
+            # The host binding validates the optional dataset; it does not affect placement.
+            pass
         else:
             values[name] = _CONVERT[kind](value)
             if values[name] is None:

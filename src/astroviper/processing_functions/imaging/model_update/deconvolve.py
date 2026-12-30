@@ -616,6 +616,7 @@ def deconvolve(
     image_data_group_out_name: str = "model",
     image_data_group_out_modified: dict | None = None,
     *,
+    static_xds=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -634,6 +635,9 @@ def deconvolve(
 
     Parameters
     ----------
+    static_xds : xarray.Dataset or None, optional
+        Cube-local ASP setup, changed in place. None recomputes without retention.
+        Invalidate the basis before reusing the dataset with a changed PSF.
     img_xds : xarray.Dataset
         Image dataset containing the residual, PSF, and (optionally)
         model variables with dimensions
@@ -860,6 +864,7 @@ def deconvolve(
     )
 
     results = DECONVOLVERS[deconvolver].deconvolve(
+        **({"static_xds": static_xds} if static_xds is not None else {}),
         residual_cube=residual_arr,
         psf_cube=psf_arr,
         model_cube=model_arr,
@@ -1345,6 +1350,7 @@ def asp_clean(
     processing_function_threads: int = 1,
     mask_cube: np.ndarray | None = None,
     *,
+    static_xds=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -1362,6 +1368,9 @@ def asp_clean(
 
     Parameters
     ----------
+    static_xds : xarray.Dataset or None, optional
+        Cube-local ASP setup, changed in place. None recomputes without retention.
+        Invalidate the basis before reusing the dataset with a changed PSF.
     residual_cube : numpy.ndarray
         5-D residual array with shape ``(nt, nf, np, ny, nx)``. Must be
         C-contiguous, writeable, and float32 or float64. Updated in
@@ -1594,11 +1603,7 @@ def asp_clean(
         threshold_per_cycle=threshold_per_cycle,
         max_iter_per_cycle_updated=max_iter_per_cycle_updated,
         asp_fused_threshold=deconvolve_params.get("asp_fused_threshold", 0.0),
-        **(
-            {"_setup_cache": deconvolve_params["_asp_scale_setup"]}
-            if "_asp_scale_setup" in deconvolve_params
-            else {}
-        ),
+        **({"_static_xds": static_xds} if static_xds is not None else {}),
         asp_psf_width=deconvolve_params.get("asp_psf_width", -1.0),
         asp_largest_scale=deconvolve_params.get("asp_largest_scale", -1),
         asp_stop_point_mode=deconvolve_params.get("asp_stop_point_mode", -1),

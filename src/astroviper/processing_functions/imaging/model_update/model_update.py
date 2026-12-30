@@ -11,6 +11,7 @@ def model_update_cube_single_field(
     image_data_group_in_name="residual",
     image_data_group_out_name="model",
     *,
+    static_xds=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -22,6 +23,9 @@ def model_update_cube_single_field(
 
     Parameters
     ----------
+    static_xds : xarray.Dataset or None, optional
+        Cube-local ASP setup, changed in place. None recomputes without retention.
+        Invalidate the basis before reusing the dataset with a changed PSF.
     img_xds : xarray.Dataset
         Image dataset holding the residual image (input data group) and the sky
         model (output data group).  Modified in place.
@@ -171,6 +175,7 @@ def model_update_cube_single_field(
 
     start = time.time()
     imaging_dict = deconvolve(
+        static_xds=static_xds,
         img_xds=img_xds,
         deconvolver=deconvolver,
         deconvolve_params=deconvolve_params,

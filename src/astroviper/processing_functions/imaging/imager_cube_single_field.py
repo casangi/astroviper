@@ -352,6 +352,7 @@ class ImagerCubeSingleField(ImagerCube):
         image_data_group_in_name="residual",
         image_data_group_out_name="model",
         *,
+        static_xds=None,
         kernels: str | dict | None = None,
         input_checked: bool = False,
     ):
@@ -364,6 +365,7 @@ class ImagerCubeSingleField(ImagerCube):
             img_xds,
             deconvolver,
             deconvolve_params,
+            static_xds=static_xds,
             processing_function_threads=processing_function_threads,
             image_data_group_in_name=image_data_group_in_name,
             image_data_group_out_name=image_data_group_out_name,

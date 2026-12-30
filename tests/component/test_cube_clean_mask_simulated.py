@@ -146,11 +146,11 @@ def test_cube_asp_reuses_scale_setup_across_imaging_cycles(
     reused = []
 
     def observe(**kwargs):
-        cache = kwargs["_setup_cache"]
-        previous = cache.get("reference")
+        static_xds = kwargs["_static_xds"]
+        prior = static_xds.get("ASP_SCALE_SPECTRUM_X")
         result = clean(**kwargs)
-        if previous is not None:
-            reused.append(previous is cache["reference"])
+        if prior is not None:
+            reused.append(prior.data is static_xds["ASP_SCALE_SPECTRUM_X"].data)
         return result
 
     monkeypatch.setattr(aspclean, "clean_cube", observe)
@@ -166,13 +166,13 @@ def test_cube_asp_reuses_scale_setup_across_imaging_cycles(
         @staticmethod
         def imaging_setup(*args, **kwargs):
             timings, setup = base.imaging_setup(*args, **kwargs)
-            setup["_asp_scale_setup"] = None
+            setup["static_xds"] = None
             return timings, setup
 
     monkeypatch.setitem(IMAGERS, "cube_single_field", RecomputingCube)
 
     def recompute(**kwargs):
-        assert kwargs["_setup_cache"] is None
+        assert kwargs.get("_static_xds") is None
         return clean(**kwargs)
 
     monkeypatch.setattr(aspclean, "clean_cube", recompute)

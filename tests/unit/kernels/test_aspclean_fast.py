@@ -1217,7 +1217,7 @@ def test_entries_are_the_references():
         assert FAST[entry].__name__ == REFERENCE[entry].__name__ == entry
         assert FAST[entry].__doc__ == REFERENCE[entry].__doc__
         signature = FAST[entry].__doc__.splitlines()[0]
-        suffix = r", _setup_cache: object = None" if entry == "clean_cube" else ""
+        suffix = r", _static_xds: object = None" if entry == "clean_cube" else ""
         assert re.search(
             r", asp_min_mask_coverage: [^,]+ = 0\.995" + suffix + r"\) -> dict$",
             signature,
