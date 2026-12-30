@@ -19,6 +19,7 @@ its default model.
 | `alma_band{3,4,6,7,9}.arm.zip` | `alma_{da,dv}_band<N>_physical_optics_{66term,sparse}` | Physical optics simulations by TICRA, from `alma/responses` of casa-data |
 | `evla_{L,S,C,X,Ku,K,Ka,Q}.arm.zip` | `evla_<band>_ray_traced_{66term,sparse}` | Ray tracing with `astrohack.core.beamcalc` |
 | `evla_{L,S}.arm.zip` | `evla_<band>_published_table` | Sekhar et al. 2022, AJ 163, 87 (`ARDG-NRAO/plumber-data`) |
+| `evla_S.arm.zip` | `evla_s_holography_2014_mean` | Holography of 3C 147 on 20 May 2014, mean of 15 antennas, fitted with `astrohack.beam_model` in rows of 16 MHz |
 | `meerkat_L.arm.zip` | `meerkat_l_published_table` | Sekhar et al. 2022, AJ 163, 87 (`ARDG-NRAO/plumber-data`) |
 
 The attribute `provenance` of each model has the exact versions of its source, how it was
@@ -32,4 +33,8 @@ What to know before using them:
 - The ray-traced models of the VLA and `evla_l_published_table` have no leakage: they cannot correct
   the false linear polarization away from the beam centre. `evla_s_published_table` has leakage terms,
   but they did not match those measured in VLASS data at 3.06 GHz.
+- `evla_s_holography_2014_mean` has leakage terms that agree with those measured in VLASS data at
+  3.06 GHz, the only frequency where this was compared. A leakage that all antennas share cannot be
+  measured with this holography, so it is not in the model. Between 2.25 and 2.36 GHz it is less
+  accurate, because satellite radio left only 8 to 12 of the 15 antennas.
 - The schema is under review in XRADIO. If it changes, these files are made again.
