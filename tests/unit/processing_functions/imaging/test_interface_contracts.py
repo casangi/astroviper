@@ -353,7 +353,7 @@ def test_every_deconvolver_returns_the_structures_of_its_family(name):
         img_xds = make_runaway_taylor_image()
         params = {"gain": 0.1, "max_iter": 3}
         if name == "resolve":
-            pytest.importorskip("resolve.re.fast_deconvolution")
+            pytest.importorskip("jubik.instruments.resolve.fast_deconvolution")
             img_xds = img_xds.isel(taylor_term=[0], psf_taylor_order=[0])
             params["resolve"] = {"noise_covariance_scale": 1.0, "n_vi_iterations": 0}
         img_xds.attrs["input_validation"] = {

@@ -94,11 +94,14 @@ class DeconvolverResolve(DeconvolverTaylorTerms):
         polarization_index = polarization_values.index("I")
 
         try:
-            from resolve.re import ResolveDeconvolver, ResolveDeconvolverConfig
+            from jubik.instruments.resolve import (
+                ResolveDeconvolver,
+                ResolveDeconvolverConfig,
+            )
         except ImportError as exc:
             raise ImportError(
-                "deconvolver='resolve' requires a Resolve installation with "
-                "resolve.re.ResolveDeconvolver."
+                "deconvolver='resolve' requires a J-UBIK installation with "
+                "jubik.instruments.resolve.ResolveDeconvolver."
             ) from exc
 
         def _plane(data_array, plane_dimension):

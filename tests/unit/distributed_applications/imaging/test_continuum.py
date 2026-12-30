@@ -933,7 +933,7 @@ def test_tw_hydra_mvc_local_beam_moments_are_frequency_partition_invariant(
 def test_tw_hydra_resolve_posterior(
     tmp_path, tw_hydra_store, continuum_mode, exact_depth
 ):
-    pytest.importorskip("resolve.re.fast_deconvolution")
+    pytest.importorskip("jubik.instruments.resolve.fast_deconvolution")
     ps = open_processing_set(str(tw_hydra_store))
     result, disk = _run_tw_hydra_continuum(
         tw_hydra_store,

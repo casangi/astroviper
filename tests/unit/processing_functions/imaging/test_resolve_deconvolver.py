@@ -7,7 +7,7 @@ from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolv
 )
 from astroviper.processing_functions.imaging.utils.imaging_dict import Key
 
-pytest.importorskip("resolve.re.fast_deconvolution")
+pytest.importorskip("jubik.instruments.resolve.fast_deconvolution")
 
 
 def _update(image, name, params, previous_model_xds=None, deconvolver_state=None):
@@ -170,7 +170,7 @@ def test_resolve_continuum_backend_constructs_primary_beam_mask():
 
 
 def test_resolve_continuum_backend_reuses_first_automatic_noise_scale():
-    from resolve.re import ResolveDeconvolver
+    from jubik.instruments.resolve import ResolveDeconvolver
 
     ResolveDeconvolver.clear_convolution_cache()
     first_image = _continuum_image()

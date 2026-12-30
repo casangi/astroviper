@@ -2400,7 +2400,7 @@ def image_continuum_single_field(
         refused before anything is written, without substituting another algorithm
         or Taylor order.
     resolve_deconvolver_params : dict, optional
-        Fast-resolve posterior and noise-kernel options for the one-term Stokes I model.
+        J-UBIK fast-resolve posterior and noise-kernel options for the one-term Stokes I model.
         The prior, posterior mean and posterior standard deviation use intrinsic
         flat-sky brightness. Prediction applies the fitted zeroth-order primary
         beam in MFS or the common beam in MVC before PSF convolution. Residual
