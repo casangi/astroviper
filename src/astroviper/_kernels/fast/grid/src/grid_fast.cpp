@@ -366,12 +366,11 @@ private:
                     // grid.cpp:341-343: the weight, unless NaN or zero
                     is_live = !(std::isnan(weight) || weight == 0.0);
                 } else {
-                    // grid.cpp:158-165: vis * weight componentwise, unless a part is NaN or
-                    // both are zero
+                    // A zero residual still contributes a nonzero imaging weight.
                     const std::complex<double> vis = c_.vis(i_time, i_baseline, i_chan, p);
                     wr = vis.real() * weight;
                     wi = vis.imag() * weight;
-                    is_live = !(std::isnan(wr) || std::isnan(wi)) && !(wr == 0.0 && wi == 0.0);
+                    is_live = weight != 0.0 && !(std::isnan(wr) || std::isnan(wi));
                 }
                 s_.wr[j * n_pol + p] = wr;
                 s_.wi[j * n_pol + p] = wi;

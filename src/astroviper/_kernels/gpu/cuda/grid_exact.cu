@@ -306,10 +306,11 @@ __global__ void __launch_bounds__(128) geometry(
         } else {
             dx = __dmul_rn(x[p], w[p]);
             dy = __dmul_rn(y[p], w[p]);
-            in = placed && !nan_bits(bits_of(dx)) && !nan_bits(bits_of(dy)) && (nonzero_t(dx) || nonzero_t(dy));
+            in = placed && nonzero_t(w[p]) && !nan_bits(bits_of(dx)) && !nan_bits(bits_of(dy));
         }
         double* d = datum + (s * NP + p) * D;
-        d[0] = in ? dx : skipped;
+        // A zero residual emits a normalization term, but no tile update.
+        d[0] = in && (PSF || nonzero_t(dx) || nonzero_t(dy)) ? dx : skipped;
         if constexpr (!PSF) d[1] = dy;
         const double value = in ? __dmul_rn(w[p], norm) : -0.0;
         if (nan_bits(bits_of(value))) flags[FLAG_NAN] = 1u;

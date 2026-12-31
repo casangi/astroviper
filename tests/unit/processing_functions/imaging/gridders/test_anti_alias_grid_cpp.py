@@ -321,7 +321,7 @@ class TestAntiAliasGridCpp(unittest.TestCase):
         np.testing.assert_allclose(norm_with_nan, baseline_norm, rtol=0, atol=0)
 
     def test_zero_weighted_data_skipped(self):
-        """A sample whose weighted data is identically zero must be skipped."""
+        """A zero-weight sample contributes to neither grid nor normalization."""
         inputs = _make_random_inputs(n_baseline=8, seed=10)
 
         inputs["weight"][:, 0, :, :] = 0.0

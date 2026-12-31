@@ -127,7 +127,7 @@ void anti_alias_grid(
                     vis_data(i_time, i_baseline, i_chan, i_pol) * sel_weight;
 
                 if (std::isnan(wd.real()) || std::isnan(wd.imag())) continue;
-                if (wd == std::complex<double>(0.0, 0.0)) continue;
+                if (sel_weight == 0.0) continue;
 
                 const int a_pol = astroviper::scalar_load(pol_map, i_pol);
 
@@ -153,7 +153,9 @@ void anti_alias_grid(
                         const int v_indx = v_center_indx + i_v;
                         const double conv = kernel_u * conv_v[i_v - start_support];
 
-                        atomic_add_complex<GridT>(grid_row + v_indx, conv * wd);
+                        // An exact zero counts in the denominator but leaves grid bits untouched.
+                        if (wd != std::complex<double>(0.0, 0.0))
+                            atomic_add_complex<GridT>(grid_row + v_indx, conv * wd);
                         norm += conv;
                     }
                 }
