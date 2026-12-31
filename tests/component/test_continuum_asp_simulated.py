@@ -28,7 +28,10 @@ A second test gives the application an explicit ``clean_mask`` around the
 point source only.
 """
 
+import multiprocessing
+import os
 import shutil
+from concurrent.futures import ProcessPoolExecutor
 
 import dask
 import numpy as np
@@ -125,7 +128,9 @@ def simulated(tmp_path_factory):
     return simulate_input(tmp_path_factory.mktemp("continuum_asp"))
 
 
-def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=None):
+def run_continuum_asp(
+    simulated, directory, continuum_mode, options, clean_mask=None, *, deconvolver="asp"
+):
     """Image a copy of the simulated processing set with continuum Asp
     (``clean_mask``: the path of an explicit clean mask, or ``None``)."""
     source_store, _ = simulated
@@ -151,7 +156,7 @@ def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=
                 "polarization_coords": ["I", "V"],
                 "time_coords": [0],
                 "fft_padding": 1.2,
-                "n_taylor_terms": 1,
+                "n_taylor_terms": 2 if deconvolver == "mtmfs" else 1,
                 "reference_frequency": reference_frequency,
             },
             imaging_weights_params={
@@ -172,7 +177,7 @@ def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=
                 **options,
             },
             gridder="anti_alias",
-            deconvolver="asp",
+            deconvolver=deconvolver,
             clean_mask=clean_mask,
             continuum_mode=continuum_mode,
             instrument_polarization_basis="circular",
@@ -358,3 +363,117 @@ def test_continuum_asp_with_an_explicit_clean_mask(
     assert abs(model[gaussian_box].sum()) < 0.03 * float(truth[gaussian_box].sum())
     assert np.abs((residual * primary_beam)[mask]).max() < 0.03 * apparent["point"]
     assert residual[gaussian_box].max() > 10 * np.abs(residual[mask]).max()
+
+
+def _worker_append(input_data, input_params, step, input_checked=False):
+    """Execute the actual append; invalidate one spectrum only on worker cycle 3."""
+    from astroviper.node_tasks.imaging.image_continuum_single_field import (
+        continuum_cycle_append_node,
+    )
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.aspclean.static_setup import (
+        ASP_SETUP_VARIABLES,
+    )
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.static_setup import (
+        SETUP_VARIABLES,
+    )
+
+    algorithm = input_params["deconvolver"]
+    names = ASP_SETUP_VARIABLES if algorithm == "asp" else SETUP_VARIABLES
+    marker = names[0]
+    carrier = input_params.get("static_xds")
+    generation = None
+    if carrier is not None and marker in carrier:
+        generation = carrier[marker].attrs.get("test_generation", 0)
+        for key in names:
+            carrier[key].data.flags.writeable = False
+        if step == 2:
+            input_params["static_xds"] = carrier.drop_vars(names[-1])
+
+    result = continuum_cycle_append_node(
+        input_data, input_params, input_checked=input_checked
+    )
+    delta = result.get(f"{algorithm}_setup_update")
+    if delta is not None:
+        assert set(delta.data_vars) == set(names)
+        delta[marker].attrs["test_generation"] = step
+    if step == 0 and algorithm == "asp":
+        assert result["static_xds"].sizes["asp_frequency"] == 1
+        assert (result["static_xds"].ASP_SCALE_COUNT > 0).all()
+    return result, (os.getpid(), generation, delta is not None)
+
+
+@pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
+@pytest.mark.parametrize("deconvolver", ["asp", "mtmfs"])
+def test_static_setup_moves_between_workers(
+    tmp_path, simulated, monkeypatch, continuum_mode, deconvolver
+):
+    """Alternate append workers; compare rebuild and reuse to uncached imaging."""
+    import astroviper.node_tasks.imaging as nodes
+
+    original = nodes.continuum_cycle_append_node
+    history = []
+    ctx = multiprocessing.get_context("spawn")
+    options = {"max_iter_per_cycle": 3}
+    with (
+        ProcessPoolExecutor(1, mp_context=ctx) as a,
+        ProcessPoolExecutor(1, mp_context=ctx) as b,
+    ):
+
+        def routed(input_data, input_params, **kwargs):
+            step = len(history)
+            result, record = (
+                (a, b)[step % 2]
+                .submit(_worker_append, input_data, input_params, step, **kwargs)
+                .result()
+            )
+            history.append(record)
+            return result
+
+        monkeypatch.setattr(nodes, "continuum_cycle_append_node", routed)
+        cached, image = run_continuum_asp(
+            simulated,
+            tmp_path / "cached",
+            continuum_mode,
+            options,
+            deconvolver=deconvolver,
+        )
+
+    assert len(history) >= 4
+    assert history[0][0] != history[1][0]
+    assert [record[1:] for record in history[:4]] == [
+        (None, False),
+        (0, False),
+        (0, True),
+        (2, False),
+    ]
+
+    def recompute(input_data, input_params, **kwargs):
+        result = original(
+            input_data,
+            {**input_params, f"persist_{deconvolver}_setup": False},
+            **kwargs,
+        )
+        assert f"{deconvolver}_setup_update" not in result
+        assert not any(
+            k.startswith(("MTMFS_", "ASP_")) for k in result.get("static_xds", {})
+        )
+        return result
+
+    monkeypatch.setattr(nodes, "continuum_cycle_append_node", recompute)
+    uncached, reference = run_continuum_asp(
+        simulated,
+        tmp_path / "uncached",
+        continuum_mode,
+        options,
+        deconvolver=deconvolver,
+    )
+    assert (
+        cached["cycle_control_state"]["total_iter_done"]
+        == uncached["cycle_control_state"]["total_iter_done"]
+    )
+    assert set(image.data_vars) == set(reference.data_vars)
+    assert not any(key.startswith(("ASP_", "MTMFS_")) for key in image.data_vars)
+    for key in image.data_vars:
+        np.testing.assert_array_equal(
+            image[key].values, reference[key].values, err_msg=key
+        )

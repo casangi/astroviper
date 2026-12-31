@@ -848,7 +848,10 @@ private:
     CutoutSpectra psfCutouts_;
     std::vector<double> initScaleSizes_;
     int nInitScales_ = 5;
-    std::vector<std::vector<cd>> initScaleXfrX_, initScaleXfrY_;
+    // Reads use spans into the dataset on cache hits, or local FFT results
+    // when recomputing. No spectrum is copied on a cache hit.
+    std::vector<std::vector<cd>> ownedX_, ownedY_;
+    aspclean::ScaleSetup::Views initScaleXfrX_, initScaleXfrY_;
     std::vector<Mat> initScaleMasks_;
     std::vector<Box> initScaleMaskBoxes_;
     Mat maskMat_;
@@ -1518,7 +1521,7 @@ private:
         const bool fused = totalRows * hx * sizeof(cpx) <= (std::size_t(96) << 20);
         auto productInverse = [&](int s, std::size_t k0, std::size_t nl, const cv* F, cv* P) {
             const cv xs = aspfft2::vlanes(initScaleXfrX_[static_cast<std::size_t>(s)].data(), k0, nl);
-            const std::vector<cd>& Y = initScaleXfrY_[static_cast<std::size_t>(s)];
+            const auto& Y = initScaleXfrY_[static_cast<std::size_t>(s)];
             for (std::size_t ky = 0; ky < ny; ++ky)
                 P[ky] = aspfft2::vmul(F[ky], aspfft2::vmul(xs, aspfft2::vbroadcast(Y[ky])));
             plan->exec(P, 1.0, false);
@@ -1715,6 +1718,22 @@ private:
         psfCutouts_.threads = &fftThreads_;
         psfCutouts_.cache.clear();
 
+        if (options_.scale_setup)
+            options_.scale_setup->initialize(psfWidth_, nInitScales_, initScaleSizes_, initScaleXfrX_, initScaleXfrY_,
+                                             [&] { computeScaleBasis(); });
+        else
+            computeScaleBasis();
+        setInitScaleMasks();
+        if (noClean_) return;
+
+        if (options_.asp_scale_significance || options_.asp_residual_components)
+            estimateScaleNoise();
+        std::vector<double> scaleSizes = getActiveSetAspen();
+        scaleSizes.push_back(0.0);
+        defineAspScales(scaleSizes);
+    }
+
+    void computeScaleBasis() {
         // An empty plane has no PSF to measure (the reference reads past the
         // end of it, and crashes): it takes the floor width.
         if (psfWidthInput_ > 0.0) psfWidth_ = psfWidthInput_;
@@ -1722,12 +1741,6 @@ private:
         if (psfWidth_ < 1.0) psfWidth_ = 1.0;
 
         setInitScaleXfrs();
-        setInitScaleMasks();
-        if (noClean_) return;
-        if (options_.asp_scale_significance || options_.asp_residual_components) estimateScaleNoise();
-        std::vector<double> scaleSizes = getActiveSetAspen();
-        scaleSizes.push_back(0.0);
-        defineAspScales(scaleSizes);
     }
 
     // Robust noise of the residual and of its convolution with each initial
@@ -2074,6 +2087,8 @@ private:
     void setInitScaleXfrs() {
         nInitScales_ = 5;
         setInitScales();
+        ownedX_.resize(nInitScales_);
+        ownedY_.resize(nInitScales_);
         initScaleXfrX_.assign(nInitScales_, {});
         initScaleXfrY_.assign(nInitScales_, {});
         auto wrapped_profile = [](int n, double sigma) {
@@ -2087,10 +2102,12 @@ private:
         };
         for (int s = 1; s < nInitScales_; ++s) {
             const double size = initScaleSizes_[s];
-            initScaleXfrX_[s] = aspfft::rfft1d_half(wrapped_profile(nx_, size));
-            initScaleXfrY_[s] = aspfft::fft1d_forward(wrapped_profile(ny_, size));
+            ownedX_[s] = aspfft::rfft1d_half(wrapped_profile(nx_, size));
+            ownedY_[s] = aspfft::fft1d_forward(wrapped_profile(ny_, size));
             const double norm = 1.0 / (kSqrtTwoPi * size);
-            for (cd& v : initScaleXfrY_[s]) v *= norm;
+            for (cd& v : ownedY_[s]) v *= norm;
+            initScaleXfrX_[s] = ownedX_[s];
+            initScaleXfrY_[s] = ownedY_[s];
         }
     }
 
@@ -3203,12 +3220,15 @@ void aspclean_cube(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, i
             const int pidx = (np_psf == 1) ? 0 : pp;
             const std::size_t img_off = ((static_cast<std::size_t>(tt) * nf + nn) * np_img + pp) * plane;
             const std::size_t psf_off = ((static_cast<std::size_t>(tt) * nf + nn) * np_psf + pidx) * plane;
+            auto plane_options = options;
+            if (options.scale_setup)
+                plane_options.scale_setup += (tt * nf + nn) * np_psf + pidx;
             results[p] = clean_plane<T>(residual + img_off, model + img_off, psf.at(psf_off), mask.at(img_off), nx,
                                         ny, gain, threshold_per_cycle[p], max_iter_per_cycle_updated[p],
                                         asp_fused_threshold,
                                         asp_psf_width, asp_largest_scale, asp_stop_point_mode,
                                         asp_scale_normalization_method, asp_stop_after_hogbom_run, false, divergence,
-                                        fft_threads, options);
+                                        fft_threads, plane_options);
         }
         active.fetch_sub(1, std::memory_order_relaxed);
     };

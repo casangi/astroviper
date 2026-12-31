@@ -207,6 +207,7 @@ def image_cube_single_field(
     find_continuum_first_round: bool = False,
     parameters_file: str | None = None,
     *,
+    visibility_memory_mode: str = "recompute",
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):  # -> Tuple[xr.Dataset, dict]:
@@ -605,6 +606,16 @@ def image_cube_single_field(
         thread.
     overwrite : bool
         Whether to overwrite existing image. Default is False.
+    visibility_memory_mode : {"recompute", "in_memory"}, optional
+        By default the task retains the observed samples and grids observed minus
+        predicted visibilities each cycle. With ``in_memory``, it releases its observed
+        samples after first gridding and subtracts the predicted UV grid from the
+        cached observed grid before normalization. Both use the selected grid
+        precision; subtracting after gridding changes floating-point roundoff.
+        Requires a UV gridder. The cache can exceed the sample size for sparse
+        data or large images. Tasks covering several channels may briefly hold
+        both the loaded samples and separate channel buffers. Dirty-only runs
+        need no cache.
     memory_mode : str
         The memory mode to use. Default is "in_memory".
         The image data partition is always kept in memory until the final image is written to disk. The memory mode determines how the processing set (PS) partition is handled during imaging.
@@ -1314,6 +1325,7 @@ def image_cube_single_field(
     input_params["processing_set_data_group_name"] = processing_set_data_group_name
     input_params["image_data_variables_keep"] = image_data_variables_keep
     input_params["memory_mode"] = memory_mode
+    input_params["visibility_memory_mode"] = visibility_memory_mode
     input_params["processing_function_threads"] = processing_function_threads
     input_params["cycle_control_params"] = cycle_control_params
     input_params["gridder"] = gridder

@@ -52,6 +52,74 @@ _PSF_AMP = np.array([1.0, 0.4, 0.5, 0.3, 0.45], dtype=np.float32)
 _DIRTY_AMP = np.array([1.0, 0.3, 0.15], dtype=np.float32)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("budget", [1, 4 * 1024**2])
+@pytest.mark.parametrize("nterms", [2, 3, 4])
+def test_readonly_setup_matches_recompute(dtype, budget, nterms):
+    """Transport the multiscale basis, with and without affordable cross-scale patches."""
+    nx, ny = 40, 32
+    # Form a positive definite moment matrix through order six. Asymmetric
+    # frequency weights keep odd moments nonzero and distinct from each other.
+    freq = np.linspace(-0.7, 0.9, 8)
+    psf = np.asarray(
+        [make_psf(0, nx, ny, dtype) * (freq**k).mean() for k in range(2 * nterms - 1)],
+        dtype=dtype,
+    )
+
+    def clean(seed, **kwargs):
+        residual = np.stack(
+            [
+                make_dirty(t % 3, nx, ny, seed=seed + t, dtype=dtype)
+                for t in range(nterms)
+            ]
+        )
+        model = np.zeros_like(residual)
+        result = mtmfs.clean(
+            residual,
+            psf,
+            model,
+            scales=[0.0, 3.0],
+            max_iter_per_cycle_updated=4,
+            record_iteration_history=True,
+            **kwargs,
+        )
+        return result, residual, model
+
+    built, _, _ = clean(4, _patch_budget=budget)
+    assert ("_response_patches" in built) == (budget > 1)
+    if budget > 1:
+        # Two spatial scales have three unordered pairs for each PSF order.
+        assert built["_response_patches"].shape == (3 * (2 * nterms - 1), nx * ny)
+        # Compare the central samples against the native Hessian for each
+        # Taylor pair, including pairs that now share one response.
+        center = (ny // 2) * nx + nx // 2
+        for s, pair in enumerate((0, 2)):
+            peaks = built["_response_patches"][pair::3, center]
+            np.testing.assert_array_equal(
+                peaks[np.add.outer(np.arange(nterms), np.arange(nterms))],
+                built["hessian"][s],
+            )
+    arrays = tuple(
+        built.get(k)
+        for k in (
+            "hessian",
+            "inverse_hessian",
+            "hessian_condition_number",
+            "_response_patches",
+        )
+    )
+    for a in arrays:
+        if a is not None:
+            a.flags.writeable = False
+    cached, residual, model = clean(9, _static_setup=arrays)
+    fresh, expected_residual, expected_model = clean(9)
+    assert fresh["iterations_performed"] > 0
+    np.testing.assert_array_equal(residual, expected_residual)
+    np.testing.assert_array_equal(model, expected_model)
+    for k in fresh:
+        np.testing.assert_array_equal(cached[k], fresh[k], err_msg=k)
+
+
 def make_psf(order, nx, ny, dtype=np.float32):
     cx, cy = nx // 2, ny // 2
     sig = nx / 12.0
@@ -59,6 +127,89 @@ def make_psf(order, nx, ny, dtype=np.float32):
     a = _PSF_AMP[order % 5]
     p = a * np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * sig * sig))
     return np.ascontiguousarray(p, dtype=dtype)
+
+
+@pytest.mark.parametrize("size, fits", [(110, True), (112, False)])
+def test_four_term_response_bank_respects_four_mib_limit(size, fits):
+    """42 float64 patches at 110² fit the production cap; at 112² they do not."""
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.static_setup import (
+        PATCH_BUDGET,
+    )
+
+    psf = np.zeros((7, size, size))
+    freq = np.linspace(-0.9, 0.8, 8)
+    psf[:, size // 2, size // 2] = [(freq**i).mean() for i in range(7)]
+    residual = psf[:4].copy()
+    result = mtmfs.clean(
+        residual,
+        psf,
+        np.zeros_like(residual),
+        scales=[0, 3, 6],
+        max_iter_per_cycle_updated=1,
+        _patch_budget=PATCH_BUDGET,
+    )
+    assert PATCH_BUDGET == 4 * 1024**2
+    assert ("_response_patches" in result) == fits
+    if fits:
+        assert result["_response_patches"].nbytes == 42 * size**2 * 8
+
+
+@pytest.mark.parametrize("nterms", [2, 3, 4])
+def test_old_taylor_pair_cache_is_reused_only_if_compatible(nterms):
+    """The old and compact layouts coincide for two terms, but not three or four."""
+    import xarray as xr
+
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.static_setup import (
+        cached_basis,
+        save_plane,
+    )
+
+    ns = 2
+    h = np.zeros((ns, nterms, nterms))
+    old_count = 3 * nterms * (nterms + 1) // 2
+    result = dict(
+        hessian=h,
+        inverse_hessian=h,
+        hessian_condition_number=np.zeros(ns),
+        _response_patches=np.zeros((old_count, 1)),
+    )
+    dataset = xr.Dataset()
+    save_plane(dataset, "same-psf", result, 0, 0, 1, 1)
+    assert cached_basis(dataset, "same-psf") == (nterms == 2)
+
+
+def test_static_setup_rebuilds_after_psf_or_scale_change():
+    """Even an in-place PSF edit invalidates the matrices and patch bank together."""
+    import xarray as xr
+
+    from astroviper.processing_functions.imaging.model_update.model_update import (
+        model_update_continuum_single_field,
+    )
+    from tests.utils.continuum_images import make_runaway_taylor_image
+
+    carrier = xr.Dataset()
+    diagnostics = {}
+    previous = None
+    for amplitude, scales, expect_hit in [
+        (1.0, [0], False),
+        (1.0, [0], True),
+        (1.1, [0], False),
+        (1.1, [0, 2], False),
+    ]:
+        image = make_runaway_taylor_image()
+        image.POINT_SPREAD_FUNCTION.data *= amplitude
+        reference = image.copy(deep=True)
+        params = dict(
+            deconvolver="mtmfs", deconvolve_params={"scales": scales, "max_iter": 3}
+        )
+        model_update_continuum_single_field(
+            image, **params, static_xds=carrier, hessian_cache=diagnostics
+        )
+        model_update_continuum_single_field(reference, **params)
+        assert (carrier.MTMFS_HESSIAN.data is previous) == expect_hit
+        previous = carrier.MTMFS_HESSIAN.data
+        np.testing.assert_array_equal(image.SKY_MODEL, reference.SKY_MODEL)
+        np.testing.assert_array_equal(image.SKY_RESIDUAL, reference.SKY_RESIDUAL)
 
 
 def make_psf_stack(nterms, nx, ny, dtype=np.float32):

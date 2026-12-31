@@ -29,6 +29,7 @@ def image_cube_single_field(
     input_checked: bool = False,
     gridder="anti_alias",
     defer_beam_fallback=False,
+    visibility_memory_mode="recompute",
 ):
     """Run the imaging cycle CLEAN loop for one single-field image chunk.
 
@@ -602,6 +603,16 @@ def image_cube_single_field(
         ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
         anti-alias gridder's that sum times the kernel's stencil sums.
 
+    visibility_memory_mode : {"recompute", "in_memory"}, optional
+        By default the task retains the observed samples and grids observed minus
+        predicted visibilities each cycle. With ``in_memory``, it releases its observed
+        samples after first gridding and subtracts the predicted UV grid from the
+        cached observed grid before normalization. Both use the selected grid
+        precision; subtracting after gridding changes floating-point roundoff.
+        Requires a UV gridder. The cache can exceed the sample size for sparse
+        data or large images. Tasks covering several channels may briefly hold
+        both the loaded samples and separate channel buffers. Dirty-only runs
+        need no cache.
     defer_beam_fallback : bool, optional
         Preserve missing native beam markers until the full cube is assembled.
         The caller must fill beam metadata after every channel has been written.
@@ -673,4 +684,5 @@ def image_cube_single_field(
         input_checked=True,
         gridder=gridder,
         defer_beam_fallback=defer_beam_fallback,
+        visibility_memory_mode=visibility_memory_mode,
     )

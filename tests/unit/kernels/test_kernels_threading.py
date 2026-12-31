@@ -1914,8 +1914,8 @@ MUTANTS = {
     "an unused parameter read": (
         "signatures",
         f"{DC}/mtmfs/deconvolver_mtmfs.py",
-        "            input_checked=input_checked,\n        )",
-        "            input_checked=input_checked,\n            kernels=kernels,\n        )",
+        "            input_checked=input_checked,",
+        "            input_checked=input_checked,\n            kernels=kernels,",
         "DeconvolverMtmfs.deconvolve: reads kernels, documented as not used",
     ),
     "an import on the default path": (

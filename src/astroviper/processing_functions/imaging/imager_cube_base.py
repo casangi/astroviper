@@ -95,6 +95,7 @@ class ImagerCube(Imager):
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
+        observed_grid_cache=None,
     ):
         """Run one residual update.
 
@@ -115,7 +116,13 @@ class ImagerCube(Imager):
         ----------
         ps_xdt : xarray.DataTree
             Visibility data for this chunk.  Model and residual visibilities are
-            written into it in place on every non-first cycle.
+            written into it in place on every non-first cycle in recompute mode;
+            cached-grid cycles only write model visibilities.
+        observed_grid_cache : dict or None, optional
+            Changed in place. An empty dict on the first pass takes ownership of
+            the weighted observed grid and normalization; pass that same dict
+            on later cycles. Replaces the correlated-data arrays in the task's
+            private processing set. None uses visibility-domain subtraction.
         img_xds : xarray.Dataset
             Image dataset holding the sky model (input) and residual image (output).
             Changed in place: the residual image is updated (Stokes basis);
@@ -346,6 +353,7 @@ class ImagerCube(Imager):
         image_data_group_in_name="residual",
         image_data_group_out_name="model",
         *,
+        static_xds=None,
         kernels: str | dict | None = None,
         input_checked: bool = False,
     ):
@@ -353,6 +361,9 @@ class ImagerCube(Imager):
 
         Parameters
         ----------
+        static_xds : xarray.Dataset or None, optional
+            Cube-local ASP setup, changed in place. None recomputes without retention.
+            Invalidate the basis before reusing the dataset with a changed PSF.
         img_xds, deconvolver, deconvolve_params, processing_function_threads, image_data_group_in_name, image_data_group_out_name, input_checked
             As for
             :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_cube_single_field`.

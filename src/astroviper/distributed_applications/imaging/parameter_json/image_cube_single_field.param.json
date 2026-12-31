@@ -30,6 +30,7 @@
         "n_mapping_parallelism": { "type": ["dict"], "nullable": true },
         "image_chunking": { "type": ["dict"], "nullable": true },
         "overwrite": { "type": "boolean" },
+        "visibility_memory_mode": { "type": ["str"], "allowed": ["recompute", "in_memory"] },
         "memory_mode": {
             "type": ["str"],
             "allowed": ["in_memory", "in_place", "cache"]

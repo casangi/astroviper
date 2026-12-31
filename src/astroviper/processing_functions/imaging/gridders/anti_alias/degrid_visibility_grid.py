@@ -47,7 +47,7 @@ def degrid_visibility_grid_single_field(
         Measurement-set partition modified in place with model visibilities.
         Must expose the ``correlated_data`` and ``uvw`` roles of
         ``ms_data_group_in_name`` and a ``frequency`` coordinate. Cached
-        continuum prediction may omit the observed visibility array if a
+        cube or continuum prediction may omit the observed visibility array if a
         registered ``weight_imaging`` array supplies its shape and dimensions.
     gcf_xds : xarray.Dataset
         The ``gcf_xds`` of the gridding kernel, from
@@ -163,8 +163,8 @@ def degrid_visibility_grid_single_field(
     # calls reuse (and overwrite) the existing data variable in place.
     # The model visibilities are kept double precision (complex128): the
     # visibilities stay double even when the image-domain model grid is single
-    # precision, and the residual = observed - model is formed in double
-    # precision. The C++ degridder widens each (possibly complex64) model-grid
+    # precision. In recompute mode, observed - model is formed in double
+    # precision too. The C++ degridder widens each (possibly complex64) model-grid
     # cell to complex128 for the accumulation, so it can write complex128 here.
     output_name = ms_data_group_out["correlated_data"]
     if output_name not in ms_xds:
@@ -172,7 +172,7 @@ def degrid_visibility_grid_single_field(
         if input_visibility_name in ms_xds:
             input_visibility = ms_xds[input_visibility_name]
         else:
-            # Cached-grid continuum cycles deliberately avoid loading the
+            # Cached-grid cube and continuum cycles do not require the
             # observed visibility values. Imaging weights have the identical
             # visibility layout and therefore provide a zero-allocation shape
             # template for the degridded model array.

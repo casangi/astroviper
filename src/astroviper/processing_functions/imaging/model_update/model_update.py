@@ -11,6 +11,7 @@ def model_update_cube_single_field(
     image_data_group_in_name="residual",
     image_data_group_out_name="model",
     *,
+    static_xds=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -22,6 +23,9 @@ def model_update_cube_single_field(
 
     Parameters
     ----------
+    static_xds : xarray.Dataset or None, optional
+        Cube-local ASP setup, changed in place. None recomputes without retention.
+        Invalidate the basis before reusing the dataset with a changed PSF.
     img_xds : xarray.Dataset
         Image dataset holding the residual image (input data group) and the sky
         model (output data group).  Modified in place.
@@ -171,6 +175,7 @@ def model_update_cube_single_field(
 
     start = time.time()
     imaging_dict = deconvolve(
+        static_xds=static_xds,
         img_xds=img_xds,
         deconvolver=deconvolver,
         deconvolve_params=deconvolve_params,
@@ -202,6 +207,7 @@ def model_update_continuum_single_field(
     input_checked: bool = False,
     product_config=None,
     hessian_cache=None,
+    static_xds=None,
 ):
     """Update the Taylor model of a continuum image from its residual.
 
@@ -209,7 +215,6 @@ def model_update_continuum_single_field(
     stacks. With one Taylor term a deconvolver of image planes (Hogbom, Asp)
     cleans that term, given as a view with one frequency plane.
 
-    Parameters
     Parameters
     ----------
     img_xds : xarray.Dataset
@@ -265,6 +270,10 @@ def model_update_continuum_single_field(
         (``asp_largest_scale``, ``asp_residual_components``,
         ``asp_scale_significance`` and the others) reach the Asp kernel
         unchanged.
+
+    static_xds : xarray.Dataset or None, optional
+        Internal ASP or MT-MFS setup for the effective continuum PSF. An empty
+        dataset is filled on first use; None recomputes without retaining setup.
 
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
@@ -407,15 +416,22 @@ def model_update_continuum_single_field(
     residual_name = data_group_in["sky"]
 
     if DECONVOLVERS[deconvolver].model_basis == "taylor_terms":
+        controls = {
+            **deconvolve_params,
+            "scales": product_diagnostics["effective_scales"],
+        }
+        if static_xds is not None and hessian_cache is not None:
+            controls["_validated_setup_key"] = hessian_cache.get("key")
         return DECONVOLVERS[deconvolver].deconvolve(
             img_xds,
-            {**deconvolve_params, "scales": product_diagnostics["effective_scales"]},
+            controls,
             residual_name,
             data_group_in["point_spread_function"],
             max_sidelobe_name,
             image_data_group_in_name,
             image_data_group_out_name,
             processing_function_threads,
+            **({"static_xds": static_xds} if static_xds is not None else {}),
             input_checked=True,
             kernels=kernels,
         )
@@ -462,6 +478,7 @@ def model_update_continuum_single_field(
     start_deconvolve = time.time()
     deconvolve_dict = deconvolve(
         cube_xds,
+        **({"static_xds": static_xds} if static_xds is not None else {}),
         deconvolver=deconvolver,
         deconvolve_params=deconvolve_params,
         processing_function_threads=processing_function_threads,

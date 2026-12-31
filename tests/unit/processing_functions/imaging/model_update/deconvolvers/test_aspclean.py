@@ -532,6 +532,77 @@ class TestCube:
             for key, value in out_1.items():
                 np.testing.assert_array_equal(out[key], value, err_msg=key)
 
+    @pytest.mark.parametrize("backend", ["reference", "fast"])
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_cube_scale_setup_matches_recomputing(self, backend, dtype):
+        """Reuse a broadcast PSF across changed residuals/masks, not across PSFs or scale controls."""
+        clean = aspclean.clean_cube
+        if backend == "fast":
+            clean = pytest.importorskip(
+                "astroviper._kernels.fast.aspclean._aspclean_fast_ext"
+            ).clean_cube
+        psf, dirty = self._make_cube(1, 2, 2, 64, 64, dtype)
+        psf = psf[:, :, :1].copy()
+        psf[0, 1, 0] = _centered_psf(64, 64, 3.0, dtype)
+        import xarray as xr
+
+        from astroviper.processing_functions.imaging.model_update.deconvolvers.aspclean.static_setup import (
+            ASP_SETUP_VARIABLES,
+        )
+
+        cache = xr.Dataset({"UNRELATED": ((), 17)})
+        model = np.zeros_like(dirty)
+        previous = None
+        for step in range(8):
+            if step == 1:
+                # A new Dataset containing independent copies of just the data
+                # variables must be sufficient: no native setup handle is needed.
+                cache = cache.copy(deep=True)
+                previous = cache["ASP_SCALE_SPECTRUM_X"].data
+            if step == 3:
+                psf = psf[:, ::-1].copy()
+                # The PSF owner invalidates its derived variables when replacing the PSF.
+                del cache["ASP_PSF_WIDTH"]
+            if step == 5:
+                # Same ndarray, new weights/PSF: invalidate before cleaning.
+                psf[0, 0, 0] = _centered_psf(64, 64, 4.0, dtype)
+                del cache["ASP_SCALE_SPECTRUM_X"]
+            residual = dirty.copy() / (step + 1)
+            mask = np.ones_like(residual)
+            mask[..., : step * 4, :] = 0
+            expected_model, expected_residual = model.copy(), residual.copy()
+            controls = dict(
+                psf=psf,
+                mask=mask,
+                max_iter_per_cycle_updated=np.full(dirty.shape[:3], 3, np.int32),
+                threshold_per_cycle=np.zeros(dirty.shape[:3]),
+                processing_function_threads=4,
+                asp_scale_significance=True,
+                asp_residual_components=True,
+                asp_largest_scale=6 if step >= 2 else -1,
+                asp_psf_width=2.25 if step == 7 else -1.0,
+            )
+            expected = clean(
+                residual=expected_residual, model=expected_model, **controls
+            )
+            actual = clean(
+                residual=residual, model=model, _static_xds=cache, **controls
+            )
+            assert set(cache.data_vars) == {"UNRELATED", *ASP_SETUP_VARIABLES}
+            assert cache["UNRELATED"].item() == 17
+            assert (cache["ASP_SCALE_SPECTRUM_X"].data is previous) == (
+                step in (1, 4, 6)
+            )
+            previous = cache["ASP_SCALE_SPECTRUM_X"].data
+            assert cache["ASP_SCALE_COUNT"].shape == psf.shape[:3]
+            assert np.all(cache["ASP_SCALE_COUNT"].values > 0)
+            assert np.all(cache["ASP_PSF_WIDTH"].values > 0)
+            assert np.any(actual["iterations_performed"])
+            np.testing.assert_array_equal(residual, expected_residual)
+            np.testing.assert_array_equal(model, expected_model)
+            for key in expected:
+                np.testing.assert_array_equal(actual[key], expected[key], err_msg=key)
+
     def test_cube_psf_broadcast(self):
         nt, nf, npol, ny, nx = 1, 1, 3, 64, 64
         _, resid = self._make_cube(nt, nf, npol, ny, nx)

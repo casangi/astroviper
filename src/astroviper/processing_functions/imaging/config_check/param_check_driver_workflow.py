@@ -203,12 +203,11 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     gridder = config.get("gridder", "anti_alias")
     gridder_class = check_gridder(gridder)
     if (
-        mode.imaging_kind == "continuum"
-        and "visibility" not in gridder_class.grid_roles
+        "visibility" not in gridder_class.grid_roles
         and config.get("visibility_memory_mode", "recompute") != "recompute"
     ):
         raise ValueError(
-            f"gridder={gridder!r} makes no visibility grid to keep: continuum "
+            f"gridder={gridder!r} makes no visibility grid to keep: {mode.imaging_kind} "
             "imaging requires visibility_memory_mode='recompute'."
         )
     absent_grids = {
@@ -275,6 +274,13 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     # --- Cube write-back policies ---
     # The implemented in-memory cube path does not write model/weights to input.
     if mode.imaging_kind == "cube":
+        if config.get("visibility_memory_mode", "recompute") not in (
+            "recompute",
+            "in_memory",
+        ):
+            raise ValueError(
+                "Cube visibility_memory_mode must be 'recompute' or 'in_memory'."
+            )
         for name in ("write_visibility_model_to_ps", "write_imaging_weights_to_ps"):
             if config.get(name, False):
                 raise ValueError(

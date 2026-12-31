@@ -215,11 +215,11 @@ struct Work {
     std::size_t nimg() const { return static_cast<std::size_t>(nx) * ny; }
     std::size_t nspec() const { return static_cast<std::size_t>(ny) * ncx; }
     int ind2(int taylor, int scale) const { return taylor * nscales + scale; }
-    int cross_index4(int t1, int t2, int s1, int s2) const {
+    // Both the Hessian and the residual subtraction use PSF[t1+t2].
+    int response_index(int order, int s1, int s2) const {
         const int S1 = std::max(s1, s2), S2 = std::min(s1, s2);
-        const int T1 = std::max(t1, t2), T2 = std::min(t1, t2);
         const int totscale = nscales * (nscales + 1) / 2;
-        return ((T1 * (T1 + 1) / 2) + T2) * totscale + ((S1 * (S1 + 1) / 2) + S2);
+        return order * totscale + ((S1 * (S1 + 1) / 2) + S2);
     }
 
     void init(int nt, int inx, int iny, const std::vector<float>& user_scales, float bias) {
@@ -234,7 +234,7 @@ struct Work {
         small_scale_bias = clamp_small_scale_bias(bias);
     }
 
-    int setup_from_psf(const T* psf, int processing_function_threads) {
+    int setup_from_psf(const T* psf, int processing_function_threads, StaticSetup<T> setup = {}) {
         if (!all_finite(psf, static_cast<std::size_t>(npsf) * nimg()))
             throw std::invalid_argument("psf must be finite");
         psf_ft.assign(npsf, std::vector<complex_t>(nspec(), complex_t(0, 0)));
@@ -290,35 +290,44 @@ struct Work {
         const int ns = nscales;
         const std::size_t peak_local =
             static_cast<std::size_t>(psf_support_y / 2) * psf_support_x + (psf_support_x / 2);
-        const int ntotal4d = (ns * (ns + 1) / 2) * (nt * (nt + 1) / 2);
-        cube_a.assign(static_cast<std::size_t>(ntotal4d), std::vector<T>());
+        const int patch_count = (ns * (ns + 1) / 2) * npsf;
+        const auto area = static_cast<std::size_t>(psf_support_y) * psf_support_x;
+        if (setup.patches && (setup.patch_count != static_cast<std::size_t>(patch_count) || setup.patch_area != area))
+            throw std::invalid_argument("cached MT-MFS response patches have the wrong shape");
         mat_a.assign(ns, std::vector<double>(static_cast<std::size_t>(nt) * nt, 0.0));
         inv_mat_a.assign(ns, std::vector<double>(static_cast<std::size_t>(nt) * nt, 0.0));
         hessian_condition_number.assign(ns, 0.0);
 
-        std::vector<complex_t> work(nspec());
-        std::vector<T> full(nimg());
-        for (int t1 = 0; t1 < nt; ++t1)
-            for (int t2 = 0; t2 <= t1; ++t2)
+        if (!setup.patches) {
+            cube_a.resize(patch_count);
+            std::vector<complex_t> work(nspec());
+            std::vector<T> full(nimg());
+            for (int order = 0; order < npsf; ++order)
                 for (int s1 = 0; s1 < ns; ++s1)
                     for (int s2 = 0; s2 <= s1; ++s2) {
-                        const std::vector<complex_t>& pf = psf_ft[static_cast<std::size_t>(t1 + t2)];
-                        const std::vector<complex_t>& x1 = scale_ft[static_cast<std::size_t>(s1)];
-                        const std::vector<complex_t>& x2 = scale_ft[static_cast<std::size_t>(s2)];
+                        const auto& pf = psf_ft[order];
+                        const auto& x1 = scale_ft[s1];
+                        const auto& x2 = scale_ft[s2];
                         for (std::size_t k = 0; k < nspec(); ++k) work[k] = pf[k] * x1[k] * x2[k];
                         astroviper::fft::irfft2_half<T>(work.data(), nx, ny, full.data(), processing_function_threads);
-                        // Remove both scale centers before extracting the PSF patch.
-                        // Scale setup is complete, so reuse scale_img as scratch.
+                        // Remove both scale centers; reuse scale_img as scratch.
                         recenter_convolution<T>(full.data(), nx, ny, scale_img.data(), 2);
                         extract_patch(full.data(), nx, ny, psf_peak_x, psf_peak_y, psf_support_x, psf_support_y,
-                                      cube_a[static_cast<std::size_t>(cross_index4(t1, t2, s1, s2))]);
+                                      cube_a[response_index(order, s1, s2)]);
                     }
-
+        }
         for (int scale = 0; scale < ns; ++scale) {
+            if (setup.hessian) {
+                const auto off = static_cast<std::size_t>(scale) * nt * nt;
+                std::copy_n(setup.hessian + off, nt * nt, mat_a[scale].begin());
+                std::copy_n(setup.inverse + off, nt * nt, inv_mat_a[scale].begin());
+                hessian_condition_number[scale] = setup.condition[scale];
+                continue;
+            }
             for (int t1 = 0; t1 < nt; ++t1)
                 for (int t2 = 0; t2 < nt; ++t2)
                     mat_a[static_cast<std::size_t>(scale)][static_cast<std::size_t>(t1) * nt + t2] = static_cast<double>(
-                        cube_a[static_cast<std::size_t>(cross_index4(t1, t2, scale, scale))][peak_local]);
+                        cube_a[response_index(t1 + t2, scale, scale)][peak_local]);
             const double normalization = mat_a[static_cast<std::size_t>(scale)][0];
             if (!(normalization > 0.0)) {
                 std::ostringstream message;
@@ -408,7 +417,7 @@ CleanResult<T> clean(T* residual, T* model, const T* psf, const T* mask, int nte
                      const std::vector<float>& scales, float small_scale_bias, int max_iter_per_cycle_updated, T gain,
                      T threshold_per_cycle, T mask_threshold,
                      const deconvolvers::DivergenceControl<T>& divergence, std::ptrdiff_t residual_term_stride,
-                     bool record_iteration_history, int processing_function_threads) {
+                     bool record_iteration_history, int processing_function_threads, StaticSetup<T> setup) {
     if (max_iter_per_cycle_updated < 0) throw std::invalid_argument("max_iter_per_cycle_updated must be >= 0");
     if (!std::isfinite(static_cast<double>(gain)) ||
         !std::isfinite(static_cast<double>(threshold_per_cycle)) ||
@@ -429,12 +438,17 @@ CleanResult<T> clean(T* residual, T* model, const T* psf, const T* mask, int nte
         !all_finite(model, static_cast<std::size_t>(nterms) * w.nimg()) ||
         (mask != nullptr && !all_finite(mask, w.nimg())))
         throw std::invalid_argument("residual, model and mask must be finite");
-    if (w.setup_from_psf(psf, processing_function_threads) == kSingularHessian)
+    if (w.setup_from_psf(psf, processing_function_threads, setup) == kSingularHessian)
         throw std::runtime_error(
             "MT-Cleaner error : Non-invertible Hessian. Please check if the multi-frequency data "
             "selection is appropriate for a polynomial fit of the desired order.");
 
     CleanResult<T> out;
+    auto save_patches = [&] {
+        if (setup.budget && !w.cube_a.empty() &&
+            w.cube_a.front().size() <= setup.budget / sizeof(T) / w.cube_a.size())
+            out.response_patches = std::move(w.cube_a);
+    };
     out.scales = w.scales;
     out.small_scale_bias = w.small_scale_bias;
     out.psf_support = w.psf_support;
@@ -657,8 +671,9 @@ CleanResult<T> clean(T* residual, T* model, const T* psf, const T* mask, int nte
                 for (int t1 = 0; t1 < nt; ++t1) {
                     std::vector<T>& resid = mat_r[static_cast<std::size_t>(w.ind2(t1, scale))];
                     for (int t2 = 0; t2 < nt; ++t2) {
-                        const std::vector<T>& smooth =
-                            w.cube_a[static_cast<std::size_t>(w.cross_index4(t1, t2, scale, max_scale_index))];
+                        const auto block = w.response_index(t1 + t2, scale, max_scale_index);
+                        const T* smooth = setup.patches ? setup.patches + block * setup.patch_area
+                                                        : w.cube_a[block].data();
                         const T g = loopgain * coeffs[t2];
                         for (int dy = 0; dy <= bh; ++dy)
                             for (int dx = 0; dx <= bw; ++dx) {
@@ -693,6 +708,7 @@ CleanResult<T> clean(T* residual, T* model, const T* psf, const T* mask, int nte
         mat_r.clear();
         vec_work.clear();
         vec_scale_masks.clear();
+        save_patches();
         w.cube_a.clear();
         std::vector<T> smooth_mod(nimg), scratch(nimg);
         std::vector<typename Work<T>::complex_t> model_ft(nspec), work(nspec);
@@ -715,6 +731,7 @@ CleanResult<T> clean(T* residual, T* model, const T* psf, const T* mask, int nte
     else
         out.peak_residual = peak_abs<T>(residual, nimg);
     out.model_flux = sum_array<T>(model, nimg);
+    save_patches();  // Also retain setup if the initial residual already met the threshold.
     return out;
 }
 
@@ -744,10 +761,10 @@ template int taylor_hessian<double>(const double*, int, int, int, std::vector<fl
                                     std::vector<double>&, std::vector<double>&, int&);
 template CleanResult<float> clean<float>(float*, float*, const float*, const float*, int, int, int,
                                          const std::vector<float>&, float, int, float, float, float,
-                                         const deconvolvers::DivergenceControl<float>&, std::ptrdiff_t, bool, int);
+                                         const deconvolvers::DivergenceControl<float>&, std::ptrdiff_t, bool, int, StaticSetup<float>);
 template CleanResult<double> clean<double>(double*, double*, const double*, const double*, int, int, int,
                                            const std::vector<float>&, float, int, double, double, double,
-                                           const deconvolvers::DivergenceControl<double>&, std::ptrdiff_t, bool, int);
+                                           const deconvolvers::DivergenceControl<double>&, std::ptrdiff_t, bool, int, StaticSetup<double>);
 template void principal_solution<float>(float*, const double*, int, int, int);
 template void principal_solution<double>(double*, const double*, int, int, int);
 

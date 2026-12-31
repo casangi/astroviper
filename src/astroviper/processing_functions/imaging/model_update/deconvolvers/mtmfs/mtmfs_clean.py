@@ -23,6 +23,7 @@ def model_update_native_mtmfs(
     processing_function_threads=1,
     *,
     input_checked=False,
+    static_xds=None,
 ):
     """Run MT-MFS on products validated by ``model_update_continuum_single_field``.
 
@@ -208,6 +209,23 @@ def model_update_native_mtmfs(
         if "SKY_MODEL" in img_xds
         else np.zeros_like(residual)
     )
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.static_setup import (
+        MATRICES,
+        PATCH_BUDGET,
+        PATCHES,
+        cached_basis,
+        save_plane,
+        setup_key,
+    )
+
+    reuse = False
+    if static_xds is not None:
+        key = setup_key(
+            psf,
+            deconvolve_params.get("scales", [0.0]),
+            deconvolve_params.get("_validated_setup_key"),
+        )
+        reuse = cached_basis(static_xds, key)
     imaging_dict = {}
     start = time.time()
     for tt in range(ntime):
@@ -257,6 +275,15 @@ def model_update_native_mtmfs(
                     default_max_iter,
                 )
             )
+            setup_args = {}
+            if reuse:
+                # Serialized worker inputs may be read-only. Borrow them without copying.
+                setup_args["_static_setup"] = (
+                    *(static_xds[name].data[tt, pp] for name in MATRICES),
+                    static_xds[PATCHES].data[tt, pp] if PATCHES in static_xds else None,
+                )
+            elif static_xds is not None:
+                setup_args["_patch_budget"] = PATCH_BUDGET // (ntime * npol)
             result = mtmfs.clean(
                 residual_work,
                 psf_work,
@@ -269,9 +296,12 @@ def model_update_native_mtmfs(
                 threshold_per_cycle=threshold_per_cycle,
                 mask_threshold=deconvolve_params.get("mask_threshold", 0.9),
                 **divergence,
+                **setup_args,
                 record_iteration_history=record_iteration_history,
                 processing_function_threads=processing_function_threads,
             )
+            if static_xds is not None and not reuse:
+                save_plane(static_xds, key, result, tt, pp, ntime, npol)
             if not native_layout:
                 residual_view[...] = residual_work
             if not model_native_layout:

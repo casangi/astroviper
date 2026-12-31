@@ -35,6 +35,8 @@ class Deconvolver(metaclass=Interface):
     own_controls : tuple of str
         The keys of ``cycle_control_params`` that this deconvolver reads and
         that are not common to all deconvolvers.
+    uses_cube_static_setup : bool
+        Whether cube model updates can reuse derived arrays from a loop-owned dataset.
     records_iteration_history : bool
         Whether it supports ``record_iteration_history``.
     subtracts_double_size_psf : bool
@@ -59,6 +61,7 @@ class Deconvolver(metaclass=Interface):
     label = None
     n_taylor_terms_range = (1, 1)
     own_controls = ()
+    uses_cube_static_setup = False
     records_iteration_history = False
     subtracts_double_size_psf = False
     peak_residual_can_rise = False
@@ -108,6 +111,7 @@ class DeconvolverPixels(Deconvolver):
         processing_function_threads=1,
         mask_cube=None,
         *,
+        static_xds=None,
         kernels: str | dict | None = None,
         input_checked=False,
     ):
@@ -168,6 +172,7 @@ class DeconvolverTaylorTerms(Deconvolver):
         *,
         kernels: str | dict | None = None,
         input_checked=False,
+        static_xds=None,
     ):
         """Run one model update: clean the residual Taylor terms into the model.
 

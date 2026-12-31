@@ -7,7 +7,7 @@
 // CASA's casacore-free stdcleaner/StdMultiTermCleaner and exposed as free
 // functions in the style of deconvolvers/hogbom (hclean::clean).
 //
-// There is no engine object and no cached setup. Each function takes every
+// There is no persistent engine object. Optional caller-owned setup is read-only. Each function takes every
 // input it needs, allocates its own derived working memory for the duration
 // of the call, and frees it on return. Concurrent calls on distinct buffers
 // are safe.
@@ -42,8 +42,18 @@ enum StopCode : int {
 constexpr int kSingularHessian = -2;
 constexpr int kMaxTaylorTerms = 4;
 
+// The binding checks the matrix shapes; the kernel checks the patch geometry
+// against its own support calculation before borrowing any patch.
+template <typename T>
+struct StaticSetup {
+    const double *hessian = nullptr, *inverse = nullptr, *condition = nullptr;
+    const T* patches = nullptr;
+    std::size_t patch_count = 0, patch_area = 0, budget = 0;
+};
+
 template <typename T>
 struct CleanResult {
+    std::vector<std::vector<T>> response_patches;
     int iterations = 0;
     int stop_code = kStopNone;
     T peak_residual = 0;
@@ -97,7 +107,8 @@ CleanResult<T> clean(T* residual, T* model, const T* psf, const T* mask, int nte
                      const std::vector<float>& scales, float small_scale_bias, int max_iter_per_cycle_updated, T gain,
                      T threshold_per_cycle, T mask_threshold,
                      const deconvolvers::DivergenceControl<T>& divergence, std::ptrdiff_t residual_term_stride = 0,
-                     bool record_iteration_history = false, int processing_function_threads = 1);
+                     bool record_iteration_history = false, int processing_function_threads = 1,
+                     StaticSetup<T> setup = {});
 
 // residual[t1] = sum_t2 inverse_hessian[t1, t2] * residual[t2] in place
 // (MultiTermMatrixCleaner::computeprincipalsolution). inverse_hessian is
@@ -114,11 +125,11 @@ extern template int taylor_hessian<double>(const double*, int, int, int, std::ve
 extern template CleanResult<float> clean<float>(float*, float*, const float*, const float*, int, int, int,
                                                 const std::vector<float>&, float, int, float, float, float,
                                                 const deconvolvers::DivergenceControl<float>&, std::ptrdiff_t, bool,
-                                                int);
+                                                int, StaticSetup<float>);
 extern template CleanResult<double> clean<double>(double*, double*, const double*, const double*, int, int, int,
                                                   const std::vector<float>&, float, int, double, double, double,
                                                   const deconvolvers::DivergenceControl<double>&, std::ptrdiff_t, bool,
-                                                  int);
+                                                  int, StaticSetup<double>);
 extern template void principal_solution<float>(float*, const double*, int, int, int);
 extern template void principal_solution<double>(double*, const double*, int, int, int);
 

@@ -1062,7 +1062,9 @@ def _without_pocketfft_notice(text):
 def test_the_lane_changed_no_device_code():
     """T1u: the device branches of the two sources with device sites, in
     order, and the device-only files are ``DEVICE_BASE``'s byte for byte (but
-    for pocketfft's notice), and so are asp_device.hpp and asp_certified.hpp.
+    for pocketfft's notice, the binding's cache-backend tag and the reviewed
+    scale-spectrum views in asp_gpu_exec.hpp), and so are asp_device.hpp and
+    asp_certified.hpp.
     (Up to c8d5d30a the base had part 1 of asp_device.hpp, which 29b41c33 moved
     verbatim into asp_certified.hpp; since #499's b5084819 the base has the
     moved form, so both headers are compared as they are.)"""
@@ -1071,10 +1073,16 @@ def test_the_lane_changed_no_device_code():
     for path in ("src/asp_clean_fast.cpp", "python/bindings.cpp"):
         base = _git("show", f"{DEVICE_BASE}:{where}/{path}")
         now = (DIRECTORY / path).read_text()
-        assert _device_branches(now) == _device_branches(base), path
-        assert _device_branches(base), path
+        expected = _device_branches(base)
+        assert expected, path
+        if path == "python/bindings.cpp":
+            # #354 adds only this first device block to distinguish cached GPU setup.
+            expected.insert(0, 'constexpr auto scale_setup_backend = "gpu";\n')
+        assert _device_branches(now) == expected, path
     for path in DEVICE_FILES:
-        base = _git("show", f"{DEVICE_BASE}:{where}/{path}")
+        # Only this header changed to borrow the cached X/Y spectra as const spans.
+        revision = "d2524c71" if path == "include/asp_gpu_exec.hpp" else DEVICE_BASE
+        base = _git("show", f"{revision}:{where}/{path}")
         now = (DIRECTORY / path).read_text()
         assert _without_pocketfft_notice(now) == _without_pocketfft_notice(base), path
     for path in ("include/asp_device.hpp", "include/asp_certified.hpp"):

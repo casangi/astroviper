@@ -32,6 +32,7 @@ class DeconvolverMtmfs(DeconvolverTaylorTerms):
         *,
         kernels: str | dict | None = None,
         input_checked=False,
+        static_xds=None,
     ):
         """:meth:`DeconvolverTaylorTerms.deconvolve` by
         :func:`~astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.mtmfs_clean.model_update_native_mtmfs`.
@@ -55,6 +56,7 @@ class DeconvolverMtmfs(DeconvolverTaylorTerms):
             image_data_group_out_name,
             processing_function_threads,
             input_checked=input_checked,
+            static_xds=static_xds,
         )
 
     @staticmethod

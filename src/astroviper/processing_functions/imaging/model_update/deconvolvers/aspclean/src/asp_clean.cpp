@@ -476,7 +476,10 @@ private:
     int nInitScales_ = 5;
     // itsInitScaleXfrs, kept separable: the spectrum of initial scale s is
     // initScaleXfrX_[s](kx) * initScaleXfrY_[s](ky) (half spectrum along x).
-    std::vector<std::vector<cd>> initScaleXfrX_, initScaleXfrY_;
+    // Reads use spans into the dataset on cache hits, or local FFT results
+    // when recomputing. No spectrum is copied on a cache hit.
+    std::vector<std::vector<cd>> ownedX_, ownedY_;
+    aspclean::ScaleSetup::Views initScaleXfrX_, initScaleXfrY_;
     std::vector<Mat> initScaleMasks_;        // itsInitScaleMasks
     std::vector<Box> initScaleMaskBoxes_;    // where each scale mask can be nonzero
     std::vector<Mat> dirtyConvInitScales_;   // itsDirtyConvInitScales (scale 0: the residual)
@@ -566,6 +569,23 @@ private:
         }
         psfCutouts_ = PsfCutoutSpectra{psfd_.data(), nx_, ny_, &fftThreads_, {}};
 
+        if (options_.scale_setup)
+            options_.scale_setup->initialize(psfWidth_, nInitScales_, initScaleSizes_, initScaleXfrX_, initScaleXfrY_,
+                                             [&] { computeScaleBasis(); });
+        else
+            computeScaleBasis();
+        setInitScaleMasks();
+
+        if (noClean_) return;
+
+        if (options_.asp_scale_significance || options_.asp_residual_components)
+            estimateScaleNoise();
+        std::vector<double> scaleSizes = getActiveSetAspen();
+        scaleSizes.push_back(0.0);
+        defineAspScales(scaleSizes);
+    }
+
+    void computeScaleBasis() {
         // getPsfGaussianWidth (or use the supplied width).
         if (psfWidthInput_ > 0.0) {
             psfWidth_ = psfWidthInput_;
@@ -575,17 +595,6 @@ private:
         if (psfWidth_ < 1.0) psfWidth_ = 1.0;
 
         setInitScaleXfrs();
-        setInitScaleMasks();
-
-        if (noClean_) return;
-
-        if (options_.asp_scale_significance || options_.asp_residual_components)
-            estimateScaleNoise();
-
-        // getActiveSetAspen() once to seed the first optimum, then defineAspScales.
-        std::vector<double> scaleSizes = getActiveSetAspen();
-        scaleSizes.push_back(0.0);
-        defineAspScales(scaleSizes);
     }
 
     // Robust (1.4826 MAD) noise of the residual (scale 0) and of the
@@ -903,6 +912,8 @@ private:
     void setInitScaleXfrs() {
         nInitScales_ = 5;
         setInitScales();  // may reset nInitScales_
+        ownedX_.resize(nInitScales_);
+        ownedY_.resize(nInitScales_);
         initScaleXfrX_.assign(nInitScales_, {});
         initScaleXfrY_.assign(nInitScales_, {});
         auto wrapped_profile = [](int n, double sigma) {
@@ -917,10 +928,12 @@ private:
         };
         for (int s = 1; s < nInitScales_; ++s) {
             const double size = initScaleSizes_[s];
-            initScaleXfrX_[s] = astroviper::fft::rfft1d_half(wrapped_profile(nx_, size), 1);
-            initScaleXfrY_[s] = astroviper::fft::fft1d_forward(wrapped_profile(ny_, size), 1);
+            ownedX_[s] = astroviper::fft::rfft1d_half(wrapped_profile(nx_, size), 1);
+            ownedY_[s] = astroviper::fft::fft1d_forward(wrapped_profile(ny_, size), 1);
             const double norm = 1.0 / (kSqrtTwoPi * size);
-            for (cd& v : initScaleXfrY_[s]) v *= norm;
+            for (cd& v : ownedY_[s]) v *= norm;
+            initScaleXfrX_[s] = ownedX_[s];
+            initScaleXfrY_[s] = ownedY_[s];
         }
     }
 
@@ -930,8 +943,8 @@ private:
         const int hx = nx_ / 2 + 1;
         std::vector<cd>& prod = work_.specA;
         prod.resize(spec.size());
-        const std::vector<cd>& X = initScaleXfrX_[s];
-        const std::vector<cd>& Y = initScaleXfrY_[s];
+        const auto& X = initScaleXfrX_[s];
+        const auto& Y = initScaleXfrY_[s];
         for (int ky = 0; ky < ny_; ++ky) {
             const cd yk = Y[static_cast<std::size_t>(ky)];
             const std::size_t base = static_cast<std::size_t>(ky) * hx;
@@ -1737,13 +1750,16 @@ void aspclean_cube(T* residual, T* model, const T* psf, const T* mask, int nt,
             const T* maskp = mask ? mask + img_off : nullptr;
             // Iteration control is independent per plane: each (t, f, p)
             // plane uses its own threshold and iteration limit.
+            auto plane_options = options;
+            if (options.scale_setup)
+                plane_options.scale_setup += (tt * nf + nn) * np_psf + pidx;
             results[p] = clean_plane<T>(residual + img_off, model + img_off,
                                            psf + psf_off, maskp, nx, ny, gain,
                                            astroviper::scalar_load(threshold_per_cycle, p), astroviper::scalar_load(max_iter_per_cycle_updated, p),
                                            asp_fused_threshold, asp_psf_width, asp_largest_scale,
                                            asp_stop_point_mode, asp_scale_normalization_method,
                                            asp_stop_after_hogbom_run, false, divergence,
-                                           fft_threads, options);
+                                           fft_threads, plane_options);
         }
         active.fetch_sub(1, std::memory_order_relaxed);
     };

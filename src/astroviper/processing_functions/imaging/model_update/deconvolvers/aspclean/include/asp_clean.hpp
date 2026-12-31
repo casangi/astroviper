@@ -49,7 +49,11 @@
 // scale collapses to zero. See the .cpp for the per-step correspondence with
 // the CASA source.
 
+#include <algorithm>
+#include <complex>
+#include <span>
 #include <cstddef>
+#include <mutex>
 #include <vector>
 
 #include "../../include/plane_stop_test.hpp"
@@ -164,6 +168,52 @@ struct AspResult {
 //     mask pixels where it has this share; a fit that falls short of it is
 //     cut back to the widest Gaussian that has it, or to a point, with its
 //     amplitude fitted again. With 0 only the centre must be on the mask.
+// One lazy entry per immutable cube PSF plane, shared by broadcast polarizations.
+// Never retain the padded PSF transform, masks, residuals, or Cleaner workspace.
+struct ScaleSetup {
+    using Complex = std::complex<double>;
+    using Views = std::vector<std::span<const Complex>>;
+    std::once_flag initialized;  // synchronizes broadcast polarizations in this call
+    double *width, *sizes;
+    int* count;
+    Complex *x, *y;
+    size_t hx, ny;
+    // Completed planes can arrive from distributed transport in read-only
+    // buffers. Only missing planes receive writable pointers from the binding.
+    int ready_count = 0;
+    double ready_width;
+    const double* ready_sizes;
+    const Complex *ready_x, *ready_y;
+
+    template<class Build>
+    void initialize(double& effective_width, int& n, std::vector<double>& scales,
+                    Views& xs, Views& ys, Build build) {
+        if (!ready_count) std::call_once(initialized, [&] {
+            if (*count) return;  // the dataset already holds this plane's basis
+            build();
+            *width = effective_width;
+            std::copy(scales.begin(), scales.end(), sizes);
+            for (int s = 1; s < n; ++s) {
+                std::copy(xs[s].begin(), xs[s].end(), x + (s - 1) * hx);
+                std::copy(ys[s].begin(), ys[s].end(), y + (s - 1) * ny);
+            }
+            *count = n;  // publish only after both spectra are complete
+        });
+        effective_width = ready_count ? ready_width : *width;
+        n = ready_count ? ready_count : *count;
+        const auto* source_sizes = ready_count ? ready_sizes : sizes;
+        const auto* source_x = ready_count ? ready_x : x;
+        const auto* source_y = ready_count ? ready_y : y;
+        scales.assign(source_sizes, source_sizes + n);
+        xs.resize(n);
+        ys.resize(n);
+        for (int s = 1; s < n; ++s) {
+            xs[s] = {source_x + (s - 1) * hx, hx};
+            ys[s] = {source_y + (s - 1) * ny, ny};
+        }
+    }
+};
+
 struct AspOptions {
     bool asp_scale_significance = false;
     double asp_significance = 0.0;
@@ -182,6 +232,8 @@ struct AspOptions {
     double asp_no_change_tolerance = 0.0;
     bool record_iteration_history = false;
     double asp_min_mask_coverage = 0.995;
+    // Per-call views, not an owner: a plane cleaner borrows its dataset buffers.
+    ScaleSetup* scale_setup = nullptr;
 };
 
 // Estimate the PSF Gaussian width (mean FWHM in pixels) that seeds the Asp

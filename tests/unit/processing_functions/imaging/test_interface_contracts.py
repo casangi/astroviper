@@ -398,6 +398,7 @@ NOT_FORWARDED = {
     "cube_single_field": {
         "imaging_setup": {"cycle_control_params": "read"},
         "residual_update": {
+            "observed_grid_cache": "read",
             "model_exists": "read",
             "processing_set_data_group_name": "as ms_data_group_in_name",
             "single_precision_image": "read",
@@ -719,7 +720,11 @@ def _cube_residual_update(stages):
         assert timing_df.T_fft_degrid[0] == 0.1 and timing_df.T_degrid[0] == 0.3
         assert timing_df.T_transform_pol[0] >= 0.2 and len(timing_df) == 1
 
-    overrides = {"img_xds": img_xds, "image_params": {"fft_padding": 1.3}}
+    overrides = {
+        "img_xds": img_xds,
+        "image_params": {"fft_padding": 1.3},
+        "observed_grid_cache": None,
+    }
     return Case(check, overrides, {"image_params": ("fft_padding",)})
 
 

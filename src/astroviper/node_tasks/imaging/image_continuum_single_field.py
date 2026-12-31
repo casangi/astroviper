@@ -3350,6 +3350,8 @@ def continuum_cycle_append_node(
 
     Restoration-only products and unchanged static state return only in cycle
     one. Later cycle graphs receive only the static quantities used by imaging.
+    If ASP or MT-MFS rebuilds its basis in a later cycle, the append returns just those
+    setup variables for the driver to pass to the next append.
     Finalization/restoration runs once after refreshed-residual stopping.
 
     The accumulated image-domain model and the optional Fourier-domain MFS model
@@ -3403,6 +3405,7 @@ def continuum_cycle_append_node(
 
     import time
 
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
     from astroviper.utils.io.continuum_cache import single_leaf_cache_mapping
 
     input_data = _unwrap_continuum_reduce_result(
@@ -3431,8 +3434,6 @@ def continuum_cycle_append_node(
     restoration_xds = None
     if is_first_cycle:
         try:
-            from astroviper.processing_functions.imaging.imager_registry import IMAGERS
-
             imager = IMAGERS[_continuum_imager_name(input_params)]
         except ValueError:
             # _prepare_continuum_image refuses a name that is no continuum imager.
@@ -3458,8 +3459,6 @@ def continuum_cycle_append_node(
     T_auto_mask = 0.0
     if input_params.get("auto_mask_params") is not None:
         import numpy as np
-
-        from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
         imager = IMAGERS[_continuum_imager_name(input_params)]
         start = time.time()
@@ -3528,11 +3527,33 @@ def continuum_cycle_append_node(
         T_cycle_acceleration = time.time() - start
 
     # Run the model update.
+    algorithm = input_params.get("deconvolver")
+    setup = None
+    if algorithm in ("asp", "mtmfs") and input_params.get(
+        f"persist_{algorithm}_setup", True
+    ):
+        from astroviper.processing_functions.imaging.imager_continuum_base import (
+            deconvolver_setup,
+            rebuilt_setup,
+        )
+
+        setup, previous = deconvolver_setup(static_xds, algorithm)
     return_dict = model_update_continuum_single_field(
         input_data,
         model_update_input_params,
+        **({"static_xds": setup} if setup is not None else {}),
         input_checked=True,
     )
+
+    # A worker cannot mutate the driver's state. Return a small replacement
+    # only when the model update actually built a basis (not on a stop or hit).
+    if setup is not None:
+        replacement = rebuilt_setup(setup, previous, algorithm)
+        if replacement is not None:
+            if is_first_cycle:
+                static_xds = static_xds.assign(replacement.data_vars)
+            else:
+                return_dict[f"{algorithm}_setup_update"] = replacement
 
     # The model, or with cycle acceleration the step to add to the previous one.
     model_update_xds = return_dict["image"]
@@ -3780,6 +3801,7 @@ def model_update_continuum_single_field(
     input_data,
     input_params,
     *,
+    static_xds=None,
     input_checked: bool = False,
 ):
     """Stop test and model update of one imaging cycle, in memory.
@@ -4139,6 +4161,7 @@ def model_update_continuum_single_field(
         img_xds,
         deconvolver,
         deconvolve_params,
+        **({"static_xds": static_xds} if static_xds is not None else {}),
         processing_function_threads=processing_function_threads,
         image_data_group_in_name=image_data_group_in_name,
         image_data_group_out_name=image_data_group_out_name,

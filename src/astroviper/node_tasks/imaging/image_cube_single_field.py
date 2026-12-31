@@ -239,6 +239,29 @@ def whole_processing_set_channel(ps_xdt):
     return selected
 
 
+def _owned_cube_channels(ps_xdt, frequency_maps, n_channels, data_group):
+    """Partition the observed buffer so a finished first pass really releases it.
+
+    Basic slices normally share the loaded chunk. Only separate the correlated
+    data, not the UVW, flags or weights. If a missing image channel uses the
+    whole-chunk fallback its first pass still needs the original observations.
+    """
+    channels = {}
+    for channel in range(n_channels):
+        selected = select_processing_set_channel(ps_xdt, frequency_maps, channel)
+        whole = selected is None
+        channels[channel] = (
+            whole_processing_set_channel(ps_xdt) if whole else selected,
+            whole,
+        )
+    for selected, whole in channels.values():
+        for name, ms in selected.items():
+            if not whole and ms.sizes["frequency"] != ps_xdt[name].sizes["frequency"]:
+                observed = ms.attrs["data_groups"][data_group]["correlated_data"]
+                ms[observed] = ms[observed].copy(deep=True)
+    return channels
+
+
 def select_image_channel(img_xds, chan_index):
     """One-channel slice of the empty chunk image with its own ``attrs`` copy.
 
@@ -781,6 +804,7 @@ def image_cube_single_field(
     find_continuum_first_round_params=None,
     *,
     image_frequency_attrs,
+    visibility_memory_mode="recompute",
     kernels: str | dict | None = None,
     input_checked: bool = False,
     gridder="anti_alias",
@@ -1323,6 +1347,16 @@ def image_cube_single_field(
         - ``fast_noise`` (``True``) [``fastnoise``] : Measure the noise on every
           pixel inside ``primary_beam_limit``. ``False`` measures it outside the
           mask or, without a mask, on the pixels Chauvenet's criterion leaves.
+    visibility_memory_mode : {"recompute", "in_memory"}, optional
+        By default the task retains the observed samples and grids observed minus
+        predicted visibilities each cycle. With ``in_memory``, it releases its observed
+        samples after first gridding and subtracts the predicted UV grid from the
+        cached observed grid before normalization. Both use the selected grid
+        precision; subtracting after gridding changes floating-point roundoff.
+        Requires a UV gridder. The cache can exceed the sample size for sparse
+        data or large images. Tasks covering several channels may briefly hold
+        both the loaded samples and separate channel buffers. Dirty-only runs
+        need no cache.
     memory_mode : str, optional
         Only ``"in_memory"`` is implemented.  Default ``"in_memory"``.
     io_engine : {"chunk", "xradio"}, optional
@@ -1662,6 +1696,14 @@ def image_cube_single_field(
         if not (no_model_update and key == "sky_model")
     )
     frequency_maps = visibility_to_image_frequency_maps(ps_xdt, img_xds)
+    owned = None
+    if visibility_memory_mode == "in_memory" and not no_model_update:
+        owned = _owned_cube_channels(
+            ps_xdt, frequency_maps, n_chan, processing_set_data_group_name
+        )
+        if input_data is None:
+            release_data_tree(ps_xdt)
+        ps_xdt = input_data = None
     # The samples beyond the uv grid are counted (and, for a report, shared
     # out over all the samples) as each channel is imaged; nothing changes.
     try:
@@ -1711,9 +1753,12 @@ def image_cube_single_field(
     T_write = 0.0
     for chan_index in range(n_chan):
         start = time.time()
-        ps_chan = select_processing_set_channel(ps_xdt, frequency_maps, chan_index)
-        use_whole_chunk = ps_chan is None
-        if use_whole_chunk:
+        if owned is not None:
+            ps_chan, use_whole_chunk = owned.pop(chan_index)
+        else:
+            ps_chan = select_processing_set_channel(ps_xdt, frequency_maps, chan_index)
+            use_whole_chunk = ps_chan is None
+        if ps_chan is None:
             # No visibility channel maps onto this image channel: hand over
             # views of the whole chunk (see whole_processing_set_channel for
             # what the science function grids onto it).
@@ -1764,6 +1809,7 @@ def image_cube_single_field(
             input_checked=input_checked or chan_index > 0,
             gridder=gridder,
             defer_beam_fallback=True,
+            visibility_memory_mode=visibility_memory_mode,
         )
 
         start = time.time()

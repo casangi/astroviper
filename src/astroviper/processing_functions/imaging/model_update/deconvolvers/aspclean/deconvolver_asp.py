@@ -11,6 +11,7 @@ class DeconvolverAsp(DeconvolverPixels):
     name = "asp"
     imaging_kinds = ("cube", "continuum")
     label = "Asp"
+    uses_cube_static_setup = True
     own_controls = (
         "asp_stop_after_hogbom_run",
         "asp_residual_components",
@@ -44,6 +45,7 @@ class DeconvolverAsp(DeconvolverPixels):
         processing_function_threads=1,
         mask_cube=None,
         *,
+        static_xds=None,
         kernels: str | dict | None = None,
         input_checked=False,
     ):
@@ -57,6 +59,7 @@ class DeconvolverAsp(DeconvolverPixels):
             deconvolve_params=deconvolve_params,
             processing_function_threads=processing_function_threads,
             mask_cube=mask_cube,
+            **({"static_xds": static_xds} if static_xds is not None else {}),
             kernels=kernels,
             input_checked=input_checked,
         )

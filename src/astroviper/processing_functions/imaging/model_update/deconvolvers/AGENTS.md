@@ -32,6 +32,22 @@ terms of one image are solved together. All results have the same form.
 
 ## Asp
 
+- Cube model updates receive a task-local `static_xds`, separate from imaging
+  controls and from the image that is written. `ASP_PSF_WIDTH`, `ASP_SCALE_COUNT`
+  and `ASP_SCALE_SIZE` describe the basis per PSF plane. `ASP_SCALE_SPECTRUM_X`
+  and `ASP_SCALE_SPECTRUM_Y` hold its separable spectra for nonzero scales.
+  Polarizations with the same PSF share the basis. The delta needs no FFT.
+- MFS and MVC append nodes carry the same basis in the continuum `static_xds`.
+  Its singleton `asp_frequency` represents the effective Taylor-zero PSF, not
+  the individual visibility channels. Later appends return only a rebuilt
+  basis to the driver; cache hits borrow the spectra read-only. The next
+  append can therefore run on a different worker.
+- Pass `None` to recompute without retaining anything, or an empty dataset to
+  build and reuse the basis. If flagging changes the PSF, invalidate before
+  the next update (e.g. `del static_xds["ASP_PSF_WIDTH"]`); deleting any
+  basis variable rebuilds the group without dropping unrelated variables.
+  A changed layout, backend or scale control also invalidates the group.
+  Masks, padded PSF spectra and residual-dependent products stay per-update.
 - Each component is a Gaussian. Its amplitude, scale and position are fitted
   with L-BFGS (`include/asp_lbfgs.hpp`, exposed as `aspclean.lbfgs_minimize`).
 - Convolutions are linear. A component near an edge has no response at the
@@ -47,6 +63,18 @@ terms of one image are solved together. All results have the same form.
   `AspMatrixCleaner` and why.
 
 ## MT-MFS
+
+- MFS and MVC keep the per-scale Taylor Hessians, inverses and condition
+  numbers per time/polarization in the append's `static_xds`. The cropped
+  PSF responses have one patch per Taylor order `t+q` and unordered spatial
+  scale pair: different Taylor pairs of the same order share an inverse FFT. They
+  are kept only up to 4 MiB across all planes; above that, reuse only the
+  matrices. Full-image spectra, masks, residuals and search state stay local
+  to a single update.
+- Pass an empty dataset to build, or `None` to recompute without persistence.
+  Removing any retained variable or changing the validated PSF/scale key
+  invalidates the group. Only rebuilt variables travel back to the driver.
+  MT-MFS is a continuum deconvolver; the cube does not use this setup.
 
 - The spatial planes of the residual must be contiguous. The stride between
   Taylor terms can be larger than one plane, so that one polarization can be a

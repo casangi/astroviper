@@ -41,6 +41,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <span>
 
 #include "cuda_driver.hpp"
 
@@ -236,8 +237,8 @@ struct MaskInputs {
     const double* scaleSum = nullptr;
     const double* least = nullptr;
     const int* border = nullptr;
-    const std::vector<std::complex<double>>* X = nullptr;
-    const std::vector<std::complex<double>>* Y = nullptr;
+    const std::span<const std::complex<double>>* X = nullptr;
+    const std::span<const std::complex<double>>* Y = nullptr;
 };
 // Whether masks_pass runs on the slot for planes of nx x ny pixels with `scales` initial scales and the mask's rows
 // [blc1, trc1] (rows of them): the grid, the kernels and the buffers (the cleaner asks before it makes any Mat).
@@ -264,8 +265,8 @@ bool psf_upload(const ExecSlot& slot, int padNx, int padNy, const void* host);
 struct ScaleRows {
     int nx = 0, ny = 0, scales = 0;  // scales: the initial scales, scale 0 among them (2 to kMaxScales)
     int elemBytes = 8;               // the residual's values: 4 (float32) or 8 (float64)
-    const std::vector<std::complex<double>>* X = nullptr;  // per scale s (index s; 0 unused): nx/2 + 1
-    const std::vector<std::complex<double>>* Y = nullptr;  // per scale s: ny, with the norm
+    const std::span<const std::complex<double>>* X = nullptr;  // per scale s (index s; 0 unused): nx/2 + 1
+    const std::span<const std::complex<double>>* Y = nullptr;  // per scale s: ny, with the norm
     const int* rb = nullptr;  // per scale s: the first row and one past the last row (rb[s] = re[s]: none)
     const int* re = nullptr;
     // the residual's generation (its device copy's stamp, R7): a pass on the scales of the same generation takes
