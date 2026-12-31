@@ -876,11 +876,15 @@ def degrid_dead_pol():
     return call
 
 
-def grid_dead_term():
-    # polarization 1 adds nothing (vis 0) at a weight whose term weight * norm overflows
+def grid_zero_and_invalid():
+    # Both sets leave the grid untouched. Only the valid zeros contribute weight.
+    # For the NaNs, even evaluating the unused weight * norm would trap.
     call = case.call(GRID)
     call.values["vis_data"][..., 1] = 0.0
-    call.values["weight"][..., 1] = 1.7e308
+    call.values["weight"][..., 1] = 1.0
+    call.values["vis_data"][:, ::2, :, 1] = complex(np.nan, 0.0)
+    call.values["weight"][:, ::2, :, 1] = 1.7e308
+    call.values["normalization"][..., 1] = 0.0
     return call
 
 
@@ -892,7 +896,7 @@ for entry in gc.ENTRIES:
         args, kwargs, before = call.args, call.kwargs, snapshot(call)
         path, stats = unmasked(bit, ext._grid_blocked, entry, *args, **kwargs)
         out["masks"][f"{entry} {bit:#x}"] = [path, stats["reason"], snapshot(call) == before]
-for build, bit in ((uv_snan_imag, INVALID), (degrid_dead_pol, INVALID), (grid_dead_term, OVERFLOW)):
+for build, bit in ((uv_snan_imag, INVALID), (degrid_dead_pol, INVALID), (grid_zero_and_invalid, OVERFLOW)):
     call = build()
     entry = call.entry
     before = snapshot(call)
@@ -902,6 +906,10 @@ for build, bit in ((uv_snan_imag, INVALID), (degrid_dead_pol, INVALID), (grid_de
     oracle = build()
     unmasked(bit, getattr(reference, entry), *oracle.args, **oracle.kwargs)
     masked = build()
+    if build is grid_zero_and_invalid:
+        norm = call.values["normalization"][..., 1]
+        assert np.isfinite(norm).all() and (norm > 0).any()
+        assert gc.same_bits(call.values["grid"][:, :, 1], masked.values["grid"][:, :, 1])
     with np.errstate(all="ignore"):
         path, _ = ext._grid_blocked(entry, *masked.args, **masked.kwargs)
         declined_same = all(
@@ -928,8 +936,9 @@ def test_floating_point_traps_decline(run_python):
     in which the fast path would run an operation that the reference never
     runs, and that traps once its exception is unmasked (uv sampling over
     signalling-NaN imaginary parts, invalid; a degrid polarization skipped
-    over a plane of signalling NaNs, invalid; a gridder polarization of zero
-    visibilities whose normalization term would overflow, overflow): with the
+    over a plane of signalling NaNs, invalid; a gridder polarization with
+    unit-weight zero residuals and NaNs whose unused normalization terms
+    would overflow): with the
     exception unmasked each declines, and the selected wrapper then runs the
     reference, which completes with its own bits; with every exception masked
     each runs fast with the reference's bits."""
@@ -941,7 +950,7 @@ def test_floating_point_traps_decline(run_python):
         assert row == ["declined", TRAPS, True], key
     assert result["scenarios"] == {
         name: ["declined", True, True, "fast", True]
-        for name in ("uv_snan_imag", "degrid_dead_pol", "grid_dead_term")
+        for name in ("uv_snan_imag", "degrid_dead_pol", "grid_zero_and_invalid")
     }
 
 
