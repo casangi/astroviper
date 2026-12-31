@@ -323,6 +323,9 @@ def test_the_mosaic_imager(device, basis, declination, jones_matrices, limit, tm
     if jones_matrices:
         entries = ENTRIES["aw_image"]
         options = {
+            # Listed sources are predicted by direct sums. Keep the five
+            # sources on pixels so that the faintest exercises the degridder.
+            "cycle_controls": {"max_point_sources": 0},
             "gridding_kernel_params": {"mueller_selection": list(range(16))},
             "visibility_prediction_params": {
                 "n_dft_pixels": 4,

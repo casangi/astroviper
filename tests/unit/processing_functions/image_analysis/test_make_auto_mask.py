@@ -888,6 +888,12 @@ def test_the_estimate_of_the_memory_is_a_close_upper_limit(
         return peak
 
     peak_of_an_update()  # loads the library
+    if fft_backend == "pyfftw":
+        # Cached plans allocated before tracemalloc starts do not count in the
+        # peak. Start the first mask with an empty cache, as in a new process.
+        from pyfftw.interfaces import cache
+
+        cache.disable()
     estimate = auto_mask_bytes(
         residual.shape,
         dtype,
