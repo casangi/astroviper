@@ -77,9 +77,9 @@ def run_cube(
             },
             imaging_weights_params={"weighting": "natural"},
             cycle_control_params={
-                "max_iter": 1000,
+                "max_iter": options.pop("max_iter", 1000),
                 "max_cycles": 20,
-                "max_iter_per_cycle": 200,
+                "max_iter_per_cycle": options.pop("max_iter_per_cycle", 200),
                 "threshold": options.pop("threshold", 0.0),
                 "gain": 0.1,
                 "psf_sidelobe_factor": 1.0,
@@ -131,6 +131,10 @@ def test_observed_grid_replaces_cube_visibilities(
                 if not model_exists:
                     # Include both a valid zero and a missing value with unflagged weight.
                     values = ms[name].values
+                    if single:
+                        # Constant RR and LL give an on-pixel Stokes I point
+                        # source at phase centre, with no competing CLEAN peak.
+                        values.fill(1.0)
                     values[0, 0, 0, 0] = 0
                     values[0, 1, 0, 0] = np.nan
                     while isinstance(values.base, np.ndarray):
@@ -153,6 +157,14 @@ def test_observed_grid_replaces_cube_visibilities(
         n_mapping_parallelism={"frequency": 1},
     )
     args = ("hogbom", point_source_mask[1])
+    if single:
+        centre = np.asarray(IMAGE_SIZE) // 2
+        mask = np.zeros(IMAGE_SIZE, dtype=bool)
+        mask[tuple(slice(i - 8, i + 9) for i in centre)] = True
+        mask_file = tmp_path / "centre_mask.npy"
+        np.save(mask_file, mask)
+        args = ("hogbom", str(mask_file))
+        options.update(max_iter=12, max_iter_per_cycle=4)
     ref, history = run_cube(simulated, tmp_path / "recompute", *args, **options)
     actual, cached = run_cube(
         simulated,
@@ -162,6 +174,12 @@ def test_observed_grid_replaces_cube_visibilities(
         **options,
     )
     assert cached_passes.count(False) == 2 and cached_passes.count(True) >= 2
+    if single:
+        assert cached_passes.count(True) >= 6  # Three model predictions per channel.
+        for plane in actual.SKY_MODEL.sel(polarization="I").values.reshape(
+            -1, *IMAGE_SIZE
+        ):
+            assert np.unravel_index(np.nanargmax(plane), plane.shape) == tuple(centre)
     assert set(actual.data_vars) == set(ref.data_vars)
     for name in ref.data_vars:
         np.testing.assert_allclose(
@@ -178,6 +196,72 @@ def test_observed_grid_replaces_cube_visibilities(
         np.testing.assert_array_equal(
             history[key]["iter_done"], cached[key]["iter_done"]
         )
+
+
+def test_single_precision_residual_grid_for_fixed_model(
+    tmp_path, simulated, point_source_mask, monkeypatch
+):
+    """Compare G W (Vobs - Vmodel) to the cached subtraction before the inverse FFT."""
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    cube = IMAGERS["cube_single_field"]
+    gridder = GRIDDERS["anti_alias"]
+    snapshots = {}
+
+    class FixedModelCube(cube):
+        @staticmethod
+        def residual_update(ps, img, params, model_exists, **kwargs):
+            if model_exists:
+                model = img[img.attrs["data_groups"]["model"]["sky"]]
+                model.values.fill(0)
+                # An off-centre component exercises the complex phase of the model grid.
+                model.loc[dict(polarization="I")].values[..., 34, 94] = 0.75
+            return cube.residual_update(ps, img, params, model_exists, **kwargs)
+
+    class CaptureGrid(gridder):
+        @staticmethod
+        def uv_to_image(img, **kwargs):
+            if kwargs["image_data_group_out_modified"].get("sky") == "SKY_RESIDUAL":
+                group = img.attrs["data_groups"][kwargs["image_data_group_in_name"]]
+                frequency = img.frequency.item()
+                snapshots.setdefault(frequency, []).append(
+                    (
+                        img[group["visibility"]].values.copy(),
+                        img[group["visibility_normalization"]].values.copy(),
+                    )
+                )
+            return gridder.uv_to_image(img, **kwargs)
+
+    monkeypatch.setitem(IMAGERS, "cube_single_field", FixedModelCube)
+    monkeypatch.setitem(GRIDDERS, "anti_alias", CaptureGrid)
+    runs = {}
+    for mode in ("recompute", "in_memory"):
+        snapshots = {}
+        run_cube(
+            simulated,
+            tmp_path / mode,
+            "hogbom",
+            point_source_mask[1],
+            single_precision_image=True,
+            max_iter=1,
+            visibility_memory_mode=mode,
+        )
+        runs[mode] = snapshots
+
+    direct, cached = runs["recompute"], runs["in_memory"]
+    assert direct.keys() == cached.keys() and len(direct) == 2
+    for frequency, ((dirty, _), (reference, norm)) in direct.items():
+        (cached_dirty, _), (result, cached_norm) = cached[frequency]
+        np.testing.assert_array_equal(cached_dirty, dirty)
+        # Express grid errors relative to each correlation plane's observed peak.
+        peak = np.max(np.abs(dirty), axis=(-2, -1), keepdims=True)
+        assert np.all(peak > 0)
+        assert not np.allclose(reference, dirty)
+        np.testing.assert_array_equal(cached_norm, norm)
+        np.testing.assert_allclose(result / peak, reference / peak, rtol=0, atol=3e-5)
 
 
 @pytest.mark.parametrize("deconvolver", ["hogbom", "asp"])
