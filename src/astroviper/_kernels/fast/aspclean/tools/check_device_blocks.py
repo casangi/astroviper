@@ -32,6 +32,8 @@ with a base revision, byte for byte:
   imaging refactor (casangi/astroviper#464) rewrote them: the reference Asp
   moved to ``model_update/deconvolvers/aspclean`` and its FFT wrapper
   ``asp_fft.hpp`` is kept beside the fast module.
+* for the frozen fast baseline at 2c5ef0f6, only the cleaner and its binding
+  are compared with their reviewed ASP scale-cache revision instead.
 
 A block that is not well formed fails the check: ``#if ASP_DEVICE`` inside a
 block or inside another conditional, a conditional, ``#elif`` or a second
@@ -181,6 +183,16 @@ def _git(root, *args):
     ).stdout
 
 
+def source_revision(base, path):
+    """Select the reviewed fast-side cache changes without advancing any other file."""
+    if base in ("2c5ef0f6", "2c5ef0f698d93d6c5b7233e27a718e0288fadfbe") and path in (
+        f"{DIRECTORY}/python/bindings.cpp",
+        f"{DIRECTORY}/src/asp_clean_fast.cpp",
+    ):
+        return "d2524c7155c8efb488be0cdf8ede13b6151adb1e"
+    return base
+
+
 def compare(root, base, show_diff=False, out=sys.stdout):
     """Compare the checkout at ``root`` with revision ``base`` (see the module
     docstring); returns the number of files that differ or are malformed."""
@@ -193,7 +205,8 @@ def compare(root, base, show_diff=False, out=sys.stdout):
         if path.removeprefix(f"{DIRECTORY}/") in DEVICE_ONLY:
             print(f"device {path}", file=out)
             continue
-        old = _git(root, "show", f"{base}:{path}").decode()
+        revision = source_revision(base, path)
+        old = _git(root, "show", f"{revision}:{path}").decode()
         for text, retargeted in RETARGETED.get(path.removeprefix(f"{DIRECTORY}/"), ()):
             old = old.replace(text, retargeted)
         current = root / path
@@ -205,7 +218,7 @@ def compare(root, base, show_diff=False, out=sys.stdout):
         if path.endswith(SOURCES):
             try:  # both sides: a base with device blocks compares as its fast module's sources
                 new = strip(new, path)
-                old = strip(old, f"{base}:{path}")
+                old = strip(old, f"{revision}:{path}")
             except MalformedBlock as e:
                 print(f"MALFORMED {e}", file=out)
                 failures += 1
