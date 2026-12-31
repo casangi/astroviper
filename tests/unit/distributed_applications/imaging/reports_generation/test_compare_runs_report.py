@@ -312,6 +312,48 @@ def test_runs_against_the_first_one(tmp_path, report_figures, drawn):
 
 
 @pytest.mark.parametrize("with_true_sky", [True, False])
+def test_figure_channel_outside_the_summary_sample(
+    tmp_path, report_figures, with_true_sky, monkeypatch
+):
+    """The figures and their numbers follow the weaker channel, the summary the stronger one."""
+    from astroviper.distributed_applications.imaging.image_cube_single_field import (
+        compare_runs,
+    )
+
+    monkeypatch.setattr(known_sky_report, "MAX_COMPARED_CHANNELS", 1)
+    path = str(tmp_path / "compared.html")
+    runs = [
+        _return_dict(tmp_path, "first"),
+        _return_dict(tmp_path, "second", ERROR, spectrum_of_error=(0.4, 1.0)),
+    ]
+    sky = _known_sky(tmp_path) if with_true_sky else None
+    compare_runs(runs, ["First", "Second"], sky, path=path, figure_channel=0)
+    name = "runs" if with_true_sky else "differences"
+    assert report_figures[name][1].startswith("Channel 0 (of 0 to 1), 3 GHz.")
+    key = ("largest error (%)" if with_true_sky else "largest difference (%)", "Second")
+    summary, shown = html_tables(path)[:2]
+    assert _errors(summary)[key][0] == pytest.approx(3.0, abs=0.1)
+    assert _errors(shown)[key][0] == pytest.approx(1.5, abs=0.1)
+    values = {}
+    for table in _values_of_the_runs(path):
+        values.update(table)
+    assert "3 GHz" in values["Channel of these numbers"]["all"]
+
+
+def test_figure_channel_needs_data_in_every_run(tmp_path):
+    """An invalid choice leaves a previous report untouched."""
+    path = tmp_path / "compared.html"
+    path.write_text("Previous report")
+    runs = [_return_dict(tmp_path, "a"), _return_dict(tmp_path, "b", empty=[1])]
+    for channel in (1, 2, -1, True, 0.5):
+        with pytest.raises(ValueError, match=rf"figure_channel={channel} .*\[0\]"):
+            compare_runs_report(
+                runs, ["A", "B"], path=str(path), figure_channel=channel
+            )
+        assert path.read_text() == "Previous report"
+
+
+@pytest.mark.parametrize("with_true_sky", [True, False])
 def test_a_channel_without_data_in_one_run(tmp_path, report_figures, with_true_sky):
     """All runs are compared in the channels that have data in each of them, here not in that
     with the most flux."""

@@ -1402,6 +1402,10 @@ def make_report(
 ) -> str | None:
     """Make the report of an ``image_cube_mosaic`` run from its return dict.
 
+    To choose the channel shown in the figures, use
+    :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.compare_runs`
+    with two or more runs.
+
     As :func:`astroviper.distributed_applications.imaging.image_cube_single_field.make_report`,
     whose Notes tell what a run without ``report`` leaves out.
 

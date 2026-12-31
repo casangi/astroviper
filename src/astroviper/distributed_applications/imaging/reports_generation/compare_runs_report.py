@@ -78,6 +78,7 @@ def compare_runs_report(
     report="html",
     path=None,
     figure_formats=("png",),
+    figure_channel=None,
 ):
     """Make the report that compares several runs that made cubes of the same data.
 
@@ -127,6 +128,11 @@ def compare_runs_report(
         ``<name>_compared.pdf`` next to the image store of the first run.
     figure_formats : sequence of {"png", "pdf"}, optional
         The files that are written of each figure. Default ``("png",)``.
+    figure_channel : int, optional
+        Zero-based image channel for the figures, their tables and the results of each run.
+        It must have data in every run. By default the channel with the most flux in the
+        true sky is shown, or in the model of the first run without a true sky. The summary
+        uses the same channels for every choice of ``figure_channel``.
 
     Returns
     -------
@@ -139,7 +145,7 @@ def compare_runs_report(
         If there are fewer than two runs or not one name for each, if two runs have the same
         name, if the images of the runs do not have the same pixels, channels and Stokes
         planes, if a run did not keep its restored image, if no channel has data in all runs,
-        or if a run cannot be compared.
+        if ``figure_channel`` cannot be shown, or if a run cannot be compared.
     """
     import datetime
     import time
@@ -163,7 +169,20 @@ def compare_runs_report(
     without_data = sorted(
         {k for run in opened for k in run.images.channels_without_data}
     )
-    if len(without_data) == opened[0].images.n_channels:
+    n_channels = opened[0].images.n_channels
+    if figure_channel is not None and (
+        isinstance(figure_channel, bool)
+        or not isinstance(figure_channel, (int, np.integer))
+        or not 0 <= figure_channel < n_channels
+        or figure_channel in without_data
+    ):
+        missing = set(without_data)
+        available = [k for k in range(n_channels) if k not in missing]
+        raise ValueError(
+            f"figure_channel={figure_channel!r} cannot be shown. "
+            f"Channels with data in every run are {available}."
+        )
+    if len(without_data) == n_channels:
         raise ValueError("No channel has data in all runs.")
     title = opened[0].title
     arguments = return_dicts[0]["report_arguments"]
@@ -186,6 +205,13 @@ def compare_runs_report(
     shared = _what_is_shared(
         opened, names, [of_run for of_run, _ in images], without_data
     )
+    # Anchor the summary sample of a large cube to the same channel even
+    # when the figures show a channel outside that sample.
+    reference_channel = None
+    if not is_simulated:
+        reference_channel = images[0][0].channel_with_the_most(
+            opened[0].flux_of_the_channels()
+        )
     layout, runs = None, []
     for number in range(len(names)):
         # A run is released before the next one is read.
@@ -199,6 +225,8 @@ def compare_runs_report(
             shared,
             with_residual,
             fft_options,
+            reference_channel,
+            figure_channel,
         )
         runs.append(run)
     if layout.first is not None:
@@ -709,7 +737,7 @@ class _DifferencesFromARun(_ErrorsOfARun):
     reference : RunImages
         Of the other run.
     channel : int
-        That of the figures: it is compared in any case.
+        The channel of the first run included in every sample for the summary.
     """
 
     def __init__(self, img_xds, reference, channel, **options):
@@ -731,7 +759,7 @@ class _DifferencesFromARun(_ErrorsOfARun):
         return super()._channels_to_compare()
 
     def _flux_of_the_known_sky(self, channels):
-        # Of the channels of a large cube, those of the figures are taken.
+        # Always include the channel with the most model flux in the first run.
         return np.equal(channels, self._channel)
 
     def _note_flux_that_is_not_compared(self):
@@ -898,6 +926,8 @@ def _look_at(
     shared,
     with_residual,
     fft_options,
+    reference_channel,
+    figure_channel,
 ):
     """Read a run and compare it.
 
@@ -918,6 +948,10 @@ def _look_at(
     with_residual : list of int
         The runs that kept their residual.
     fft_options : dict
+    reference_channel : int or None
+        The channel with most model flux in the first run without a true sky.
+    figure_channel : int or None
+        The channel requested for the figures.
 
     Returns
     -------
@@ -937,11 +971,10 @@ def _look_at(
     if known_sky_image is not None:
         comparison = _ErrorsOfARun(images.img_xds, known_sky_image, **options)
     else:
-        first = images
-        channel = images.channel_with_the_most(run.flux_of_the_channels())
-        if layout is not None:
-            first, channel = layout.first, layout.channel
-        comparison = _DifferencesFromARun(images.img_xds, first, channel, **options)
+        first = images if layout is None else layout.first
+        comparison = _DifferencesFromARun(
+            images.img_xds, first, reference_channel, **options
+        )
     if comparison.statistics is None:
         # The first run has no pixel to compare if another one has none.
         blamed = min(shared.pixels.runs_without_pixels, default=number)
@@ -951,8 +984,11 @@ def _look_at(
     if layout is not None:
         planes = comparison.compare(layout.channel)
     elif known_sky_image is not None:
-        layout, planes = _layout_with_the_true_sky(comparison, len(names))
+        layout, planes = _layout_with_the_true_sky(
+            comparison, len(names), figure_channel
+        )
     else:
+        channel = reference_channel if figure_channel is None else figure_channel
         planes = comparison.compare(channel)
         layout = _layout_with_the_first_run(
             images, channel, planes, names, with_residual
@@ -962,8 +998,15 @@ def _look_at(
     of_residual = None
     if images.restored_noise is not None:
         of_residual = images.restored_noise.beam_of_residual(channel)
+    if channel in comparison.statistics["channel"].values:
+        is_bright = comparison.is_bright(channel)
+    else:
+        # A channel outside the sample still needs a brightness test for its figures.
+        is_bright = bool(comparison._bright_in(comparison._numbers(channel, planes)))
     parts = [
-        _part_of_run(number, comparison, images, planes, view, layout, shared)
+        _part_of_run(
+            number, comparison, images, planes, view, layout, shared, is_bright
+        )
         for view in layout.views
     ]
     notes = [
@@ -1022,10 +1065,10 @@ def _name_of(plane):
     return plane if plane == LINEAR_POLARIZATION else plane_name(plane)
 
 
-def _layout_with_the_true_sky(comparison, n_runs):
+def _layout_with_the_true_sky(comparison, n_runs, figure_channel):
     """The :class:`_Layout` of a report with the true sky, from the ``comparison`` of the
     first run, and the comparison of the channel of the figures."""
-    channel = comparison.brightest
+    channel = comparison.brightest if figure_channel is None else figure_channel
     planes, views, compact = known_sky_report.compare_channel(comparison, channel)
     # The other runs have their largest errors at other places. The errors about the
     # brightest source reach far in a run without a correction.
@@ -1205,7 +1248,7 @@ def _errors_over_the_channels(layout, runs, shared):
     ], where or " in all channels" * (comparisons[0].n_channels > 1)
 
 
-def _part_of_run(number, comparison, images, planes, view, layout, shared):
+def _part_of_run(number, comparison, images, planes, view, layout, shared, is_bright):
     """The :class:`_Part` of a view.
 
     Parameters
@@ -1221,6 +1264,8 @@ def _part_of_run(number, comparison, images, planes, view, layout, shared):
     view : View
     layout : _Layout
     shared : _Shared
+    is_bright : bool
+        Whether the reference sky is bright enough in this channel.
     """
     from astroviper.distributed_applications.reports.figure_style import rows_of
 
@@ -1233,7 +1278,6 @@ def _part_of_run(number, comparison, images, planes, view, layout, shared):
         return noise.isel(region) if np.ndim(noise) else noise
 
     numbers = known_sky_error_statistics(part, noise_there, shared.limits)
-    is_bright = comparison.is_bright(channel)
     errors = known_sky_report.largest_errors(numbers, channel, shared.limits, is_bright)
     plates = known_sky_report.plates_of(
         errors, layout.error_name, tells_noise=layout.tells_noise(shared)

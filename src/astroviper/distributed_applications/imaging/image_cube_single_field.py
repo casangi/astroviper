@@ -2534,6 +2534,10 @@ def make_report(
 ) -> str | None:
     """Make the report of an ``image_cube_single_field`` run from its return dict.
 
+    To choose the channel shown in the figures, use
+    :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.compare_runs`
+    with two or more runs.
+
     A run given ``report`` makes its report with this function once its
     output is written, through :func:`astroviper.distributed_applications.reports.report.make_report`,
     which logs a failure and keeps the results. Called after the run, it
@@ -2671,6 +2675,7 @@ def compare_runs(
     report: str = "html",
     path: str | None = None,
     figure_formats: tuple[str, ...] = ("png",),
+    figure_channel: int | None = None,
 ) -> str | None:
     """Compare several runs of the same data, for example with and without a correction.
 
@@ -2712,6 +2717,11 @@ def compare_runs(
         The files that the report writes of each figure into the folder ``figures`` in
         ``<path without its ending>_files``. Default ``("png",)``. For memos
         ``("png", "pdf")``: the text and the lines of a PDF file are vectors.
+    figure_channel : int, optional
+        Zero-based image channel for the figures, their tables and the results of each run.
+        It must have data in every run. By default the channel with the most flux in the
+        true sky is shown, or in the model of the first run without a true sky. The summary
+        uses the same channels for every choice of ``figure_channel``.
 
     Returns
     -------
@@ -2727,7 +2737,8 @@ def compare_runs(
         If there are fewer than two runs, if there is not one name for each run, if two
         runs have the same name, if the images of the runs do not have the same pixels,
         channels and Stokes planes, if a run did not keep its restored image, if no channel
-        has data in all runs, or if a run cannot be compared.
+        has data in all runs, if ``figure_channel`` cannot be shown, or if a run cannot be
+        compared.
 
     See Also
     --------
@@ -2741,9 +2752,7 @@ def compare_runs(
     error. Runs of the same data with the same restoring beam have one noise for this, the
     smallest one of theirs: the errors of a run add to the noise that is measured in its own
     residual. The runs are compared in the same places: in the channels that have data in all
-    of them, in 64 of these if there are more, and at the pixels that each of them has. The
-    figures and the results in the tables are those of one channel: that with the most flux
-    in the true sky, or, without one, in the model of the first run.
+    of them, in 64 of these if there are more, and at the pixels that each of them has.
 
     The images of the runs are read one after the other. The time grows with the number of
     the runs, and hardly the memory. For a channel of 5400 x 5400 pixels with four Stokes
@@ -2767,7 +2776,13 @@ def compare_runs(
     )
 
     return compare_runs_report(
-        return_dicts, names, known_sky_image, report, path, figure_formats
+        return_dicts,
+        names,
+        known_sky_image,
+        report,
+        path,
+        figure_formats,
+        figure_channel,
     )
 
 

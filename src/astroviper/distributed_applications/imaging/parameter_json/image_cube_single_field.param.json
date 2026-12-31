@@ -128,6 +128,7 @@
         "known_sky_image": { "type": ["str"], "nullable": true },
         "report": { "type": ["str"], "allowed": ["html", "pdf", "notebook"] },
         "path": { "type": ["str"], "nullable": true },
+        "figure_channel": { "type": ["int"], "nullable": true },
         "figure_formats": { "type": ["list"], "allowed": ["png", "pdf"] }
     }
 }

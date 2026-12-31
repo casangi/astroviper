@@ -1297,8 +1297,12 @@ class KnownSkyComparison(RunImages):
 
     def _bright_channels(self):
         """Which of the compared channels have a true sky that is brighter than the noise."""
+        return self._bright_in(self.statistics)
+
+    def _bright_in(self, statistics):
+        """Apply the same brightness test to one channel or to the summary sample."""
         of_peak = ["I"] if "I" in self.stokes else self.stokes
-        times_noise = self.statistics["KNOWN_SKY_TIMES_NOISE"].sel(polarization=of_peak)
+        times_noise = statistics["KNOWN_SKY_TIMES_NOISE"].sel(polarization=of_peak)
         # A comparison with NaN, a noise that is not known, is false.
         return ~(times_noise.max("polarization").values < BRIGHT_TIMES_NOISE)
 
@@ -2229,8 +2233,10 @@ def _largest_of_the_planes(planes):
 def _place_of_the_largest_error(comparison, channel):
     """The pixel ``(l, m)`` of the largest error of all planes of a channel, if it is that
     with the largest error of the image and if this is more than noise; else ``None``."""
+    if channel != comparison.worst:
+        return None
     error = comparison._largest_error(channel)
-    if channel != comparison.worst or error.is_noise:
+    if error.is_noise:
         return None
     return comparison._pixel_of(error.place)
 
