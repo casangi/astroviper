@@ -6,7 +6,11 @@ from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 from scipy.integrate import quad
 from scipy.special import j0, jn_zeros
 
-from astroviper.processing_functions.antenna_beams.airy_disk import airy_disk_response
+from astroviper.processing_functions.antenna_beams.airy_disk import (
+    airy_disk_response,
+    casa_airy_beam_image_response,
+    casa_airy_disk_response,
+)
 
 FREQUENCY = 90e9
 DISH_DIAMETER = 10.7
@@ -48,3 +52,16 @@ def test_voltage_is_the_aperture_integral(blockage_diameter):
         rtol=0,
         atol=1e-12,
     )
+
+
+@pytest.mark.parametrize("ipower", [1, 2])
+def test_casa_airy_exact_radius_inside_support(ipower):
+    # At 30 arcsec and 100 GHz the ALMA beam is near half power and its
+    # dimensionless Bessel argument exceeds one.
+    offsets = np.deg2rad(np.array([0.0, 30.0]) / 3600)
+    args = (offsets, 0.0, 100e9, DISH_DIAMETER, 0.75, np.deg2rad(1.784))
+    response = casa_airy_disk_response(*args, ipower=ipower, n_sample=None)
+    expected = casa_airy_beam_image_response(*args, ipower=ipower, n_sample=None)
+    np.testing.assert_allclose(response, expected, rtol=1e-13, equal_nan=False)
+    assert response[0] == 1.0
+    assert response[1] ** (2 / ipower) == pytest.approx(0.49844793, abs=1e-8)
