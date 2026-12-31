@@ -217,8 +217,11 @@ def test_image_cube_single_field_signature_keeps_required_arguments():
     assert parameters["ps_store"].default is inspect.Parameter.empty
     assert parameters["input_checked"].default is False
     assert parameters["input_checked"].kind is inspect.Parameter.KEYWORD_ONLY
-    assert list(parameters)[-3:] == [
+    assert parameters["visibility_memory_mode"].default == "recompute"
+    assert parameters["visibility_memory_mode"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert list(parameters)[-4:] == [
         "parameters_file",
+        "visibility_memory_mode",
         "kernels",
         "input_checked",
     ]

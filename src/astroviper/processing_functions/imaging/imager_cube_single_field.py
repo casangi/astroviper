@@ -128,6 +128,7 @@ class ImagerCubeSingleField(ImagerCube):
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
+        observed_grid_cache=None,
     ):
         """Run one residual update (:meth:`~astroviper.processing_functions.imaging.imager_cube_base.ImagerCube.residual_update`).
 
@@ -213,15 +214,23 @@ class ImagerCubeSingleField(ImagerCube):
                 )
             )
 
-            start = time.time()
-            calculate_residual_visibilities(
-                ps_xdt,
-                ms_data_group_out_residual="residual",
-                ms_data_group_in_model="model",
-                ms_data_group_in_observed=ps_data_group_name,
-            )
-            T_residual_vis = time.time() - start
-            ps_data_group_name = "residual"
+            if observed_grid_cache is None:
+                start = time.time()
+                calculate_residual_visibilities(
+                    ps_xdt,
+                    ms_data_group_out_residual="residual",
+                    ms_data_group_in_model="model",
+                    ms_data_group_in_observed=ps_data_group_name,
+                )
+                T_residual_vis = time.time() - start
+                ps_data_group_name = "residual"
+            else:
+                ps_data_group_name = "model"
+                # The degridder has no observed data to propagate invalid values from.
+                for name, mask in observed_grid_cache["invalid"].items():
+                    ms = ps_xdt[name]
+                    model_name = ms.attrs["data_groups"]["model"]["correlated_data"]
+                    ms[model_name].values[mask] = np.nan
         else:
             # imaging_setup returns the dataset in the Stokes basis; the residual
             # is gridded in the correlation (instrument) basis.
@@ -247,6 +256,29 @@ class ImagerCubeSingleField(ImagerCube):
             gridder=gridder,
             kernels=kernels,
         )
+        if observed_grid_cache is not None:
+            group = img_xds.attrs["data_groups"][image_data_group_out_name]
+            grid = img_xds[group["visibility"]].values
+            norm = img_xds[group["visibility_normalization"]].values
+            if not model_exists:
+                # The inverse transform may consume its input in place.
+                observed_grid_cache.update(
+                    grid=grid.copy(), norm=norm.copy(), invalid={}
+                )
+                for name, ms in ps_xdt.items():
+                    observed = ms.attrs["data_groups"][ps_data_group_name][
+                        "correlated_data"
+                    ]
+                    invalid = np.isnan(ms[observed].values)
+                    if invalid.any():
+                        observed_grid_cache["invalid"][name] = invalid
+                    del ms[observed]
+            else:
+                # G W (Vobs - Vmodel) = G W Vobs - G W Vmodel. The sum
+                # of weights is that of the accepted observations, not a difference.
+                np.subtract(observed_grid_cache["grid"], grid, out=grid)
+                norm[...] = observed_grid_cache["norm"]
+            del grid
         T_grid = time.time() - start
 
         start = time.time()

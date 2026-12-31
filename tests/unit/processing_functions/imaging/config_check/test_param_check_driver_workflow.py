@@ -25,6 +25,8 @@ from tests.unit.distributed_applications.imaging.test_continuum import (
         {"msv2_open_options": {"array_backend": "numpy"}},
         {"msv2_open_options": {"scan_intents": None}},
         {"compressor": object()},
+        {"visibility_memory_mode": "in_place"},
+        {"visibility_memory_mode": "in_memory", "gridder": "direct_fourier_transform"},
     ],
 )
 def test_workflow_schema_rejected(options):

@@ -50,7 +50,9 @@ def point_source_mask(tmp_path_factory):
     return mask, str(mask_file)
 
 
-def run_cube(simulated, directory, deconvolver, clean_mask):
+def run_cube(
+    simulated, directory, deconvolver, clean_mask, *, with_history=False, **options
+):
     """Image a copy of the simulated processing set as a cube."""
     source_store, _ = simulated
     ps_store = str(directory / "input.ps.zarr")
@@ -59,7 +61,7 @@ def run_cube(simulated, directory, deconvolver, clean_mask):
     fields = processing_set.xr_ps.get_combined_field_and_source_xds()
     image_store = str(directory / "cube.img.zarr")
     with dask.config.set(scheduler="synchronous"):
-        image_cube_single_field(
+        result = image_cube_single_field(
             ps_store=ps_store,
             image_store=image_store,
             image_params={
@@ -78,7 +80,7 @@ def run_cube(simulated, directory, deconvolver, clean_mask):
                 "max_iter": 1000,
                 "max_cycles": 20,
                 "max_iter_per_cycle": 200,
-                "threshold": 0.0,
+                "threshold": options.pop("threshold", 0.0),
                 "gain": 0.1,
                 "psf_sidelobe_factor": 1.0,
                 "min_psf_fraction": 0.05,
@@ -95,12 +97,87 @@ def run_cube(simulated, directory, deconvolver, clean_mask):
                 "primary_beam",
                 "mask",
             ],
-            single_precision_image=False,
-            n_mapping_parallelism={"frequency": 2},
+            single_precision_image=options.pop("single_precision_image", False),
+            n_mapping_parallelism=options.pop(
+                "n_mapping_parallelism", {"frequency": 2}
+            ),
             overwrite=True,
+            **options,
         )
     with xr.open_zarr(image_store) as stored:
-        return stored.load()
+        image = stored.load()
+    return (image, result["deconvolution"]) if with_history else image
+
+
+@pytest.mark.parametrize("single", [False, True], ids=["double", "single"])
+def test_observed_grid_replaces_cube_visibilities(
+    tmp_path, simulated, point_source_mask, monkeypatch, single
+):
+    """Two channels in one task: release observed samples, retain flags, and recover the same CLEAN solution."""
+    import weakref
+
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    base = IMAGERS["cube_single_field"]
+    cached_passes = []
+
+    class CheckedCube(base):
+        @staticmethod
+        def residual_update(ps, img, params, model_exists, **kwargs):
+            cache = kwargs.get("observed_grid_cache")
+            buffers = []
+            for ms in ps.values():
+                name = ms.attrs["data_groups"]["base"]["correlated_data"]
+                if not model_exists:
+                    # Include both a valid zero and a missing value with unflagged weight.
+                    values = ms[name].values
+                    values[0, 0, 0, 0] = 0
+                    values[0, 1, 0, 0] = np.nan
+                    while isinstance(values.base, np.ndarray):
+                        values = values.base
+                    buffers.append(weakref.ref(values))
+                    del values
+                elif cache is not None:
+                    assert name not in ms and "VISIBILITY_RESIDUAL" not in ms
+            result = base.residual_update(ps, img, params, model_exists, **kwargs)
+            if cache is not None:
+                assert all(ref() is None for ref in buffers)
+                cached_passes.append(model_exists)
+            return result
+
+    monkeypatch.setitem(IMAGERS, "cube_single_field", CheckedCube)
+    options = dict(
+        with_history=True,
+        single_precision_image=single,
+        threshold=0.002 if single else 0.0,
+        n_mapping_parallelism={"frequency": 1},
+    )
+    args = ("hogbom", point_source_mask[1])
+    ref, history = run_cube(simulated, tmp_path / "recompute", *args, **options)
+    actual, cached = run_cube(
+        simulated,
+        tmp_path / "cached",
+        *args,
+        visibility_memory_mode="in_memory",
+        **options,
+    )
+    assert cached_passes.count(False) == 2 and cached_passes.count(True) >= 2
+    assert set(actual.data_vars) == set(ref.data_vars)
+    for name in ref.data_vars:
+        np.testing.assert_allclose(
+            actual[name],
+            ref[name],
+            rtol=0,
+            # Subtracting two independently accumulated complex64 grids can
+            # lose a few tens of microJy after flat-sky scaling near the PB cutoff.
+            atol=3e-5 if single else 1e-11,
+            err_msg=name,
+        )
+    assert set(history) == set(cached)
+    for key in history:
+        np.testing.assert_array_equal(
+            history[key]["iter_done"], cached[key]["iter_done"]
+        )
 
 
 @pytest.mark.parametrize("deconvolver", ["hogbom", "asp"])

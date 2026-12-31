@@ -33,6 +33,7 @@ def imaging_cycle(
     input_checked: bool = False,
     gridder="anti_alias",
     defer_beam_fallback=False,
+    visibility_memory_mode="recompute",
 ):
     """Run the imaging cycle loop of one single-field image chunk.
 
@@ -416,6 +417,16 @@ def imaging_cycle(
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
         ``tclean``'s ``restoringbeam='common'``, see
         :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
+    visibility_memory_mode : {"recompute", "in_memory"}, optional
+        By default the task retains the observed samples and grids observed minus
+        predicted visibilities each cycle. With ``in_memory``, it releases its observed
+        samples after first gridding and subtracts the predicted UV grid from the
+        cached observed grid before normalization. Both use the selected grid
+        precision; subtracting after gridding changes floating-point roundoff.
+        Requires a UV gridder. The cache can exceed the sample size for sparse
+        data or large images. Tasks covering several channels may briefly hold
+        both the loaded samples and separate channel buffers. Dirty-only runs
+        need no cache.
     defer_beam_fallback : bool, optional
         Preserve missing native beam markers until the full cube is assembled.
         The caller must fill beam metadata after every channel has been written.
@@ -749,6 +760,14 @@ def imaging_cycle(
     threshold_per_cycle = None
     model_exists = False
     n_cycles = 0
+    # The cache belongs to this channel's cycle loop, never to the worker or driver.
+    observed_grid_cache = (
+        {}
+        if visibility_memory_mode == "in_memory"
+        and cycle_control_params["max_iter"] != 0
+        and cycle_control_params["max_cycles"] != 0
+        else None
+    )
     while True:
         # ---- Residual-update phase ----
         start = time.time()
@@ -757,6 +776,11 @@ def imaging_cycle(
             img_xds,
             image_params,
             model_exists,
+            **(
+                {"observed_grid_cache": observed_grid_cache}
+                if observed_grid_cache is not None
+                else {}
+            ),
             processing_set_data_group_name=processing_set_data_group_name,
             instrument_polarization_basis=instrument_polarization_basis,
             single_precision_image=single_precision_image,
@@ -916,6 +940,7 @@ def imaging_cycle(
 
     # Neither the subtraction PSF nor the model-update setup is needed by restoration.
     static_xds = setup_deconvolve_params = deconvolve_params = None
+    observed_grid_cache = None
 
     # Every run publishes flat-sky model and residual planes. The convolution
     # and its timing are optional.

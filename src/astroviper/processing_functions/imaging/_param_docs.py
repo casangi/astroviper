@@ -1065,6 +1065,17 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "the staged Processing Set weight API (casangi/xradio#661), the run raises\n"
         "``NotImplementedError`` before it opens input or creates output."
     ),
+    "image_cube_single_field.visibility_memory_mode": (
+        "By default the task retains the observed samples and grids observed minus\n"
+        "predicted visibilities each cycle. With ``in_memory``, it releases its observed\n"
+        "samples after first gridding and subtracts the predicted UV grid from the\n"
+        "cached observed grid before normalization. Both use the selected grid\n"
+        "precision; subtracting after gridding changes floating-point roundoff.\n"
+        "Requires a UV gridder. The cache can exceed the sample size for sparse\n"
+        "data or large images. Tasks covering several channels may briefly hold\n"
+        "both the loaded samples and separate channel buffers. Dirty-only runs\n"
+        "need no cache."
+    ),
     "visibility_memory_mode": (
         "Continuum residual-update storage policy for observed visibility grids.\n"
         '``"in_memory"`` retains the first-cycle grid in driver memory, while\n'
@@ -1458,3 +1469,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     },
     **_FIND_CONTINUUM_ULTRA_PARAM_DOCS,
 }
+
+IMAGING_PARAM_DOCS["imaging_cycle.visibility_memory_mode"] = IMAGING_PARAM_DOCS[
+    "image_cube_single_field.visibility_memory_mode"
+]
