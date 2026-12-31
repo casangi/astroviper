@@ -93,6 +93,7 @@ def _empty_image(field):
     frequency, cell, size, _ = FIELDS[field]
     return make_empty_sky_image(
         phase_center=PHASE_CENTER,
+        direction_reference="icrs",
         image_size=[size, size],
         cell_size=[-cell, cell],
         frequency_coords=[frequency],

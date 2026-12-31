@@ -70,6 +70,9 @@ def point_spread_function_cube_single_field(
         correlations (see ``instrument_polarization_basis``). The labels must be a
         nonempty one-dimensional vector. An xarray DataArray must have exactly
         the dimension ``polarization``; other dimension names are rejected.
+        ``phase_direction`` is in radians. Its XRADIO ``frame`` attribute or
+        ``direction_reference`` gives the image frame. For bare coordinates the
+        driver uses the field frame of the selected data group (FK5 when absent).
         ``time_coords`` accepts XRADIO image-factory time formats: numeric MJD
         (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
@@ -386,6 +389,9 @@ def point_spread_function_cube_single_field(
     from astroviper.node_tasks.imaging.point_spread_function_cube_single_field import (
         point_spread_function_cube_single_field as point_spread_function_node_task,
     )
+    from astroviper.processing_functions.coordinates.sky_coordinates import (
+        image_direction_reference,
+    )
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
@@ -425,8 +431,19 @@ def point_spread_function_cube_single_field(
         image_params["polarization_coords"], instrument_polarization_basis
     )
 
+    ps_xdt = open_processing_set(ps_store, scan_intents=scan_intents)
+    if len(ps_xdt) == 0:
+        raise ValueError("The Processing Set is empty after the requested selection.")
+    image_params = {
+        **image_params,
+        "direction_reference": image_direction_reference(
+            image_params, ps_xdt, processing_set_data_group_name
+        ),
+    }
+
     img_xds = make_empty_sky_image(
         phase_center=image_params["phase_direction"],
+        direction_reference=image_params["direction_reference"],
         image_size=image_params["image_size"],
         cell_size=image_params["cell_size"],
         frequency_coords=image_params["frequency_coords"],
@@ -464,9 +481,6 @@ def point_spread_function_cube_single_field(
     # The input is opened and its metadata checked before the output is
     # created: an input that a check refuses leaves no output and an existing
     # one untouched.
-    ps_xdt = open_processing_set(ps_store, scan_intents=scan_intents)
-    if len(ps_xdt) == 0:
-        raise ValueError("The Processing Set is empty after the requested selection.")
     # The roles the node tasks read; the xradio engine's loader also names
     # the correlated data it leaves out.
     roles = ("weight", "flag", "uvw")

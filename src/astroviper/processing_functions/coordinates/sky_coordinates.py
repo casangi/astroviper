@@ -8,6 +8,47 @@ from collections.abc import Sequence
 import numpy as np
 
 
+def image_direction_reference(image_params, ps_xdt=None, data_group_name=None):
+    """Frame of the requested image phase direction, without transforming its values.
+
+    For bare radians the driver reads the frame of the input data group's field
+    directions. Standalone calls without frame metadata retain XRADIO's FK5 default.
+    """
+    direction = image_params["phase_direction"]
+    tagged = getattr(direction, "attrs", {}).get("frame")
+    explicit = image_params.get("direction_reference")
+    for frame in (explicit, tagged):
+        if frame is not None and (not isinstance(frame, str) or not frame.strip()):
+            raise ValueError(
+                f"Expected a direction_reference frame name, got {frame!r}."
+            )
+    if (
+        explicit is not None
+        and tagged is not None
+        and explicit.lower() != tagged.lower()
+    ):
+        raise ValueError(
+            f"direction_reference {explicit!r} conflicts with phase_direction frame {tagged!r}."
+        )
+    if tagged is not None or explicit is not None:
+        return (tagged if tagged is not None else explicit).lower()
+
+    frames = set()
+    if ps_xdt is not None:
+        for ms in ps_xdt.values():
+            group = ms.attrs.get("data_groups", {}).get(data_group_name, {})
+            if group.get("field_and_source") in ms.children:
+                fields = ms.xr_ms.get_field_and_source_xds(data_group_name)
+                phase = fields.get("FIELD_PHASE_CENTER_DIRECTION")
+                if phase is not None and "frame" in phase.attrs:
+                    frames.add(phase.attrs["frame"].lower())
+    if len(frames) > 1:
+        raise ValueError(
+            f"Ambiguous phase_direction frame {sorted(frames)}; supply its direction_reference."
+        )
+    return next(iter(frames), "fk5")
+
+
 def skycoord_to_lm_from_wcs(
     lon_rad: float,
     lat_rad: float,

@@ -30,7 +30,12 @@ _REQUIRED_IMAGE_PARAMS = (
 )
 _CONTINUUM_TAYLOR_PARAMS = ("reference_frequency", "n_taylor_terms")
 _CONTINUUM_IMAGE_PARAMS = frozenset(
-    (*_REQUIRED_IMAGE_PARAMS, *_CONTINUUM_TAYLOR_PARAMS, "spectral_reference")
+    (
+        *_REQUIRED_IMAGE_PARAMS,
+        *_CONTINUUM_TAYLOR_PARAMS,
+        "spectral_reference",
+        "direction_reference",
+    )
 )
 
 # ========================================================================

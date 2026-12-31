@@ -51,7 +51,7 @@ def psf_result():
     combined = ps_meta.xr_ps.get_combined_field_and_source_xds()
     phase_direction = combined.FIELD_PHASE_CENTER_DIRECTION.sel(
         field_name=combined.attrs["center_field_name"]
-    ).values
+    )
     frequency_coords = ps_meta.xr_ps.get_freq_axis().values
 
     ps_xdt = load_processing_set(
@@ -60,7 +60,8 @@ def psf_result():
 
     # Empty image in the correlation basis, with an empty residual data group.
     img_xds = make_empty_sky_image(
-        phase_center=phase_direction,
+        phase_center=phase_direction.values,
+        direction_reference=phase_direction.attrs["frame"],
         image_size=IMAGE_SIZE,
         cell_size=CELL_SIZE,
         frequency_coords=frequency_coords,

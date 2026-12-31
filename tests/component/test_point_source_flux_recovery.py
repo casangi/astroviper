@@ -252,7 +252,14 @@ def build_scenario(dynamic_range, seed=0):
     rng = np.random.default_rng(seed)
     nu = frequencies()
     grid = make_empty_sky_image(
-        PHASE_CENTER, IMAGE_SIZE, CELL_SIZE, nu, ["I"], [0.0], do_sky_coords=False
+        PHASE_CENTER,
+        IMAGE_SIZE,
+        CELL_SIZE,
+        nu,
+        ["I"],
+        [0.0],
+        direction_reference="icrs",
+        do_sky_coords=False,
     )
     l_axis, m_axis = grid.l.values, grid.m.values
     # the smallest beam (highest channel) sets the radius where the power is 0.3
@@ -922,7 +929,14 @@ def build_c8_scenario(size, seed=0, dynamic_range=1e3):
     image_size, cell_size = c8_geometry(size)
     nu = np.array([C8_FREQUENCY_PARAMS["freq_start"]])
     grid = make_empty_sky_image(
-        PHASE_CENTER, image_size, cell_size, nu, ["I"], [0.0], do_sky_coords=False
+        PHASE_CENTER,
+        image_size,
+        cell_size,
+        nu,
+        ["I"],
+        [0.0],
+        direction_reference="icrs",
+        do_sky_coords=False,
     )
     spacing = int(np.ceil(MIN_SEPARATION_BEAMS * C8_BEAM_ARCSEC / C8_CELL_ARCSEC)) + 3
     row_step = spacing * np.sqrt(3) / 2

@@ -922,6 +922,7 @@ def _add_sky_components(
         image_size, cell_size, image_centre = _model_grid(observation, grid, components)
         img_xds = make_empty_sky_image(
             phase_center=image_centre,
+            direction_reference=observation["direction_frame"],
             image_size=image_size,
             cell_size=cell_size,
             frequency_coords=[float(frequency[centre])],

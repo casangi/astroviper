@@ -32,10 +32,16 @@ def make_empty_image_xds(
 
     from xradio.image import make_empty_sky_image
 
+    from astroviper.processing_functions.coordinates.sky_coordinates import (
+        image_direction_reference,
+    )
     from astroviper.utils.data_group_tools import modify_data_groups_xds
     from astroviper.utils.io.image_store import image_data_groups_for_kept_variables
 
     start = time.time()
+    sky_image_options.setdefault(
+        "direction_reference", image_direction_reference(image_params)
+    )
     img_xds = make_empty_sky_image(
         phase_center=image_params["phase_direction"],
         image_size=image_params["image_size"],

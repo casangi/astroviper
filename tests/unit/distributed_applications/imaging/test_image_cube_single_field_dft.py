@@ -53,6 +53,7 @@ def _pixel(offset):
 def point_sources_ps(tmp_path_factory):
     img_xds = make_empty_sky_image(
         phase_center=PHASE_CENTER,
+        direction_reference="icrs",
         image_size=IMAGE_SIZE,
         cell_size=[-CELL, CELL],
         frequency_coords=[100e9],

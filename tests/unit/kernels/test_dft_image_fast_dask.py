@@ -239,6 +239,7 @@ def _empty_image(frequencies):
 
     return make_empty_sky_image(
         phase_center=list(PHASE_CENTER),
+        direction_reference="icrs",
         image_size=[SIZE, SIZE],
         cell_size=[-CELL, CELL],
         frequency_coords=list(frequencies),
