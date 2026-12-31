@@ -1,6 +1,7 @@
 """Each deconvolver hands every argument of deconvolve to the function that runs it."""
 
 import pytest
+import xarray as xr
 
 from astroviper.processing_functions.imaging.model_update import deconvolve
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
@@ -42,8 +43,9 @@ def test_pixel_deconvolvers_pass_every_argument_by_keyword(
 
 
 @pytest.mark.parametrize("input_checked", [False, True])
+@pytest.mark.parametrize("supply_cache", [False, True], ids=["omitted", "supplied"])
 def test_mtmfs_passes_every_argument_to_the_continuum_adapter(
-    monkeypatch, input_checked
+    monkeypatch, input_checked, supply_cache
 ):
     calls = []
     monkeypatch.setattr(
@@ -52,6 +54,14 @@ def test_mtmfs_passes_every_argument_to_the_continuum_adapter(
         lambda *args, **kwargs: calls.append((args, kwargs)) or "results",
     )
     arguments = tuple(object() for _ in range(8))
-    results = DECONVOLVERS["mtmfs"].deconvolve(*arguments, input_checked=input_checked)
+    static_xds = xr.Dataset() if supply_cache else None
+    cache_kwargs = {"static_xds": static_xds} if supply_cache else {}
+    results = DECONVOLVERS["mtmfs"].deconvolve(
+        *arguments, input_checked=input_checked, **cache_kwargs
+    )
     assert results == "results"
-    assert calls == [(arguments, {"input_checked": input_checked})]
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args == arguments
+    assert kwargs.pop("static_xds") is static_xds
+    assert kwargs == {"input_checked": input_checked}
