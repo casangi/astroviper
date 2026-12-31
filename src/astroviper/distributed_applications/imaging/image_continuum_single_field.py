@@ -591,6 +591,7 @@ def compute_continuum_graph(
     reduce_n_batch,
     append_node=None,
     append_input_params=None,
+    global_weighting_xds=None,
 ):
     """The graph performs
 
@@ -622,6 +623,9 @@ def compute_continuum_graph(
         Global node executed after reduction.
     append_input_params : dict, optional
         Parameters forwarded to ``append_node``.
+    global_weighting_xds : xarray.Dataset, optional
+        Shared continuum density and Briggs factors for spatial weight lookup
+        during initial gridding.
 
     Returns
     -------
@@ -663,6 +667,13 @@ def compute_continuum_graph(
         monitor_resources_seconds=monitor_resources_seconds,
         task_priorities=task_priorities,
     )
+
+    # GraphViper deep-copies map parameters per task. Add the shared grid
+    # after mapping so all tasks refer to one Dask dependency.
+    if global_weighting_xds is not None:
+        density_dependency = dask.delayed(global_weighting_xds, traverse=False)
+        for task_params in viper_graph["map"]["input_params"]:
+            task_params["global_weighting_xds"] = density_dependency
 
     # Reduce stage: Combine uv grids
     viper_graph = reduce(
@@ -752,11 +763,11 @@ def prepare_continuum_imaging_weights_global(
     reduce_mode="tree",
     reduce_n_batch=2,
 ):
-    """Prepare global weights with density-reduction and lookup graphs.
+    """Prepare the global continuum density and its Briggs factors.
 
     Collapse density frequency planes before reduction, calculate Briggs
-    factors, then attach or persist each partition's imaging weights.
-    Return the weight mapping and graph timings.
+    factors, and return them for lookup in initial gridding when using
+    per-channel SED weights. Other options prepare partition weights here.
 
     Parameters
     ----------
@@ -783,6 +794,8 @@ def prepare_continuum_imaging_weights_global(
     -------
     weight_result : dict
         Task-indexed imaging-weight cache mapping and graph timing records.
+        Per-channel SED weighting returns the global density and Briggs factors
+        for the initial imaging tasks to evaluate.
     timings : dict
         Graph construction, execution, and Briggs-factor timings.
     """
@@ -953,6 +966,13 @@ def prepare_continuum_imaging_weights_global(
     # =============================================================
 
     global_weight_density_xds["BRIGGS_FACTORS"] = global_briggs_factors_da
+
+    if weight_params.get("spectral_weighting", False):
+        return {
+            "global_weighting_xds": global_weight_density_xds,
+            "weight_cache_mapping": None,
+            "timing_graphs": graph_records,
+        }, timings
 
     # =============================================================
     # Degridding
@@ -1629,6 +1649,8 @@ def combine_continuum_chunks(input_data, input_params):
             combined = first + second
         return_dict["auto_weight_sums"] = combined
 
+    _merge_channel_diagnostics(input_data, return_dict)
+
     if weight_cache_mapping:
         return_dict["weight_cache_mapping"] = weight_cache_mapping
 
@@ -1912,6 +1934,15 @@ def combine_continuum_weight_density_chunks(
     }
     prepare_continuum_result_for_transfer(result)
     return result
+
+
+def _merge_channel_diagnostics(inputs, result):
+    """Carry the small per-frequency reports through the imaging reduction."""
+    diagnostics = {}
+    for child in inputs:
+        diagnostics.update(child.get("spectral_weighting", {}))
+    if diagnostics:
+        result["spectral_weighting"] = diagnostics
 
 
 def combine_continuum_imaging_weight_chunks(
@@ -2229,6 +2260,21 @@ def image_continuum_single_field(
     cube imaging does; ``"global"`` grids one density from all channels, the
     density of the continuum image, and refuses ``"briggs_abs"``. Natural
     weights use no density, so the scope does not change them.
+
+    For an unresolved source with two independent parallel hands and calibrated
+    inverse-variance weights, set ``spectral_weighting=True`` inside
+    ``imaging_weights_params`` for one factor per output channel with natural,
+    Briggs, or uniform weighting. Local weighting assigns one output channel
+    to each initial gridding task. Global Briggs and uniform weighting first prepare the UV density
+    using statistical weights and UVW. Initial gridding tasks evaluate the global
+    spatial weights and apply the same channel rule using the observed data
+    already loaded for imaging. A global task can own several
+    output channels. Contributions from all selected measurement sets mapping to
+    a channel share its factor.
+    The factor is the inverse of total imaging weight times corrected power,
+    with a three-sigma floor on power. Channel factors use no median or
+    cross-channel clipping. The returned diagnostics are keyed by frequency in Hz.
+    Subsequent cycles reuse the scaled imaging weights. The default is ``False``.
 
     When ``deconvolver="mtmfs"``, ``cycle_control_params`` also accepts
     ``scales``, ``small_scale_bias``, and ``mask_threshold``. These names are
@@ -3238,13 +3284,20 @@ def image_continuum_single_field(
     # Determine the mapping parallelism. Continuum imaging maps only over
     # frequency, matching the cube driver's public dictionary interface.
     start = time.time()
+    relative_error = imaging_weights_params.get("spectral_weighting", False)
+    if relative_error and len(correlation_coords) != 2:
+        raise ValueError("spectral_weighting requires two parallel hands.")
+    requested_chunks = (n_mapping_parallelism or {}).get("frequency")
+    if relative_error and weighting_scope == "local":
+        channel_count = img_xds.sizes["frequency"]
+        if requested_chunks not in (None, channel_count):
+            raise ValueError("spectral_weighting requires one output channel per task.")
+        requested_chunks = channel_count
     n_frequency_chunks = int(
         calculate_number_of_chunks_for_continuum_imaging(
             img_xds,
             single_precision_image,
-            None
-            if n_mapping_parallelism is None
-            else n_mapping_parallelism["frequency"],
+            requested_chunks,
             thread_info,
             n_taylor_terms=image_params["n_taylor_terms"],
             n_correlations=len(correlation_coords),
@@ -3293,6 +3346,12 @@ def image_continuum_single_field(
             "wideband_primary_beam_memory_mode": wideband_primary_beam_memory_mode,
         },
     )
+
+    select_correlations(node_task_data_mapping, correlation_selections)
+    data_group = get_data_group_of_tasks(
+        node_task_data_mapping, ps_xdt, processing_set_data_group_name
+    )
+    power_diagnostics = None
 
     start = time.time()
     image_store = write_zarr_image_store(img_xds, image_store, overwrite=overwrite)
@@ -3380,16 +3439,7 @@ def image_continuum_single_field(
     # Node-task loaders need the resolved role->variable mapping. In addition to
     # supporting the direct-Zarr path, this lets cached-grid MFS cycles omit the
     # observed correlated-data variable from ordinary eager loads.
-    input_params["data_group"] = get_data_group_of_tasks(
-        node_task_data_mapping, ps_xdt, processing_set_data_group_name
-    )
-
-    # Load only the correlations that are needed: their index positions are
-    # added to the selection of every measurement set that holds more (or
-    # differently ordered) correlations, for the weight and the imaging
-    # graphs alike. A set that holds exactly the needed ones keeps its
-    # selection unchanged.
-    select_correlations(node_task_data_mapping, correlation_selections)
+    input_params["data_group"] = data_group
 
     if kept.get("wideband_primary_beam") == "in_place":
         start = time.time()
@@ -3450,22 +3500,23 @@ def image_continuum_single_field(
         )
     input_params["persisted_imaging_weights"] = persisted_imaging_weights
     weight_cache_is_active = False
-    if weight_memory_mode == "in_place":
-        start = time.time()
-        _create_continuum_weight_cache_store(
-            ps_xdt,
-            ps_store,
-            image_store,
-            processing_set_data_group_name,
-            compressor,
-        )
-        timing_distributed_application["T_create_in_place_weight_cache"] = (
-            time.time() - start
-        )
-
+    cache_in_image = weight_memory_mode == "in_place"
     # XRADIO keeps persisted targets unregistered until graph completion.
     # The finally block removes this run's unpublished staging targets.
     try:
+        if cache_in_image:
+            start = time.time()
+            _create_continuum_weight_cache_store(
+                ps_xdt,
+                ps_store,
+                image_store,
+                processing_set_data_group_name,
+                compressor,
+            )
+            timing_distributed_application["T_create_in_place_weight_cache"] = (
+                time.time() - start
+            )
+
         # Auto-detect native on-disk chunk sizes if not supplied by the caller.
         if disk_chunk_sizes == "Auto":
             disk_chunk_sizes = get_disk_chunk_sizes(ps_xdt, parallel_coords)
@@ -3535,7 +3586,10 @@ def image_continuum_single_field(
                     reduce_mode=reduce_mode,
                     reduce_n_batch=reduce_n_batch,
                 )
-                if weight_memory_mode in ("in_place", "in_processing_set"):
+                if not relative_error and weight_memory_mode in (
+                    "in_place",
+                    "in_processing_set",
+                ):
                     weight_return_dict["weight_cache_mapping"] = None
                     weight_cache_is_active = True
             else:
@@ -3703,6 +3757,9 @@ def image_continuum_single_field(
                 ps_xdt=ps_xdt,
                 node_task_data_mapping=cycle_node_task_data_mapping,
                 cycle_input_params=cycle_input_params,
+                global_weighting_xds=weight_return_dict.pop(
+                    "global_weighting_xds", None
+                ),
                 reduce_input_params=reduce_input_params,
                 disk_chunk_sizes=disk_chunk_sizes,
                 processing_set_data_group_name=processing_set_data_group_name,
@@ -3730,6 +3787,8 @@ def image_continuum_single_field(
             # Capture append-prepared state for the next cycle.
             # ---------------------------------------------------------
             if is_first_cycle:
+                if relative_error:
+                    power_diagnostics = cycle_return_dict.pop("spectral_weighting")
                 if "static_xds" not in cycle_return_dict:
                     raise KeyError(
                         "The first continuum append node did not return 'static_xds'."
@@ -3781,7 +3840,7 @@ def image_continuum_single_field(
                 )
             )
 
-            # Locally calculated weights either return to the driver or become
+            # Weights calculated during initial gridding return to the driver or become
             # visible through the Processing Set after the first graph completes.
             if (
                 is_first_cycle
@@ -3792,7 +3851,7 @@ def image_continuum_single_field(
 
                 if weight_cache_mapping is None:
                     raise RuntimeError(
-                        "The first imaging cycle did not return the locally calculated "
+                        "The first imaging cycle did not return the calculated "
                         "imaging-weight cache."
                     )
 
@@ -3903,6 +3962,10 @@ def image_continuum_single_field(
         return_dict["image"].attrs.setdefault("input_validation", {})[
             "spectral_design"
         ] = copy.deepcopy(spectral_diagnostics)
+        if power_diagnostics is not None:
+            return_dict["spectral_weighting"] = power_diagnostics
+            output_image.attrs["spectral_weighting"] = power_diagnostics
+            return_dict["image"].attrs["spectral_weighting"] = power_diagnostics
         return_dict["input_validation"] = copy.deepcopy(
             output_image.attrs["input_validation"]
         )
@@ -3925,19 +3988,20 @@ def image_continuum_single_field(
         )
         if weight_memory_mode == "in_processing_set":
             persist_start = time.time()
+            provenance = imaging_weight_provenance(
+                imaging_weights_params, image_params, node_task_data_mapping, ps_xdt
+            )
+            if relative_error:
+                provenance["spectral_weighting"] = power_diagnostics
             publish_imaging_weights(
-                persisted_imaging_weights,
-                processing_set_data_group_name,
-                imaging_weight_provenance(
-                    imaging_weights_params, image_params, node_task_data_mapping, ps_xdt
-                ),
+                persisted_imaging_weights, processing_set_data_group_name, provenance
             )
             timing_distributed_application["T_persist_imaging_weights"] = (
                 time.time() - persist_start
             )
     finally:
         discard_imaging_weights(persisted_imaging_weights)
-        if weight_memory_mode == "in_place" and os.path.isdir(
+        if cache_in_image and os.path.isdir(
             os.path.join(image_store, CONTINUUM_WEIGHT_CACHE_GROUP)
         ):
             start = time.time()

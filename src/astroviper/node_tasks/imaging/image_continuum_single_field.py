@@ -1032,6 +1032,7 @@ def residual_update_continuum_single_field(
     primary_beam_params=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
+    global_weighting_xds=None,
     calculate_auto_sensitivity: bool = False,
     gridder="anti_alias",
 ):
@@ -1073,6 +1074,9 @@ def residual_update_continuum_single_field(
 
     Parameters
     ----------
+    global_weighting_xds : xarray.Dataset, optional
+        Global density and Briggs factors used to form spatial imaging weights
+        on the first cycle for per-channel relative-error weighting.
     primary_beam_params : dict, optional
         The primary beam of the imager, the power pattern that gives the clean
         mask and the primary beam correction. ``None`` is the textbook obscured
@@ -1875,6 +1879,7 @@ def residual_update_continuum_single_field(
         imager_params=imager_params,
         gridding_kernel_params=gridding_kernel_params,
         primary_beam_params=primary_beam_params,
+        global_weighting_xds=global_weighting_xds,
         kernels=kernels,
         input_checked=input_checked,
         gridder=gridder,
@@ -2035,6 +2040,9 @@ def residual_update_continuum_single_field(
         "image": img_xds,
         "timing_node_tasks": timing_df,
     }
+
+    if is_first_cycle and "spectral_weighting" in img_xds.attrs:
+        return_dict["spectral_weighting"] = img_xds.attrs.pop("spectral_weighting")
 
     if auto_weight_sums is not None:
         return_dict["auto_weight_sums"] = auto_weight_sums
@@ -2468,9 +2476,7 @@ def degrid_imaging_weights_continuum_node(
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
     data_group : dict or None, optional
-        Resolved data-group role mapping. Its correlated-data variable is
-        omitted from ordinary loads because weight degridding uses only UVW,
-        weights, and flags. It also configures the chunk loader.
+        Resolved data-group role mapping. Weight degridding loads UVW, weights, and flags.
     input_data : xarray.DataTree or mapping or None, optional
         Preloaded Processing Set partition; when supplied, skip disk loading.
     task_id : int, optional
@@ -2593,7 +2599,6 @@ def degrid_imaging_weights_continuum_node(
     )
 
     T_degrid_imaging_weights = time.time() - start
-
     # -------------------------------------------------------------
     # Extract only the task-local imaging-weight arrays.
     # -------------------------------------------------------------
@@ -3590,6 +3595,8 @@ def continuum_cycle_append_node(
     # model_update_continuum_single_field constructs its own return dictionary,
     # so explicitly carry the first-cycle imaging-weight cache through the
     # append node to the distributed driver.
+    if "spectral_weighting" in input_data:
+        return_dict["spectral_weighting"] = input_data["spectral_weighting"]
     if weight_cache_mapping is not None:
         return_dict["weight_cache_mapping"] = weight_cache_mapping
 

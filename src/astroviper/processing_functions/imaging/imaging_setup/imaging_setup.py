@@ -405,6 +405,7 @@ def prepare_continuum_setup(
     image_data_group_out_name="residual",
     processing_function_threads=1,
     *,
+    global_weighting_xds=None,
     kernels: str | dict | None = None,
 ):
     """Prepare one continuum partition for its PSFs and primary beam.
@@ -454,6 +455,9 @@ def prepare_continuum_setup(
         ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
         numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
         thread.
+    global_weighting_xds : xarray.Dataset, optional
+        Shared continuum density and Briggs factors for spatial weight lookup
+        during initial gridding.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -527,18 +531,14 @@ def prepare_continuum_setup(
 
     weights_were_calculated = False
 
-    # if weights are not available, we compute them locally
+    # Prepare fresh spatial weights before applying any channel factor.
     if not weights_available:
         from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
             calculate_imaging_weights,
+            degrid_imaging_weights_continuum,
         )
 
-        # calculate weights per channel
-        calculate_imaging_weights(
-            ps_xdt,
-            img_xds,
-            imaging_weights_params=imaging_weights_params,
-            return_weight_density_grid=False,
+        weight_args = dict(
             ms_data_group_in_name=processing_set_data_group_name,
             ms_data_group_out_name=processing_set_data_group_name,
             ms_data_group_out_modified={
@@ -547,8 +547,33 @@ def prepare_continuum_setup(
             overwrite=True,
             processing_function_threads=processing_function_threads,
             input_checked=True,
-            kernels=kernels,
         )
+        if global_weighting_xds is None:
+            calculate_imaging_weights(
+                ps_xdt,
+                img_xds,
+                imaging_weights_params=imaging_weights_params,
+                kernels=kernels,
+                **weight_args,
+            )
+        else:
+            degrid_imaging_weights_continuum(
+                ps_xdt,
+                img_xds,
+                global_weighting_xds,
+                imaging_weights_params,
+                kernels=kernels,
+                **weight_args,
+            )
+
+        if imaging_weights_params.get("spectral_weighting", False):
+            from astroviper.processing_functions.imaging.relative_error_weighting import (
+                apply_output_channel_weights,
+            )
+
+            img_xds.attrs["spectral_weighting"] = apply_output_channel_weights(
+                ps_xdt, img_xds, processing_set_data_group_name
+            )
 
         weights_were_calculated = True
 

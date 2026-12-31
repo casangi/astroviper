@@ -409,6 +409,8 @@ def check_residual_update(config, *, mode, require_complete=False):
         "briggs_abs_noise",
         "casa_weighting_implementation",
     }
+    if mode.imaging_kind == "continuum":
+        unknown_weight_parameters.discard("spectral_weighting")
     if unknown_weight_parameters:
         raise ValueError(
             f"Unknown imaging-weight parameters: {sorted(unknown_weight_parameters)}."
@@ -416,6 +418,13 @@ def check_residual_update(config, *, mode, require_complete=False):
     weighting = weights.get("weighting", "natural")
     if weighting not in ("natural", "uniform", "briggs", "briggs_abs"):
         raise ValueError("weighting must be natural, uniform, briggs, or briggs_abs.")
+
+    spectral_weighting = weights.get("spectral_weighting", False)
+    require_boolean("spectral_weighting", spectral_weighting)
+    if spectral_weighting and weighting not in ("natural", "briggs", "uniform"):
+        raise ValueError(
+            "spectral_weighting requires natural, Briggs, or uniform weighting."
+        )
 
     # --- Weight-density scope ---
     # Validate the supplied value even when natural weighting does not use it.

@@ -30,6 +30,7 @@ def residual_update_continuum_single_field(
     gridding_kernel_params=None,
     *,
     primary_beam_params=None,
+    global_weighting_xds=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
     gridder="anti_alias",
@@ -272,6 +273,9 @@ def residual_update_continuum_single_field(
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
         not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
         uses no kernel: ``gridding_kernel_params`` must then be ``None``.
+    global_weighting_xds : xarray.Dataset, optional
+        Shared continuum density and Briggs factors for spatial weight lookup
+        during initial gridding.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -379,6 +383,7 @@ def residual_update_continuum_single_field(
             primary_beam_params=primary_beam_params,
             gridding_kernel_params=gridding_kernel_params,
             input_checked=True,
+            global_weighting_xds=global_weighting_xds,
             gridder=gridder,
             kernels=kernels,
         )

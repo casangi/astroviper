@@ -848,8 +848,12 @@ def _weight_node_params():
     }
 
 
-def test_first_cycle_does_not_rewrite_loaded_global_weights(monkeypatch):
-    """A global in-place weight cache is read once and never written back."""
+@pytest.mark.parametrize("storage", ["in_place", "in_processing_set"])
+def test_first_cycle_reuses_prepared_weight_cache(monkeypatch, storage):
+    """A prepared cache supplies the first cycle's weights without a rewrite."""
+    transactions = (
+        {"ms": {"group_path": "ms"}} if storage == "in_processing_set" else {}
+    )
     monkeypatch.setattr("xradio.image.make_empty_sky_image", _empty_weight_image)
     weight = xr.DataArray(
         np.ones((1, 1, 2, 2)),
@@ -865,19 +869,23 @@ def test_first_cycle_does_not_rewrite_loaded_global_weights(monkeypatch):
     processing_kwargs = {}
 
     def fake_load_weights(ps_xdt, *args, **kwargs):
+        assert args[-1] == transactions
         calls["load"] += 1
         return ps_xdt
 
     monkeypatch.setattr(
         continuum_node, "_load_continuum_weights_in_place", fake_load_weights
     )
+
+    def write_effective(ps, store, engine, targets):
+        calls["write"] += 1
+
     monkeypatch.setattr(
-        continuum_node,
-        "_write_continuum_weights_in_place",
-        lambda *args, **kwargs: calls.__setitem__("write", calls["write"] + 1),
+        continuum_node, "_write_continuum_weights_in_place", write_effective
     )
 
     def fake_residual_update(ps_xdt, img_xds, *args, **kwargs):
+        np.testing.assert_array_equal(ps_xdt["ms"].WEIGHT_IMAGING.values, 1.0)
         processing_kwargs.update(kwargs)
         return pd.DataFrame({"imaging_weights_calculated": [0.0]})
 
@@ -889,7 +897,8 @@ def test_first_cycle_does_not_rewrite_loaded_global_weights(monkeypatch):
     params.update(
         make_primary_beam_taylor=False,
         image_store="image.zarr",
-        weight_memory_mode="in_place",
+        weight_memory_mode=storage,
+        persisted_imaging_weights=transactions,
         weight_cache_is_active=True,
         imager="continuum_single_field",
         imager_params={"mvc_model_update_approximation": "local_beam_moments"},
@@ -900,6 +909,7 @@ def test_first_cycle_does_not_rewrite_loaded_global_weights(monkeypatch):
     result = continuum_node.residual_update_continuum_single_field(**params)
 
     assert calls == {"load": 1, "write": 0}
+    np.testing.assert_array_equal(weight.values, 1.0)
     assert processing_kwargs["imager_params"] == {
         "mvc_model_update_approximation": "local_beam_moments"
     }
@@ -1077,7 +1087,8 @@ def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, sto
         np.testing.assert_array_equal(img_xds[name], made[name])
 
 
-def test_weight_density_node_returns_valid_reducer_leaf(monkeypatch):
+@pytest.mark.parametrize("spectral", [False, True])
+def test_weight_density_node_returns_valid_reducer_leaf(monkeypatch, spectral):
     """The first weighting node packages density products and timings."""
     monkeypatch.setattr("xradio.image.make_empty_sky_image", _empty_weight_image)
     load_kwargs = {}
@@ -1110,6 +1121,10 @@ def test_weight_density_node_returns_valid_reducer_leaf(monkeypatch):
         fake_grid,
     )
     params = _weight_node_params()
+    if spectral:
+        params["imaging_weights_params"].update(
+            weighting_scope="global", spectral_weighting=True
+        )
     params.update(
         input_data=None,
         data_group={"correlated_data": "VISIBILITY"},

@@ -369,6 +369,23 @@ class TestCalculateImagingWeightsNatural(unittest.TestCase):
             overwrite=True,
         )
 
+    def test_natural_spatial_weights_precede_relative_error_scaling(self):
+        ds = _make_ms_ds(weight_per_pol=[2.0, 2.0])
+        ds["FLAG"].values[0, 0, 0, 0] = 1
+        ps = xr.DataTree.from_dict({"ms": ds})
+        calculate_imaging_weights(
+            ps,
+            None,
+            imaging_weights_params={
+                "weighting": "natural",
+                "spectral_weighting": True,
+            },
+            input_checked=True,
+        )
+        expected = np.full_like(ds.WEIGHT.values, 2.0)
+        expected[0, 0, 0, :] = np.nan
+        np.testing.assert_allclose(ps["ms"].WEIGHT_IMAGING.values, expected)
+
     def test_flag_mutates_input_weight_in_place(self):
         """Documented memory-constrained design: flagged samples in the
         *input* WEIGHT array are overwritten with NaN by this function."""

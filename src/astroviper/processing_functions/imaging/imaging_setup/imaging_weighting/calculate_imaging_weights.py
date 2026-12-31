@@ -642,8 +642,7 @@ def degrid_imaging_weights_continuum(
 ) -> xr.DataTree:
     """Create per-visibility imaging weights from the global density grid.
 
-    This function implements the partition-local numerical stage of the second
-    distributed continuum weighting graph. It receives the globally accumulated
+    Initial gridding or a dedicated weight-lookup task supplies the accumulated
     collapsed weight-density grid and globally calculated Briggs factors, and
     degrids the common continuum plane onto each visibility channel.
 
@@ -1261,19 +1260,15 @@ def calculate_imaging_weights(
 
     # for natural weighting, we can skip the gridding and degridding operations
     if _imaging_weights_params.get("weighting", "natural") == "natural":
-        logger.debug(
-            "Calculating natural imaging weights (parallel-hand equalization only; "
-            "no rescaling of data weights)."
-        )
+        description = "Natural imaging weights with equalized parallel-hand weights."
+        logger.debug(description)
 
-        # fill visibility column
         for ms_xdt in ps_xdt.values():
             data_weight = ms_xdt[ms_data_group_in["weight"]].values
             data_weight[ms_xdt[ms_data_group_in["flag"]] == 1] = np.nan
             data_weight = _equalize_parallel_hand_weights(
                 data_weight, casa_weighting_implementation
             )
-
             n_pol = ms_xdt.sizes["polarization"]
             ms_xdt[ms_data_group_out["weight_imaging"]] = xr.DataArray(
                 np.tile(data_weight, (1, 1, 1, n_pol)),
@@ -1284,10 +1279,7 @@ def calculate_imaging_weights(
             ps_xdt,
             data_group_out_name=ms_data_group_out_name,
             data_group_out=ms_data_group_out,
-            description=(
-                "Natural imaging weights; parallel-hand correlation weights "
-                "equalized, values otherwise not rescaled."
-            ),
+            description=description,
         )
 
         return
