@@ -405,7 +405,9 @@ def statistics_of_the_deconvolution(image, primary_beam_limit, continuum_mode):
 
 def _plane_statistics(planes, names, primary_beam_limit):
     """The statistics of some images with the dimension ``channel``, which are those of a
-    cube with the dimension ``frequency``."""
+    cube with the dimension ``frequency``. Of each image one plane at a time is in memory."""
+    import xarray as xr
+
     from astroviper.processing_functions.image_analysis.plane_statistics import (
         calculate_plane_statistics,
     )
@@ -414,11 +416,26 @@ def _plane_statistics(planes, names, primary_beam_limit):
     cube = cube.rename_dims(channel="frequency").transpose(
         "time", "frequency", "polarization", "l", "m"
     )
-    return calculate_plane_statistics(
-        cube.compute(),
-        [name.lower() for name in names],
-        primary_beam_limit=primary_beam_limit,
-    )
+    cube = cube.assign_coords(frequency=np.arange(cube.sizes["frequency"]))
+    of_channels = [
+        [
+            calculate_plane_statistics(
+                cube.isel(frequency=[channel], polarization=[stokes]).compute(),
+                [name.lower() for name in names],
+                primary_beam_limit=primary_beam_limit,
+            )
+            for stokes in range(cube.sizes["polarization"])
+        ]
+        for channel in range(cube.sizes["frequency"])
+    ]
+    return {
+        key: xr.combine_nested(
+            [[of_plane[key] for of_plane in of_stokes] for of_stokes in of_channels],
+            concat_dim=["frequency", "polarization"],
+            combine_attrs="override",
+        )
+        for key in of_channels[0][0]
+    }
 
 
 def _reference_frequency_of(image):

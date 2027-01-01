@@ -26,6 +26,7 @@ from astroviper.distributed_applications.reports.figure_style import part_text
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     inverse_sin_project,
 )
+from astroviper.processing_functions.image_analysis import plane_statistics
 from astroviper.processing_functions.visibility_prediction.point_source_list import (
     add_simulated_point_sources,
 )
@@ -255,9 +256,18 @@ def test_channels_of_a_run(noise_terms):
         )
 
 
-def test_statistics_of_the_terms_and_of_the_deconvolution(noise_terms):
+def test_statistics_of_the_terms_and_of_the_deconvolution(noise_terms, monkeypatch):
     """Those of the terms have the axis of the terms, those of the deconvolution are of the
-    image that the run writes for Taylor term 0."""
+    image that the run writes for Taylor term 0. An image is read one plane after the other,
+    as the planes of a large one do not fit into the memory together."""
+    n_planes, of_planes = [], plane_statistics.calculate_plane_statistics
+
+    def record(img_xds, *args, **options):
+        sizes = img_xds.sizes
+        n_planes.append(sizes["time"] * sizes["frequency"] * sizes["polarization"])
+        return of_planes(img_xds, *args, **options)
+
+    monkeypatch.setattr(plane_statistics, "calculate_plane_statistics", record)
     terms, primary_beam = noise_terms["flat"]
     image = _image(np.stack([terms, 3 * terms], axis=1), primary_beam)
     inside = primary_beam > LIMIT
@@ -268,9 +278,10 @@ def test_statistics_of_the_terms_and_of_the_deconvolution(noise_terms):
     assert set(statistics) == {"sky_restored", "sky_residual", "sky_model"}
     residual = statistics["sky_residual"]
     assert residual["max"].dims == ("time", "taylor_term", "polarization")
+    assert residual["taylor_term"].values.tolist() == [0, 1]
     np.testing.assert_allclose(
-        residual["max"][0, 1, 0],
-        images["SKY_RESIDUAL"][0, 1, 0].values[inside].max(),
+        residual["max"][0],
+        images["SKY_RESIDUAL"][0].values[..., inside].max(axis=-1),
         rtol=1e-6,
     )
     np.testing.assert_array_equal(residual["mad_sigma"], noise.levels)
@@ -280,6 +291,7 @@ def test_statistics_of_the_terms_and_of_the_deconvolution(noise_terms):
     assert statistics_of_taylor_images(images.drop_vars(list(images)), LIMIT) == {}
 
     of_the_run = statistics_of_the_deconvolution(image, LIMIT, "mvc")
+    assert n_planes == [1] * (2 * 2 + 2)
     assert set(of_the_run) == {"sky_residual"}
     smallest = of_the_run["sky_residual"]["min"]
     assert dict(smallest.sizes) == {"time": 1, "frequency": 1, "polarization": 2}

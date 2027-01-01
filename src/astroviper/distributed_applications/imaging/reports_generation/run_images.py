@@ -1868,11 +1868,16 @@ class RunImages:
             times_noise = np.full(peaks.shape, np.nan)
             np.divide(np.abs(peaks), noise, out=times_noise, where=noise > 0)
         else:
-            planes = [
-                [self.residual_in_noise(term, label) for label in self.stokes]
-                for term in range(self.n_channels)
-            ]
-            times_noise = np.nanmax(np.abs(planes), axis=(-2, -1))
+            # One plane after the other: all of a large image do not fit into the memory.
+            times_noise = np.array(
+                [
+                    [
+                        np.nanmax(np.abs(self.residual_in_noise(term, label)))
+                        for label in self.stokes
+                    ]
+                    for term in range(self.n_channels)
+                ]
+            )
         if not np.isfinite(times_noise).any():
             return None
         channel, index = np.unravel_index(np.nanargmax(times_noise), times_noise.shape)
