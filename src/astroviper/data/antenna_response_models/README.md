@@ -46,11 +46,11 @@ What to know before using them:
   | 2014 | 1988 to 4012 | 2174 to 2207, 2303 to 2349 |
   | 2015 | 2011 to 3999 | 2171 to 2219, 2219 to 2255, 2299 to 2383 |
   | 2021 | 2011 to 4000 | 2104 to 2383, 2395 to 2511 |
-  | 2025 | 2011 to 3744 | 2091 to 2511 |
+  | 2025 | 2011 to 3744 | 2104 to 2511 |
 
 - `evla_s_holography_2021_elevation_mean` adds the coma that gravity causes, measured with six
   holographies at 24 to 74 degrees elevation. It changes mainly the first sidelobe, by about 1 % of
   the peak of the voltage beam, and Stokes I inside half power by at most 0.3 %. The gridders that
   use the full Jones matrices accept only models with one elevation, so use
   `evla_s_holography_2021_mean` there.
-- The schema is under review in XRADIO. If it changes, these files are made again.
+- The files follow the schema in XRADIO 1.4.1 and later.
