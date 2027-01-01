@@ -12,6 +12,7 @@ import xarray as xr
 from astroviper.processing_functions.imaging.config_check.common import check_kernels
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_bytes import (
     deconvolver_bytes,
+    prepared_psf_bytes,
 )
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
     DECONVOLVERS,
@@ -44,6 +45,7 @@ CASES = {
     "asp-statistics": ("asp", None, 1, (1000, 1000), {"widths": [0.1] * 4}),
     "hogbom": ("hogbom", None, None, (1000, 1000), {"widths": [0.5] * 4}),
     "mtmfs": ("mtmfs", None, None, SHAPE, {}),
+    "mtmfs-checkerboard": ("mtmfs", None, None, (1500, 1600), {"checkerboard": True}),
     "mtmfs-half": ("mtmfs", None, None, SHAPE, {"dtype": "f8", "widths": [0.5] * 2}),
     "mtmfs-window": ("mtmfs", None, None, SHAPE, {"widths": [0.05]}),
 }
@@ -55,6 +57,7 @@ def image_and_params(
     *,
     dtype="f4",
     widths=(1.0,),
+    checkerboard=False,
     psf_width=3.7,
     source_scale=1,
     params=None,
@@ -106,6 +109,9 @@ def image_and_params(
             [round(f * n) for n in shape] for f in (0.5 - width / 2, 0.5 + width / 2)
         )
         mask[..., polarization, first[0] : last[0], first[1] : last[1]] = True
+    if checkerboard:
+        mask[..., ::2, 1::2] = False
+        mask[..., 1::2, ::2] = False
     image = xr.Dataset(
         {
             "SKY_RESIDUAL": (dims, polarizations(plane)),
@@ -139,7 +145,10 @@ def image_and_params(
     )
     params = {"max_iter": 3, "gain": 0.1, "threshold": 3e-3} | (params or {})
     if deconvolver == "mtmfs":
-        params |= {"scales": [0.0, 5.0, 15.0], "small_scale_bias": 0.3}
+        params |= {
+            "scales": [0.0] if checkerboard else [0.0, 5.0, 15.0],
+            "small_scale_bias": 0.3,
+        }
     largest = mask.reshape(-1, *shape).any(axis=0)
     return image, params, [int(largest.any(axis).sum()) for axis in (1, 0)]
 
@@ -240,3 +249,5 @@ def test_the_estimate_of_asp_follows_what_limits_the_planes():
 def test_a_deconvolver_without_an_estimate_is_refused():
     with pytest.raises(KeyError, match="No estimate for the deconvolver 'wavelets'"):
         deconvolver_bytes("wavelets", (1, 1, 1, 64, 80), np.float32)
+    with pytest.raises(KeyError, match="No estimate for a PSF that 'asp' has prepared"):
+        prepared_psf_bytes("asp", (1, 1, 1, 64, 80), np.float32)

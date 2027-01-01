@@ -834,9 +834,9 @@ def imaging_cycle(
         ``hogbom`` has no such arrays, and fewer planes at once only take longer.
         ``hogbom_many_threads`` cleans all planes together, and a mosaic with the
         PSFs of its regions (``psf_region_size``) one after the other; they do not
-        use it. In a continuum image with regions these are the Stokes planes that
-        are cleaned at the same time in one region; without regions ``mtmfs`` cleans
-        them one after the other.
+        use it. Nor does ``mtmfs``, which cleans the Stokes planes one after the
+        other. In a continuum image with regions and one Taylor term these are the
+        Stokes planes that are cleaned at the same time in one region.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates

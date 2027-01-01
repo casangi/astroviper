@@ -2371,9 +2371,9 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "``hogbom`` has no such arrays, and fewer planes at once only take longer.\n"
         "``hogbom_many_threads`` cleans all planes together, and a mosaic with the\n"
         "PSFs of its regions (``psf_region_size``) one after the other; they do not\n"
-        "use it. In a continuum image with regions these are the Stokes planes that\n"
-        "are cleaned at the same time in one region; without regions ``mtmfs`` cleans\n"
-        "them one after the other."
+        "use it. Nor does ``mtmfs``, which cleans the Stokes planes one after the\n"
+        "other. In a continuum image with regions and one Taylor term these are the\n"
+        "Stokes planes that are cleaned at the same time in one region."
     ),
     "apply_flat_noise_matrix.processing_function_threads": (
         "Number of threads, each of which changes another block of rows. A count\n"

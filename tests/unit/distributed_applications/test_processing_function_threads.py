@@ -69,7 +69,7 @@ NATIVE = {
         "clean_cube_many_threads",
     ),
     f"{PF}.imaging.model_update.deconvolvers.aspclean": ("clean", "clean_cube"),
-    f"{PF}.imaging.model_update.deconvolvers.mtmfs": ("clean",),
+    f"{PF}.imaging.model_update.deconvolvers.mtmfs": ("clean", "prepare_psf"),
     f"{PF}.image_analysis.psf_gaussian_fit_cpp._psf_gaussian_fit_ext": (
         "fit_psf_beam",
     ),
@@ -214,6 +214,15 @@ REACHED = {
         AA_GRID,
         AA_UV_SAMPLING,
         IMAGE_IFFT2,
+        "mtmfs.clean",
+    }
+    | RESTORE,
+    "R12": {
+        AA_GRID,
+        AA_UV_SAMPLING,
+        VISIBILITY_KERNEL,
+        IMAGE_IFFT2,
+        "mtmfs.prepare_psf",
         "mtmfs.clean",
     }
     | RESTORE,
@@ -622,6 +631,27 @@ def _continuum_mosaic(inputs, threads, directory):
     return result, store
 
 
+def _continuum_by_regions(inputs, threads, directory):
+    """One cycle of a continuum image with beam models, whose regions are cleaned in turn."""
+    store = str(directory / "continuum_by_regions.img.zarr")
+    source = ((38, 47), ((1.0, 0.1, -0.06, 0.02), (-0.7, 0.05, 0.1, 0.0)))
+    arguments = exact_small_continuum.write_wide_field(
+        directory, (source,), (("first", (2.6e9, 3.0e9, 3.4e9), 2),)
+    )
+    controls = arguments["cycle_control_params"] | {
+        "max_cycles": 1,
+        # With one region even a turn of one plane reuses the prepared PSF.
+        "psf_region_size": 0.02,
+    }
+    with dask.config.set(scheduler="synchronous"):
+        result = distributed_applications.imaging.image_continuum_single_field(
+            **{**arguments, "cycle_control_params": controls},
+            image_store=store,
+            processing_function_threads=threads,
+        )
+    return result, store
+
+
 def _components(inputs, threads, directory):
     store = str(directory / "simulated.ps.zarr")
     return _simulate(store, threads), store
@@ -670,6 +700,7 @@ RUNS = {
     ),
     "R10": _mosaic,
     "R11": _continuum_mosaic,
+    "R12": _continuum_by_regions,
     "I1": partial(
         _cube,
         weighting=BRIGGS,
@@ -811,7 +842,7 @@ def test_every_count_consumer_is_reached(three_thread_runs):
 def test_the_count_is_recorded(three_thread_runs):
     """The cube, continuum and simulator results record 3, and so does
     Delphi's parameters file."""
-    for run in ("R1", "R2", "R3", "R6", "R10", "R11", *IDENTITY_RUNS):
+    for run in ("R1", "R2", "R3", "R6", "R10", "R11", "R12", *IDENTITY_RUNS):
         resources = three_thread_runs[run]["result"]["compute_resources"]
         assert resources[COUNT] == 3, run
     with open(three_thread_runs["R5"]["output"]) as parameters_file:

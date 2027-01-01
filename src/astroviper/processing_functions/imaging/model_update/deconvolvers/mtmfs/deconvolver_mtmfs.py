@@ -10,6 +10,7 @@ from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.mtm
     clean_taylor_plane,
     model_update_native_mtmfs,
     mtmfs_principal_residual_for_restoration,
+    prepare_taylor_psf,
 )
 
 
@@ -105,6 +106,17 @@ class DeconvolverMtmfs(DeconvolverTaylorTerms):
             processing_function_threads,
             all_terms=all_terms,
             update_residual=update_residual,
+        )
+
+    @staticmethod
+    def prepare_psf(
+        psf, deconvolve_params, processing_function_threads=1, *, earlier=None
+    ):
+        """:meth:`DeconvolverTaylorTerms.prepare_psf` by
+        :func:`~astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.mtmfs_clean.prepare_taylor_psf`.
+        """
+        return prepare_taylor_psf(
+            psf, deconvolve_params, processing_function_threads, earlier
         )
 
     @staticmethod

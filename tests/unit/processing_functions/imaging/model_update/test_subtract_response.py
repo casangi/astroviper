@@ -147,3 +147,54 @@ def test_a_psf_with_another_number_of_pixels():
         expected = np.where(inside, 1000 - 10 * l[:, None] - m, 0)
         np.testing.assert_array_equal(cut, expected)
         assert cut.dtype == psf.dtype
+
+
+@pytest.mark.parametrize("dtype, tolerance", [(np.float32, 1e-6), (np.float64, 1e-13)])
+@pytest.mark.parametrize(
+    "direct, shape, calls",
+    [
+        (True, PSF, 0),
+        (False, PSF, 0),
+        (False, (40, 62), 3),
+        (False, (46, 66), 2),
+        (False, (64, 80), 1),
+    ],
+)
+def test_moments_of_three_terms_at_the_edges(
+    monkeypatch, dtype, tolerance, direct, shape, calls
+):
+    """Sum contributions from the sky moments at each pixel with zero outside the PSFs."""
+    rng = np.random.default_rng(654)
+    psfs = rng.normal(size=(5, *shape)).astype(dtype)
+    factor = np.tril(rng.uniform(1, 2, size=(3, 3)))
+    inverse = np.linalg.inv(factor)
+    places = np.array([[0, 1, 1, 16, 16], [2, 0, 1, 15, 19]])
+    components = rng.normal(size=(places.shape[1], 3))
+    moments = np.linalg.solve(factor.T, components.T)
+    residual = rng.normal(size=(3, *IMAGE)).astype(dtype)
+    original = residual.astype(float)
+    expected = np.zeros_like(original)
+    for index, (row, column) in enumerate(places.T):
+        for l, m in np.ndindex(IMAGE):
+            x, y = l - row + shape[0] // 2, m - column + shape[1] // 2
+            if 0 <= x < shape[0] and 0 <= y < shape[1]:
+                matrix = psfs[np.add.outer(np.arange(3), np.arange(3)), x, y]
+                expected[:, l, m] += inverse @ matrix @ moments[:, index]
+    monkeypatch.setattr(module, "_N_DIRECT_PER_PIXEL", 10 if direct else 0)
+    from astroviper.processing_functions.imaging.normalization import fourier_transform
+
+    original_subtract = fourier_transform.subtract_weighted_convolutions
+    seen = []
+
+    def subtract(*args):
+        seen.append(args[2].shape)
+        original_subtract(*args)
+
+    monkeypatch.setattr(fourier_transform, "subtract_weighted_convolutions", subtract)
+    # Force partial row blocks even in this small example.
+    monkeypatch.setattr(module, "_BLOCK_PIXELS", 3 * IMAGE[1])
+    subtract_response_of_terms(residual, places, components, psfs, factor, 2)
+    np.testing.assert_allclose(
+        original - residual, expected, rtol=0, atol=tolerance * np.abs(expected).max()
+    )
+    assert len(seen) == calls

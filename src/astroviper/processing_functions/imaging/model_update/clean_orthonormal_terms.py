@@ -62,7 +62,8 @@ def clean_orthonormal_terms(
         Changed in place, unless ``update_residual`` is false.
     psf : numpy.ndarray, [psf_taylor_order, l, m]
         The moments of a point source, of the type and with the pixels of the residual, its
-        peak at the pixel ``n // 2`` of each axis.
+        peak at the pixel ``n // 2`` of each axis. Without ``update_residual`` also what
+        ``prepare_psf`` of a deconvolver for Taylor terms has made of it.
     factor : numpy.ndarray, [taylor_term, taylor_term]
         ``L``, with ``L L^T = [psf_(t+q)]`` at the peak.
     mask : numpy.ndarray of bool, [l, m]

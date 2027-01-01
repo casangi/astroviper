@@ -892,6 +892,10 @@ ENTRIES = {
     (f"{_SHIMS}.normalization.fourier_transform", "ifft_uv_to_lm"): "fft",
     (f"{_SHIMS}.normalization.fourier_transform", "fft_lm_to_uv"): "fft",
     (f"{_SHIMS}.normalization.fourier_transform", "subtract_convolution"): "fft",
+    (
+        f"{_SHIMS}.normalization.fourier_transform",
+        "subtract_weighted_convolutions",
+    ): "fft",
     (_GRID_SHIM, "anti_alias_grid"): "grid",
     (_GRID_SHIM, "anti_alias_grid_uv_sampling"): "grid",
     (_GRID_SHIM, "anti_alias_degrid"): "grid",
