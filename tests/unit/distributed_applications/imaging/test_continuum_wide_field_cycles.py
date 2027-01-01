@@ -220,8 +220,12 @@ def test_image_channels_without_a_valid_sample(one_source, tmp_path):
     assert list(left.group_keys()) == []
 
 
-def test_a_known_source_is_not_in_the_image(one_source, tmp_path):
-    """The antennas see it through their beams, and nothing of it is left in the data."""
+@pytest.mark.parametrize("n_requested", [2, 3])
+def test_a_known_source_is_not_in_the_image(n_requested, one_source, tmp_path):
+    """The antennas see it through their beams, and nothing of it is left in the data. Its
+    spectrum has the channels of the request, also if the image has another number."""
+    width = 0.2e9 / n_requested
+    requested = 2.9e9 + width * (np.arange(n_requested) + 0.5)
     sources = ((PIXEL, (STOKES,)),)
     # Q and U are relative to north here.
     ((_, stokes),) = continuum.sources_of_channel(
@@ -229,7 +233,7 @@ def test_a_known_source_is_not_in_the_image(one_source, tmp_path):
     )(FREQUENCY[0])
     component = {
         "kind": "point",
-        "flux": np.tile(field.TO_CORRELATIONS["circular"] @ stokes, (2, 1)),
+        "flux": np.tile(field.TO_CORRELATIONS["circular"] @ stokes, (n_requested, 1)),
         "ra_dec": field.source_ra_dec(
             field.VLA_CENTER, PIXEL, *continuum.WIDE_FIELD.values()
         ),
@@ -237,6 +241,7 @@ def test_a_known_source_is_not_in_the_image(one_source, tmp_path):
     image_xds, result = image(
         one_source,
         tmp_path,
+        image_params={**one_source["image_params"], "frequency_coords": requested},
         sky_components=[component],
         cycle_control_params={**CONTROLS, "threshold": 1e-4},
     )

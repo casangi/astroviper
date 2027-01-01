@@ -442,11 +442,18 @@ def continuum_wide_field_setup_node(
         "sky_components": None,
     }
     is_global = imaging_weighting_scope(imaging_weights_params) == "global"
-    sums_xds, timing = None, {}
+    sums_xds, timing, observations = None, {}, {}
     for position, image_channel in enumerate(image_channels):
+        earlier_observations, observations = observations, {}
         img_xds = _make_channel_image(config, image_channel, timing)
         ps_xdt = _load_data(
-            config, img_xds, image_channel, image_channel["data_selection"], timing
+            config,
+            img_xds,
+            image_channel,
+            image_channel["data_selection"],
+            timing,
+            earlier_observations,
+            observations,
         )
         if is_global:
             _load_weights(config, ps_xdt, timing)
@@ -1086,7 +1093,9 @@ def residual_update_continuum_wide_field_node(
     group_name = IMAGERS[imager].gridded_data_group_name
     group_name = group_name or processing_set_data_group_name
     sums_xds, timing, n_blocks, is_checked = None, {}, 0, input_checked
+    observations = {}
     for image_channel in image_channels:
+        earlier_observations, observations = observations, {}
         of_channel = {"taylor_normalization_xds": taylor_normalization_xds}
         beam_radius = None
         if has_tables:
@@ -1106,7 +1115,14 @@ def residual_update_continuum_wide_field_node(
                     img_xds, taylor_normalization_xds, single_precision_image
                 )
             ps_xdt = _load_data(
-                config, img_xds, image_channel, data_selection, timing, beam_radius
+                config,
+                img_xds,
+                image_channel,
+                data_selection,
+                timing,
+                earlier_observations,
+                observations,
+                beam_radius,
             )
             n_blocks += 1
             if not len(ps_xdt):
@@ -1217,7 +1233,14 @@ def _make_channel_image(config, image_channel, timing):
 
 
 def _load_data(
-    config, img_xds, image_channel, data_selection, timing, beam_radius=None
+    config,
+    img_xds,
+    image_channel,
+    data_selection,
+    timing,
+    earlier_observations,
+    observations,
+    beam_radius=None,
 ):
     """Data of an image channel without imaging weights and without the known sources. They
     have the geometry of the observation and what the prediction needs for ``data_effects``.
@@ -1225,7 +1248,14 @@ def _load_data(
 
     Those of a mosaic are without the integrations whose beams do not reach the image, which
     can be all of them, and what differs only in its times is one Measurement Set.
+
+    ``observations`` is a dict that gets what the Measurement Sets have for all their channels
+    (:func:`_observation_of`), and ``earlier_observations`` that of the image channel before.
+    If both have the same integrations, nothing of it is read or calculated again.
     ``beam_radius`` is that of ``find_times_that_reach_image``."""
+    from astroviper.processing_functions.coordinates.observation_geometry import (
+        add_observation_geometry,
+    )
     from astroviper.processing_functions.imaging.imager_registry import IMAGERS
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         calculate_frequency_boundaries,
@@ -1236,11 +1266,21 @@ def _load_data(
     from astroviper.processing_functions.visibility_prediction.data_effects import (
         needs_integration_times,
     )
+    from astroviper.processing_functions.visibility_prediction.image_point_sources import (
+        image_reference_direction,
+    )
     from astroviper.utils.data_tree import release_data_tree
 
     start = time.time()
     data_group_name = config["processing_set_data_group_name"]
     threads = config["processing_function_threads"]
+    # The integrations of each Measurement Set: all of its selection but the channels.
+    keys = {
+        ms_name: (ms_name, _selection_key({**selection, "frequency": None}))
+        for ms_name, selection in data_selection.items()
+    }
+    kept = earlier_observations | observations
+    is_kept = all(key in kept for key in keys.values())
     ps_xdt = load_task_visibilities(
         img_xds,
         None,
@@ -1252,14 +1292,32 @@ def _load_data(
         config["instrument_polarization_basis"],
         config["data_group"],
         processing_function_threads=threads,
-        load_sub_datasets=True,
+        load_sub_datasets=not is_kept,
         load_integration_times=needs_integration_times(config["data_effects"]),
     )
     # An earlier run can have left its weights there.
     _unregister_imaging_weights_continuum(
         ps_xdt, processing_set_data_group_name=data_group_name
     )
+    if is_kept:
+        for ms_name, key in keys.items():
+            observations[key] = kept[key]
+            _attach_observation(ps_xdt[ms_name], kept[key])
     _add_seconds(timing, "T_load", start)
+    if not is_kept:
+        start = time.time()
+        add_observation_geometry(
+            ps_xdt,
+            data_group_name,
+            image_reference_direction(img_xds)[1],
+            len(config["beam_models"]),
+            config["beam_model_map"],
+            config["pointing"],
+            config["parallactic_angle_site"],
+        )
+        for ms_name, key in keys.items():
+            observations[key] = _observation_of(ps_xdt[ms_name])
+        _add_seconds(timing, "T_observation_geometry", start)
     components_xds = None
     if config["sky_components"] is not None:
         # The user knows the channels of the request, not those of the image.
@@ -1299,6 +1357,47 @@ def _load_data(
         ps_xdt = joined
         _add_seconds(timing, "T_join_measurement_sets", start)
     return ps_xdt
+
+
+def _selection_key(value):
+    """The full selection, including the samples of the pointing table. An array of
+    indices can differ only in a part left out of its printed representation."""
+    if isinstance(value, dict):
+        return tuple(
+            (name, _selection_key(item)) for name, item in sorted(value.items())
+        )
+    if isinstance(value, slice):
+        return ("slice", value.start, value.stop, value.step)
+    if isinstance(value, np.ndarray):
+        return (value.dtype.str, value.shape, value.tobytes())
+    if isinstance(value, (list, tuple)):
+        return tuple(_selection_key(item) for item in value)
+    return value
+
+
+def _observation_of(ms_xdt):
+    """What a Measurement Set has for all its channels: its sub-datasets, among them the
+    geometry of the observation, the field of each integration and the attributes of the
+    axes."""
+    return {
+        "field_name": ms_xdt.coords["field_name"].variable,
+        "attributes": {name: ms_xdt[name].attrs for name in ("time", "frequency")},
+        "sub_datasets": {
+            name: node.to_dataset(inherit=False)
+            for name, node in ms_xdt.children.items()
+        },
+    }
+
+
+def _attach_observation(ms_xdt, observation):
+    """Give a Measurement Set, in place, the ``observation`` of the same integrations in other
+    channels, from :func:`_observation_of`."""
+    ms_xdt.coords["field_name"] = observation["field_name"]
+    for name, attributes in observation["attributes"].items():
+        ms_xdt[name].attrs = {**attributes, **ms_xdt[name].attrs}
+    for name, sub_xds in observation["sub_datasets"].items():
+        # The node is a shallow copy: what is added to it stays with this Measurement Set.
+        ms_xdt[name] = xr.DataTree(sub_xds)
 
 
 def _load_weights(config, ps_xdt, timing):

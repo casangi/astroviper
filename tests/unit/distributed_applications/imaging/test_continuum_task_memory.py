@@ -298,6 +298,16 @@ def measurement_set(n_time, n_baseline, n_channel):
     return xr.DataTree.from_dict({"/": ms_xds, "antenna_xds": antenna_xds})
 
 
+def test_the_cached_geometry_counts_the_selected_times():
+    data = {"first": measurement_set(11, 351, 8)}
+    selection = {"first": {"time": [slice(1, 5), slice(7, 10)]}}
+    count = continuum_task_memory._observation_bytes
+    assert count(data, selection) == count(
+        {"first": measurement_set(7, 351, 8)}, {"first": {}}
+    )
+    assert count(data, {"first": {}}) - count(data, selection) >= 4 * 3 * 5 * 8
+
+
 def divided(workers, ps_xdt, img_xds, n_image_channel=16, **options):
     """The division for some image channels, with the number of the data blocks of each, and
     the table of the stages. ``workers`` has the threads of each one, and its memory in bytes

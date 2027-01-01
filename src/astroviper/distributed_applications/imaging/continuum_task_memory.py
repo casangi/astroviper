@@ -188,6 +188,13 @@ def divide_continuum_work(ps_xdt, img_xds, image_channels, config):
     }
     n_correlations = _n_correlations(ps_xdt, selections)
     needs = continuum_stage_bytes(img_xds, config, n_correlations, **of_run)
+    # A task keeps the observations of at most two consecutive image channels.
+    observations = [_observation_bytes(ps_xdt, selection) for selection in selections]
+    held = max(
+        a + b for a, b in zip([0] + observations[:-1], observations, strict=True)
+    )
+    needs["setup"] += held
+    needs["residual update"] += held
     of_sums = needs["sum of two tasks"] / 2
     # Once for each Measurement Set: a look into a tree takes a millisecond.
     stored = {
@@ -327,6 +334,26 @@ def _n_correlations(ps_xdt, selections):
         for of_channel in selections
         for name, of_ms in of_channel.items()
     )
+
+
+def _observation_bytes(ps_xdt, selection):
+    """The geometry cached by a task, before times outside the image are dropped.
+    Each antenna has two angles and three components of its zenith, in double
+    precision. Count the phase centre, time and field of the integration too."""
+    n_bytes = 0
+    for name, of_ms in selection.items():
+        ms_xdt = ps_xdt[name]
+        n_time = ms_xdt.sizes["time"]
+        times = of_ms.get("time", slice(None))
+        if isinstance(times, slice):
+            times = [times]
+        if isinstance(times, list) and all(isinstance(part, slice) for part in times):
+            count = sum(len(range(*part.indices(n_time))) for part in times)
+        else:
+            count = np.size(times)
+        antennas = ms_xdt["antenna_xds"].sizes["antenna_name"]
+        n_bytes += count * (40 * antennas + 64) + 16 * antennas
+    return n_bytes
 
 
 def _stored_bytes(ms_xdt, group_name):

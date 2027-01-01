@@ -1,5 +1,7 @@
 """The graph nodes of a continuum image with beam models, each called as a graph calls it."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -319,6 +321,58 @@ def test_the_sums_of_a_mosaic_do_not_depend_on_the_tasks(mosaic, single, toleran
     away = update(arguments, divisions["measurement sets"][2:], of_setup, sky_xds)
     for values in away["taylor_sums_xds"].data_vars.values():
         assert not values.any()
+
+
+def test_a_task_reads_the_observation_once(mosaic, monkeypatch):
+    """Two image channels with four blocks of data each have the same integrations. If the
+    second one has another Measurement Set, too, it reads those of both."""
+    from astroviper.utils.io import measurement_set_v4
+
+    of_setup = set_up(mosaic, MOSAIC_CHANNELS)
+    attach_sub_datasets, read = measurement_set_v4.attach_sub_datasets, []
+
+    def attach(ms_xdt, ms_path, *arguments):
+        read.append(Path(ms_path).name)
+        attach_sub_datasets(ms_xdt, ms_path, *arguments)
+
+    monkeypatch.setattr(measurement_set_v4, "attach_sub_datasets", attach)
+    first = ({"first": slice(0, 4)}, {"first": slice(4, 8)})
+    for channels, expected in (
+        (first, ["first"]),
+        ((first[0], MOSAIC_CHANNELS[1]), ["first", "first", "away"]),
+    ):
+        read.clear()
+        setup(mosaic, tasks_of(1, channels=channels))
+        assert read == expected
+        read.clear()
+        update(mosaic, tasks_of(1, n_data_blocks=4, channels=channels), of_setup)
+        assert read == expected
+
+    # Equal numbers of integrations, but different phase centres. The two
+    # channels in one task must agree with two independent reads.
+    tasks = tasks_of(1, channels=first)
+    for channel, start in zip(tasks[0], (0, 1), strict=True):
+        channel["data_selection"]["first"]["time"] = [slice(start, start + 8)]
+    separate = [[channel] for channel in tasks[0]]
+    expected = setup(mosaic, separate)
+    read.clear()
+    assert_same_sums(setup(mosaic, tasks), expected, 1e-12, True)
+    assert read == ["first", "first"]
+    expected = update(mosaic, separate, of_setup)
+    read.clear()
+    assert_same_sums(update(mosaic, tasks, of_setup), expected, 1e-12)
+    assert read == ["first", "first"]
+
+
+def test_the_observation_includes_the_selected_pointing_samples():
+    from astroviper.node_tasks.imaging.image_continuum_wide_field import _selection_key
+
+    times = [slice(1, 4), slice(6, 9)]
+    samples = {"time": np.arange(1500), "sample_step": 2.0}
+    selection = {"time": times, "pointing_xds": samples}
+    before = _selection_key(selection)
+    samples["time"][799] += 1
+    assert _selection_key(selection) != before
 
 
 def test_the_effects_of_a_measurement(arguments, tmp_path):
