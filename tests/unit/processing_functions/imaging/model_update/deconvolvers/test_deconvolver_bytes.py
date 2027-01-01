@@ -47,6 +47,13 @@ CASES = {
     "mtmfs": ("mtmfs", None, None, SHAPE, {}),
     "mtmfs-checkerboard": ("mtmfs", None, None, (1500, 1600), {"checkerboard": True}),
     "mtmfs-half": ("mtmfs", None, None, SHAPE, {"dtype": "f8", "widths": [0.5] * 2}),
+    "mtmfs-large-scales": (
+        "mtmfs",
+        None,
+        None,
+        (1000, 1000),
+        {"large_scales": True, "dtype": "f8"},
+    ),
     "mtmfs-window": ("mtmfs", None, None, SHAPE, {"widths": [0.05]}),
 }
 
@@ -58,6 +65,7 @@ def image_and_params(
     dtype="f4",
     widths=(1.0,),
     checkerboard=False,
+    large_scales=False,
     psf_width=3.7,
     source_scale=1,
     params=None,
@@ -98,6 +106,10 @@ def image_and_params(
         mask_dims = ["time", "polarization", "l", "m"]
         plane = np.multiply.outer([1.0, 0.01], residual)
         psf_plane = np.multiply.outer([1.0, 0.0, 0.02], psf)
+        if large_scales:
+            powers = np.linspace(-1, 1, 7)[:, None] ** np.arange(7)
+            plane = np.multiply.outer([1.0, 0.01, 0.0, 0.0], residual)
+            psf_plane = np.multiply.outer(powers.mean(axis=0), psf)
 
     def polarizations(terms):
         return np.repeat(terms[None, :, None], len(widths), axis=2).astype(dtype)
@@ -112,6 +124,11 @@ def image_and_params(
     if checkerboard:
         mask[..., ::2, 1::2] = False
         mask[..., 1::2, ::2] = False
+    if large_scales:
+        # The searches for the largest scales start near the centre.
+        # The point scale reaches the far edge of the mask.
+        mask[:] = False
+        mask[..., 130:401, 130:401] = True
     image = xr.Dataset(
         {
             "SKY_RESIDUAL": (dims, polarizations(plane)),
@@ -149,6 +166,8 @@ def image_and_params(
             "scales": [0.0] if checkerboard else [0.0, 5.0, 15.0],
             "small_scale_bias": 0.3,
         }
+    if large_scales:
+        params["scales"] = [0.0, 240.0, 245.0, 250.0]
     largest = mask.reshape(-1, *shape).any(axis=0)
     return image, params, [int(largest.any(axis).sum()) for axis in (1, 0)]
 

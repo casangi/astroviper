@@ -257,7 +257,15 @@ class _MtmfsArrays:
         # place, else the half spectra of two of them are made at a time.
         kept = [min(n, int(20 * math.hypot(4, scales[-1]))) for n in image]
         if has_reach:
-            reach = [max(1, 2 * max(sides) - 1) for sides in zip(*boxes, strict=True)]
+            # The border excluded for a broad scale can put its search far
+            # from that of the point scale. Bound the box around all searches
+            # before cutting a border off any of them.
+            margin = 2 * math.ceil(scales[-1])
+            around = [
+                min(n, b + margin) if is_binary else n
+                for n, b in zip(image, box, strict=True)
+            ]
+            reach = [max(1, 2 * side - 1) for side in around]
             kept = [min(sides) for sides in zip(kept, reach, strict=True)]
         row, half_row = kept[1] * itemsize, 64 * math.ceil(n_groups / 2)
         is_in_place = 10 * half_row <= 11 * row
