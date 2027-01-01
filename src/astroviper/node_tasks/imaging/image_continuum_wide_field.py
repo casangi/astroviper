@@ -1740,7 +1740,12 @@ def taylor_region_functions_node(
             fft_backend=fft_backend,
             kernels=kernels,
         )
-        side_lobe = largest_side_lobe_of_terms(functions, factor, cell)
+        side_lobe = largest_side_lobe_of_terms(
+            functions,
+            factor,
+            cell,
+            processing_function_threads=processing_function_threads,
+        )
         records.append((region, len(factor), side_lobe))
         _add_seconds(timing, "T_region_functions", start)
         start = time.time()
@@ -1754,6 +1759,7 @@ def taylor_region_functions_node(
             }
         )
         write_cache_dataset(image_store, "region_functions", str(region), functions_xds)
+        del functions_xds, functions
         _add_seconds(timing, "T_write", start)
     timing_df = _timing_row(timing, IMAGING_TIMING_TOTAL_KEY, task_start)
     return {"region_records": records, "timing_node_tasks": timing_df}

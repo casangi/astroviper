@@ -384,7 +384,8 @@ and adds them to sums:
 - All Stokes planes clean the regions in one order, and only the PSFs of one region are in
   memory. `read_region(region)` gives them. The caller makes this function, so no processing
   function knows where the PSFs are kept.
-- The PSFs of a small image are whole, up to 2.5 GB for all regions. In a larger one they are
+- The PSFs of a small continuum image are whole, up to 2.5 GB for all regions. For one
+  channel the window follows the cube limit of 32 MB. In a larger image the PSFs are
   three regions wide, but reach at least eight clean beams to each side. With few channels and
   integrations the sidelobes are strong farther away, too, and what bright sources leave there
   can become false components. `make_regions` measures them in the PSF of the image, and warns.

@@ -65,7 +65,7 @@ _WINDOW_MAJOR_AXES = 8
 # source can be as strong as its main lobe: a model update that cleans below them takes them
 # for sources if the window does not hold them.
 _WHOLE_PSF_PIXELS = 2**23
-# The functions of a continuum image are stored, and only those of one region are in memory. So
+# With more than one channel the Taylor functions are stored one region at a time. So
 # they stay whole up to this many bytes for all regions and orders, less than half of what the
 # windows of an image of 7200 x 7200 pixels take with two Taylor terms. An image of 745 x 745
 # pixels with 56 regions and three terms is just below it.
@@ -195,8 +195,8 @@ def make_regions(
         - ``HALF_WINDOW_PIXELS`` ``(frequency, 2)``: half of the pixels of the window of a
           PSF along ``l`` and ``m``. The window is three regions wide, or 16 major axes of
           the clean beam if that is more. It holds the whole PSF, which is twice as wide as
-          the image, if those of all regions take at most 32 MB in a channel, or 2.5 GB with
-          all orders of the Taylor terms of a continuum image. If the PSF of a continuum image
+          the image, if all regions take at most 32 MB per channel. With several channels
+          in a continuum image the limit is 2.5 GB for all Taylor orders. If its PSF
           has strong side lobes beyond its window, a warning tells how strong they are.
 
         The coordinates ``l_window`` and ``m_window`` of the PSFs are the offsets from their
@@ -238,8 +238,16 @@ def make_regions(
     clean_beam = of_channels("beam_fit_params_point_spread_function").values
     # A fit that failed gives no number.
     major = np.nan_to_num(clean_beam[..., 0]).max(axis=1)
+    n_channels = (
+        None
+        if taylor_normalization_xds is None
+        else taylor_normalization_xds.sizes["image_channel"]
+    )
     n_half = np.array(
-        [_half_window(squares, beam / np.abs(step), n_taylor_terms) for beam in major]
+        [
+            _half_window(squares, beam / np.abs(step), n_taylor_terms, n_channels)
+            for beam in major
+        ]
     )
     if n_taylor_terms is not None:
         psf = of_channels("point_spread_function")[0, 0].transpose("l", "m")
@@ -334,13 +342,18 @@ def region_psf_bytes(
     beyond = np.abs(pointing_lm[:, None] - middle) - 0.5 * (last - first) * abs(cell)
     distance = np.hypot(*np.moveaxis(np.maximum(beyond, 0.0), -1, 0))
     n_region = np.count_nonzero((distance < beam_radius).any(axis=0))
-    psf_shape = tuple(2 * _half_window(squares, beam_major_pixels, n_taylor_terms))
+    psf_shape = tuple(
+        2
+        * _half_window(
+            squares, beam_major_pixels, n_taylor_terms, img_xds.sizes.get("frequency")
+        )
+    )
     n_order = 1 if n_taylor_terms is None else 2 * n_taylor_terms - 1
     n_bytes = n_region * n_order * np.prod(psf_shape) * np.dtype(np.float32).itemsize
     return int(n_bytes), psf_shape
 
 
-def _half_window(squares, beam_major_pixels, n_taylor_terms=None):
+def _half_window(squares, beam_major_pixels, n_taylor_terms=None, n_channels=None):
     """``[2]`` half of the pixels of the window of a PSF along ``l`` and ``m``. The major axis
     (FWHM) of the clean beam in pixels is one number, or one for each axis. A continuum image
     has a number of Taylor terms."""
@@ -348,7 +361,8 @@ def _half_window(squares, beam_major_pixels, n_taylor_terms=None):
     # No two pixels of the image are farther from each other.
     whole = np.max(last, axis=0)
     n_most = _WHOLE_PSF_PIXELS
-    if n_taylor_terms is not None:
+    # A single channel with one term has the same PSF extent as a plane of a cube.
+    if n_taylor_terms is not None and (n_channels, n_taylor_terms) != (1, 1):
         # The functions of all orders, in single precision.
         n_most = _WHOLE_FUNCTIONS_BYTES / (4 * (2 * n_taylor_terms - 1))
     # An application knows the number of squares before the run, but not that of the regions.

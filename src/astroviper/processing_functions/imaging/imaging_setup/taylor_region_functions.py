@@ -46,6 +46,7 @@ from astroviper.processing_functions.imaging.gridders.anti_alias.gridder_anti_al
     GridderAntiAlias,
 )
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
+    anti_alias_kernel_arguments,
     make_gridding_kernel,
 )
 from astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions import (
@@ -60,6 +61,7 @@ from astroviper.processing_functions.imaging.normalization.weight_matrix import 
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     get_frequency_map,
 )
+from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
 from astroviper.processing_functions.imaging.weight_statistics import (
     BLOCK_SAMPLES,
     valid_sample_mask,
@@ -354,18 +356,25 @@ def make_taylor_region_functions(
         window_xds, (1, 2 * n_terms - 1, 1), True, _FFT_PADDING, np.complex128
     )
     gcf_xds = make_gridding_kernel(fft_padding=_FFT_PADDING)
+    _, support, *_ = anti_alias_kernel_arguments(gcf_xds)
+    # Cells of the grid for each wavelength.
+    cells = np.abs(window_xds.xr_img.get_lm_cell_size()) * shape[-2:]
     image_frequency = taylor_normalization_xds.image_channel.values
     sums = np.zeros(shape, np.complex128)
-    grid = np.empty((1, 1, 1, *shape[-2:]), np.complex128)
+    grid = np.zeros((1, 1, 1, *shape[-2:]), np.complex128)
     for channel in np.flatnonzero(part):
-        grid[:] = 0.0
         normalization = np.zeros((1, 1, 1))
+        longest = np.zeros(2)
         for samples_xds, weight in _samples_of_channel(
             region_weights.values(),
             image_frequency[channel],
             place,
             None if round_beam is None else (round_beam[0], round_beam[1][channel]),
         ):
+            # A baseline without data can have no coordinates.
+            uv = np.abs(samples_xds.UVW.values[..., :2])
+            uv = np.nanmax(uv, axis=(0, 1), initial=0.0) / SPEED_OF_LIGHT
+            longest = np.maximum(longest, uv * samples_xds.frequency.values.max())
             GridderAntiAlias.grid_uv_sampling(
                 samples_xds,
                 window_xds,
@@ -382,15 +391,22 @@ def make_taylor_region_functions(
                 processing_function_threads,
                 kernels=kernels,
             )
-        if not normalization.any():
-            # It has a part only because of the splines.
-            continue
-        # The weights are real, and so is their grid.
-        on_grid = grid[0, 0, 0].real
-        on_grid *= part[channel] / normalization.item()
-        for of_order in sums[0, :, 0]:
-            of_order.real += on_grid
-            on_grid *= x[channel]
+        # The baselines reach only the middle of the grid, mostly less than a quarter of it.
+        reach = np.minimum(np.ceil(longest * cells), shape[-2:]).astype(int) + support
+        filled = tuple(
+            slice(max(0, n // 2 - of_axis), n // 2 + of_axis + 1)
+            for n, of_axis in zip(shape[-2:], reach, strict=True)
+        )
+        # A channel without weight has a part only because of the splines.
+        if normalization.any():
+            _add_to_orders(
+                sums[0, :, 0][:, *filled],
+                grid[0, 0, 0][filled],
+                part[channel] / normalization.item(),
+                x[channel],
+                processing_function_threads,
+            )
+        grid[0, 0, 0][filled] = 0.0
     del grid
     if not sums.any():
         raise ValueError(
@@ -430,6 +446,19 @@ def make_taylor_region_functions(
     return functions[: 2 * len(factor) - 1].astype(np.float32), factor
 
 
+def _add_to_orders(sums, grid, factor, x, processing_function_threads):
+    """Add ``factor * x**order * grid`` to each of the ``sums`` ``[order, u, v]``, in place. The
+    weights are real, and so is their ``grid``."""
+
+    def add_rows(rows):
+        on_grid = grid[rows].real * factor
+        for of_order in sums:
+            of_order[rows].real += on_grid
+            on_grid *= x
+
+    for_row_blocks(add_rows, grid.shape, processing_function_threads)
+
+
 def _samples_of_channel(region_weights, image_frequency, place, round_beam):
     """What a gridder takes of an image channel, for each of ``region_weights`` with data of
     it: a dataset with the axes ``time``, ``frequency`` and ``polarization`` and baselines
@@ -448,6 +477,8 @@ def _samples_of_channel(region_weights, image_frequency, place, round_beam):
             distance = np.hypot(*(weights_xds.POINTING_LM.values - place).T)
             beam = np.nan_to_num(np.interp(distance, *round_beam, right=0.0))
             times = np.flatnonzero(beam)
+            if not len(times):
+                continue
             weight = weight[times] * np.float32(beam[times] ** 2)[:, None, None]
         # The phase of a sample is u (l - l0) + v (m - m0) + w (s . s0 - 1) turns.
         phase_center = weights_xds.PHASE_CENTER_LM.values[times]
@@ -480,7 +511,11 @@ def _factor_of(at_peak):
 
 
 def largest_side_lobe_of_terms(
-    functions, factor, cell, psf_fitting_method="astroviper"
+    functions,
+    factor,
+    cell,
+    psf_fitting_method="astroviper",
+    processing_function_threads=1,
 ):
     """The largest side lobe of a source with any spectrum in one region, counted in all terms.
 
@@ -504,19 +539,27 @@ def largest_side_lobe_of_terms(
     beam, side_lobe = fit_main_lobe(functions[0], cell, psf_fitting_method)
     if n_terms == 1:
         return side_lobe
-    # The size of the response of a source with the size 1 is at most the norm of its matrix,
-    # which the sum of all squares limits from above.
     inverse = np.linalg.inv(factor)
     orders = np.add.outer(np.arange(n_terms), np.arange(n_terms))
-    is_beside = _beyond_main_lobe(functions.shape[1:], cell, beam)
-    # [t, q, pixel]
-    response = np.einsum(
-        "ta,abp,qb->tqp", inverse, functions[:, is_beside][orders], inverse
-    )
-    squares = np.einsum("tqp,tqp->p", response, response)
-    largest = squares.max(initial=0.0)
+
+    def response_of(values):
+        """``[t, q, pixel]`` for ``values`` ``[order, pixel]`` of the functions."""
+        return np.einsum("ta,abp,qb->tqp", inverse, values[orders], inverse)
+
+    # The size of the response of a source with the size 1 is at most the norm of its matrix,
+    # which the sum of all squares limits from above.
+    squares = np.zeros(functions.shape[1:])
+
+    def add_squares(rows):
+        is_beside = _beyond_main_lobe(functions.shape[1:], cell, beam, rows)
+        response = response_of(functions[:, rows][:, is_beside])
+        squares[rows][is_beside] = np.einsum("tqp,tqp->p", response, response)
+
+    for_row_blocks(add_squares, squares.shape, processing_function_threads)
+    largest = squares.max()
     if largest > side_lobe**2:
-        response = response[..., squares >= max(largest / n_terms, side_lobe**2)]
+        is_large = squares >= max(largest / n_terms, side_lobe**2)
+        response = response_of(functions[:, is_large])
         norms = np.abs(np.linalg.eigvalsh(np.moveaxis(response, -1, 0)))
         side_lobe = max(side_lobe, float(norms.max()))
     return side_lobe
@@ -571,12 +614,13 @@ def install_taylor_regions(
     }
 
 
-def _beyond_main_lobe(shape, cell, beam):
-    """``[l, m]`` bool: the pixels beyond 1.5 widths of the ``beam`` ``[major, minor, pa]``
-    around the pixel ``n // 2``."""
+def _beyond_main_lobe(shape, cell, beam, rows):
+    """``[l, m]`` bool for some ``rows`` of an image: the pixels beyond 1.5 widths of the
+    ``beam`` ``[major, minor, pa]`` around the pixel ``n // 2``."""
     l, m = (  # noqa: E741
         step * (np.arange(n) - n // 2) for step, n in zip(cell, shape, strict=True)
     )
+    l = l[rows]  # noqa: E741
     sine, cosine = np.sin(beam[2]), np.cos(beam[2])
     along = np.add.outer(l * sine, m * cosine) / beam[0]
     across = np.subtract.outer(l * cosine, m * sine) / beam[1]

@@ -514,6 +514,30 @@ def test_local_tasks_share_only_the_slots_of_the_scheduler(
     )
 
 
+@pytest.mark.parametrize("options", [{}, MOSAIC])
+def test_one_channel_has_the_psf_windows_of_a_cube(options):
+    """Between the two storage limits, the band can keep whole functions. A single
+    channel should never need a larger transform than the same channel of a cube."""
+    from astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions import (
+        region_psf_bytes,
+    )
+
+    band = image(1024)
+    channel = band.isel(frequency=[0])
+    params = config(n_terms=1, deconvolver="hogbom", **options)
+    size = params["cycle_control_params"]["psf_region_size"]
+    _, cube = region_psf_bytes(channel, size, np.inf, np.zeros((1, 2)))
+    _, continuum = region_psf_bytes(
+        channel, size, np.inf, np.zeros((1, 2)), n_taylor_terms=1
+    )
+    assert continuum == cube
+    assert max(cube) < 1024
+    _, window = continuum_task_memory._regions(channel, params)
+    assert tuple(window) == cube
+    _, whole = continuum_task_memory._regions(band, params)
+    assert whole == [2048, 2048]
+
+
 def test_single_channel_with_synchronous_regions():
     """One channel of a field has many regional PSFs but only one task at a time."""
     resources = {

@@ -643,7 +643,13 @@ def _regions(img_xds, config):
     )
 
     size = config["cycle_control_params"]["psf_region_size"]
-    _, window = region_psf_bytes(img_xds, size, np.inf, np.zeros((1, 2)))
+    _, window = region_psf_bytes(
+        img_xds,
+        size,
+        np.inf,
+        np.zeros((1, 2)),
+        n_taylor_terms=config["image_params"]["n_taylor_terms"],
+    )
     return region_squares(img_xds, size), [int(n) for n in window]
 
 
