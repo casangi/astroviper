@@ -177,6 +177,47 @@ def test_a_run_that_ends_with_an_earlier_sky_model_says_so_once(
         assert statistics["stop_description"] == "Imaging cycles diverged"
 
 
+def test_a_mask_with_pixels_outside_the_beam(one_source, tmp_path):
+    mask = np.ones(one_source["image_params"]["image_size"], dtype=bool)
+    mask[::3, ::2] = False
+    path = tmp_path / "clean.npy"
+    np.save(path, mask)
+    image_xds, result = image(
+        one_source, tmp_path, clean_mask=str(path), primary_beam_limit=0.2
+    )
+    left = np.count_nonzero(mask & (image_xds.PRIMARY_BEAM.values[0, 0, 0] < 0.2))
+    assert 0 < left < mask.sum()
+    for fields in result["residual_statistics"].values():
+        assert fields["clean_mask_pixels_left_out"] == left
+    (warning,) = result["warnings"]
+    assert warning.startswith(f"{left} pixels of clean_mask")
+    assert "primary_beam_limit=0.2" in warning
+
+
+def test_a_strong_source_below_the_beam_limit(tmp_path):
+    pixel = (24, 23)
+    arguments = continuum.write_wide_field(
+        tmp_path,
+        ((pixel, ((100.0, 0.0, 0.0, 0.0),)),),
+        (("first", FREQUENCY, 3),),
+        n_taylor_terms=1,
+    )
+    image_xds, result = image(
+        arguments,
+        tmp_path,
+        deconvolver="hogbom",
+        primary_beam_limit=0.7,
+        cycle_control_params={**CONTROLS, "max_cycles": 1},
+    )
+    response = image_xds.PRIMARY_BEAM.values[0, 0, 0, *pixel]
+    assert 0.01 < response < 0.7
+    fields = result["residual_statistics"][Key(0, 0, 0)]
+    assert fields["uncleaned_primary_beam"] == pytest.approx(response)
+    assert fields["uncleaned_residual"] == pytest.approx(100 * response, rel=0.02)
+    (warning,) = result["warnings"]
+    assert "strongest residual of Stokes I" in warning and "ra_dec" in warning
+
+
 def test_an_error_in_the_middle_of_a_run(one_source, tmp_path, monkeypatch):
     """The caches go, also those that the next graph would have read."""
     append, found = node_tasks.imaging.continuum_wide_field_append_node, []

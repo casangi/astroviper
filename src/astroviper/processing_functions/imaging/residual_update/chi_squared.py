@@ -415,12 +415,17 @@ def return_to_best_taylor_sky(sky_xds, history, stop_codes=None, has_two_levels=
         Whether it is the best one. The residual image does not belong to it then, so another
         residual update must follow.
     """
-    if not _channels_that_return(history, stop_codes, has_two_levels):
-        return sky_xds, False
-    warning = warning_of_best_taylor_sky(history)
-    if warning is not None:
-        logger.warning(warning)
-    return history[_CONTINUUM_CHANNEL]["model"], True
+    returned = bool(_channels_that_return(history, stop_codes, has_two_levels))
+    kept = history[_CONTINUUM_CHANNEL]
+    # A return before another level is provisional. Only at the final stop
+    # test do we know whether a model update at that level replaced it.
+    if (returned and kept["stop_code"] is not None) or (
+        stop_codes is not None and kept["stop_code"] is None
+    ):
+        warning = warning_of_best_taylor_sky(history)
+        if warning is not None:
+            logger.warning(warning)
+    return (kept["model"], True) if returned else (sky_xds, False)
 
 
 def warning_of_best_taylor_sky(history):
@@ -437,13 +442,17 @@ def warning_of_best_taylor_sky(history):
         ``None`` if they do not.
     """
     kept = history[_CONTINUUM_CHANNEL]
+    last, after = kept["last"], kept["n_last"]
     if kept["stop_code"] is None:
-        return None
+        after = kept["one_level_after"]
+        if after is None or kept["n_last"] >= after:
+            return None
+        last = kept["chi_squared_before_return"]
     return (
         f"The imaging cycles end with the sky model of {kept['n_best']} model updates, "
         f"because the residual visibilities got larger after that: their chi squared, "
         f"with the imaging weights, was {kept['smallest']:.6g} then, and is "
-        f"{kept['last']:.6g} after {kept['n_last']}."
+        f"{last:.6g} after {after}."
     )
 
 
@@ -499,7 +508,11 @@ def _channels_that_return(history, stop_codes, has_two_levels):
                 and stop_codes is None
                 and kept["one_level_after"] is None
             ):
-                kept.update(one_level_after=kept["n_last"], n_grown=0)
+                kept.update(
+                    one_level_after=kept["n_last"],
+                    chi_squared_before_return=kept["last"],
+                    n_grown=0,
+                )
                 kept.update(last=kept["smallest"], n_last=kept["n_best"])
             else:
                 kept["stop_code"] = max(codes)

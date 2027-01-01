@@ -447,6 +447,8 @@ ONE_LEVEL = {"refinement_fraction": None}
         (2, DEEP | ONE_LEVEL, [0, 1, 2, 3, 4, 2], None, "diverged"),
         # after one if a limit ends the cycles there.
         (2, DEEP | ONE_LEVEL | {"max_cycles": 3}, [0, 1, 2, 3, 2], None, "max_cycles"),
+        # The cycles end just as the best model comes back for the second level.
+        (0, {"max_cycles": 2}, [0, 1, 2, 0], 2, "max_cycles"),
         # Only the lower level of the known sources is too deep: one level converges.
         (0, {"max_cycles": 4}, [0, 1, 2, 0, 3, 4], 2, "max_cycles"),
         # One level is too deep, too.
@@ -468,6 +470,7 @@ def test_a_sky_model_that_gets_worse(
     warnings = []
     monkeypatch.setattr(logger, "warning", warnings.append)
     files, results, values = continuum.keep_in_memory(), [None], []
+    imaging_values = []
     while not values or results[-1]["outcome"] != "converged":
         normalization_xds = right_xds if len(values) < n_right else wrong_xds
         of_call = products | {"taylor_normalization_xds": normalization_xds}
@@ -483,6 +486,7 @@ def test_a_sky_model_that_gets_worse(
             )
         )
         values.append(float(img_xds.CHI_SQUARED.sum()))
+        imaging_values.append(float(img_xds.CHI_SQUARED_IMAGING.sum()))
 
     outcomes = [
         "continue" if after > before else "repeat"
@@ -508,6 +512,10 @@ def test_a_sky_model_that_gets_worse(
         assert statistics["n_model_updates_kept"] == n_kept
         (warning,) = warnings
         assert f"with the sky model of {n_kept} model updates" in warning
+        if one_level_after == max(updates):
+            assert warning.endswith(
+                f"{imaging_values[-2]:.6g} after {one_level_after}."
+            )
 
 
 def test_a_run_that_converges_keeps_every_bit(prepared, monkeypatch):

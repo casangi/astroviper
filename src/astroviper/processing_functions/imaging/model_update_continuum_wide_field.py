@@ -785,6 +785,9 @@ def model_update_continuum_wide_field(
         resolve_max_cycles,
         update_counts,
     )
+    from astroviper.processing_functions.imaging.utils.wide_field_record import (
+        continuum_beam_record,
+    )
 
     cycle_control_params = complete_cycle_control_params(
         cycle_control_params,
@@ -936,6 +939,17 @@ def model_update_continuum_wide_field(
             cycle_control_state = next_state
         timing["T_cycle_control"] = time.time() - start
 
+    first = (model_history or {}).get("first_residual")
+    if outcome == "converged" or (model_history is None and outcome == "continue"):
+        first = continuum_beam_record(
+            img_xds,
+            image_data_group_in_name,
+            taylor_normalization_xds,
+            cycle_control_params,
+            auto_mask_params is not None,
+            first,
+            residual_statistics if outcome == "converged" else None,
+        )
     if outcome == "continue":
         start = time.time()
         residual = img_xds[
@@ -989,7 +1003,11 @@ def model_update_continuum_wide_field(
         "sky_xds": sky_xds,
         "cycle_control_state": cycle_control_state,
         "auto_mask_state": auto_mask_state,
-        "model_history": {"model_step": model_step, "best_models": best_models},
+        "model_history": {
+            "model_step": model_step,
+            "best_models": best_models,
+            "first_residual": first,
+        },
         "imaging_dict": imaging_dict,
         "residual_statistics": residual_statistics,
         "timing_model_update": pd.DataFrame([timing]),

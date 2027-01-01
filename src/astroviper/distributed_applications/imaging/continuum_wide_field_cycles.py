@@ -565,12 +565,24 @@ def run_wide_field_cycles(
     }
     if "weight_sums_xds" in setup:
         record["weight_sums_xds"] = setup["weight_sums_xds"]
+    from astroviper.processing_functions.imaging.utils.wide_field_record import (
+        beam_warnings,
+    )
+
+    warnings = beam_warnings(
+        record["residual_statistics"],
+        params["cycle_control_params"]["primary_beam_limit"],
+        continuum=True,
+    )
+    for message in warnings:
+        logger.warning(message)
     of_best_sky = warning_of_best_taylor_sky(
         last_result["model_history"]["best_models"]
     )
     return record | {
         "warnings": [
             *final["static_xds"].attrs["taylor_terms"]["warnings"],
+            *warnings,
             *(text for text in (of_best_sky, of_prediction) if text is not None),
         ],
         "static_xds": final["static_xds"],
