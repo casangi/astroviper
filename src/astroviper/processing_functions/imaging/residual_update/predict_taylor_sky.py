@@ -103,7 +103,11 @@ def predict_taylor_sky(
         As for
         :func:`~astroviper.processing_functions.imaging.residual_update.predict_sky_model.predict_sky_model_visibilities`.
         The brightest pixels are those with the largest value of the sky model times the
-        primary beam in any channel of the image: the same ones in each part of the data.
+        primary beam in any channel of the image: the same ones in each part of the data. If
+        the data have the effects of wide channels or long integrations, which the degridder
+        leaves out, this value is multiplied by its error at the place of the pixel for the
+        baselines and the phase centres of ``ps_xdt``: each part of the data then has its own
+        pixels, far from its phase centres also fainter ones.
         An application gives ``n_dft_pixels``. Without it the number is that for the
         channel of ``ps_xdt`` with the most data.
     fft_backend : str, optional
@@ -165,6 +169,9 @@ def predict_taylor_sky(
         if degridder is not None:
             # One column of pixels in sky-list order. The selector
             # scans rows in bounded blocks and breaks ties in this order.
+            error = degridder.error_of_pixels()
+            if error is not None:
+                brightness = brightness * error
             direct = brightest_pixels(brightness[None, :, None], params["n_dft_pixels"])
             is_gridded = ~direct[:, 0]
     try:
@@ -232,7 +239,7 @@ def largest_gridded_prediction(predictions):
     ----------
     predictions : iterable of dict or None
         ``gridded_prediction`` of :func:`predict_taylor_sky` for each part, ``None`` where the
-        direct sum predicted all pixels. The pixels of the degridder are the same in all.
+        direct sum predicted all pixels.
 
     Returns
     -------

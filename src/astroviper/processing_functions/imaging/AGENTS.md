@@ -195,6 +195,11 @@ parallactic angle. A cube and a continuum image (`ImagerContinuumMvcWideField`, 
   frequencies (`groups_of_tables(..., is_interpolated=True)`): with a fixed distance the
   error is larger than the tolerance where a beam model has a bend, which is at each of
   its own frequencies. The two tables of a channel have at most 2 GiB together.
+- The degridder leaves out the mean over a wide channel or a long integration. With these
+  effects the direct sum of a sky with Taylor terms gets the pixels of the largest error, the
+  brightness times `error_of_pixels`. A galaxy of 33000 pixels with sources up to 35 arcmin
+  away, seen by the A and B configurations of the VLA, needs four times fewer pixels in the
+  sum for the same accuracy.
 - The default of `n_dft_pixels` depends on the visibilities of a whole channel
   (`resolve_visibility_prediction_params`). So the check of the application finds it, and
   all tasks get the same number.

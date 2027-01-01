@@ -1039,7 +1039,9 @@ def imaging_cycle(
 
         Of the ``data_effects`` the degridder has the aberration only. The pixels that go
         through it do not get the mean over a channel or its smoothing, nor the mean over an
-        integration. A larger ``n_dft_pixels`` keeps these effects.
+        integration. A larger ``n_dft_pixels`` keeps these effects. In a continuum image with
+        these effects the sum gets the pixels for which the degridder would make the largest
+        error, and far from the phase centres these can be faint.
 
         The degridder takes the mean of the pointings and of the parallactic angles of
         two antennas. If they differ, its error is larger than the tolerance: for the

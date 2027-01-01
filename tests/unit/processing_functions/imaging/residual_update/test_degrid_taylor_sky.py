@@ -232,6 +232,9 @@ def test_the_brightest_pixels_are_the_same_for_each_part_of_the_data(
         def release(self):
             released.append(self)
 
+        def error_of_pixels(self):
+            return None
+
         def add_pixels(self, visibilities, pixels):
             chosen.append(~pixels)
             return {"error": np.array([np.nan]), "frequency": np.array([1.2e9])}, {}
@@ -283,6 +286,97 @@ def test_the_brightest_pixels_are_the_same_for_each_part_of_the_data(
     with pytest.raises(KeyError, match="4000 pixels .*taylor_normalization_xds"):
         predict((ps_xdt, img_xds, products), sky_xds, n_dft_pixels=50)
     predict((ps_xdt, img_xds, products), sky_xds, n_dft_pixels=4000)
+
+
+EFFECTS = {
+    "channel_width": {"channel_width": 2e7},
+    "hanning_smoothing": {"channel_width": 2e7, "hanning_smoothing": True},
+    "uvw_rotation": {"uvw_rotation": [1e-3, 2e-2, 1e-2]},
+}
+
+
+@pytest.fixture(params=list(EFFECTS))
+def observe_with_effect(observe, request):
+    """An observation with wide channels or long integrations, and with about the primary beam
+    of its antennas."""
+
+    def make():
+        ps_xdt, _, products = observation = observe()
+        for ms_name, response in products["antenna_responses"].items():
+            effects = {k: np.array(v) for k, v in EFFECTS[request.param].items()}
+            if "uvw_rotation" in effects:
+                n_time = ps_xdt[ms_name].sizes["time"]
+                effects["uvw_rotation"] = np.tile(effects["uvw_rotation"], (n_time, 1))
+            response.update(effects)
+        normalization_xds = products["taylor_normalization_xds"]
+        l, m = np.meshgrid(  # noqa: E741
+            normalization_xds.l_raster, normalization_xds.m_raster, indexing="ij"
+        )
+        normalization_xds.PRIMARY_BEAM[:] = sum(
+            0.5 * np.exp(-((l - of_l) ** 2 + (m - of_m) ** 2) / 0.0155**2)
+            for of_l, of_m in ((0.0, 0.0), (0.012, 0.004))
+        )
+        return observation
+
+    return make
+
+
+def test_the_direct_sum_gets_the_pixels_with_the_largest_error(
+    observe_with_effect, monkeypatch
+):
+    """The degridder leaves out the mean over a wide channel or a long integration. This error
+    grows with the distance from the phase centre: some faint pixels there have more of it than
+    brighter ones at the centre."""
+    observation = observe_with_effect()
+    sky_xds = make_sky(observation[1])
+    exact = predict(observation, sky_xds, predict="dft")
+
+    def error():
+        found = predict(observation, sky_xds, n_dft_pixels=2000)
+        return max(of_ms.max() for of_ms in errors(found, exact).values())
+
+    by_error = error()
+    monkeypatch.setattr(
+        degrid_taylor_sky.TaylorDegridder, "error_of_pixels", lambda self: None
+    )
+    by_brightness = error()
+    assert by_error < 0.8 * by_brightness
+
+
+def test_the_error_in_a_pixel(observe, observe_with_effect, monkeypatch):
+    """What an effect takes of a source, from exact sums with it and without it."""
+    l_index, m_index = np.array([[36, 20, 36, 5, 60, 70], [50, 39, 70, 39, 70, 5]])
+    found, error_of_pixels = (
+        [],
+        degrid_taylor_sky.TaylorDegridder.error_of_pixels,
+    )
+    monkeypatch.setattr(
+        degrid_taylor_sky.TaylorDegridder,
+        "error_of_pixels",
+        lambda self: found.append(error_of_pixels(self)),
+    )
+
+    def make_sources(img_xds, pixels):
+        flux = np.zeros((l_index[pixels].size, N_TAYLOR_TERMS, 4))
+        flux[:, 0, 0] = 1.0
+        return make_sky_xds(img_xds, l_index[pixels], m_index[pixels], flux)
+
+    with_effect, without = observe_with_effect(), observe()
+    predict(with_effect, make_sources(with_effect[1], slice(None)), n_dft_pixels=1)
+    for pixel, error in enumerate(found[0]):
+        sky_xds = make_sources(without[1], slice(pixel, pixel + 1))
+        exact, expected = (
+            np.concatenate([of_ms[:, :, :4] for of_ms in of_sets.values()])
+            for of_sets in (
+                predict(observation, sky_xds, predict="dft")
+                for observation in (without, with_effect)
+            )
+        )
+        loss = np.sqrt(
+            np.mean(np.abs(expected - exact) ** 2) / np.mean(np.abs(exact) ** 2)
+        )
+        # For the nearest phase centre and the mean of all directions.
+        assert 0.4 * loss < error < 3.5 * np.hypot(loss, 1e-3), (pixel, loss, error)
 
 
 def test_the_direct_sum_where_there_can_be_no_table(observe, monkeypatch):

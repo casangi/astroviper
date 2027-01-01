@@ -24,7 +24,8 @@ differences:
   frequencies, so ``V_1`` and ``V_2`` differ only where the beams change in another way.
 
 The error of the degridder is measured for the channel of the data that is farthest from its
-tables.
+tables. It also says in which pixels it would make the largest error
+(:meth:`TaylorDegridder.error_of_pixels`), for the choice of those of the direct sum.
 """
 
 import time
@@ -33,6 +34,8 @@ from typing import NamedTuple
 import numpy as np
 import toolviper.utils.logger as logger
 import xarray as xr
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
+from scipy.spatial import cKDTree
 
 from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
     select_transform_matrix,
@@ -62,6 +65,8 @@ from astroviper.processing_functions.visibility_prediction.image_point_sources i
     STOKES,
 )
 
+# Lengths of baselines that stand for all of a Measurement Set in error_of_pixels.
+_N_LENGTHS = 16
 # Of a pixel in the images of the four correlations, in single precision.
 _BYTES_OF_PIXEL = len(STOKES) * np.dtype(np.complex64).itemsize
 
@@ -289,6 +294,60 @@ class TaylorDegridder(Degridder):
             "table_distance": distance,
         }
         return measured, self.timing
+
+    def error_of_pixels(self):
+        """``[n_pixel]``, the error of the degridder for a source of 1 Jy in each pixel of the
+        sky, rms: the tolerance, and what the mean over a channel, or its smoothing, and the
+        mean over an integration take of the source. So the direct sum can get the pixels with
+        the largest errors. ``None`` if the data have no such effect: it is then the same in
+        all pixels.
+
+        With the distance ``theta`` from the nearest phase centre and the length ``b`` of a
+        baseline along u and v, in m, the small losses are::
+
+            (pi b theta B / c)^2 / 6                of a channel with the width B,
+            (pi b theta B / c)^2                    if such channels were smoothed,
+            (pi b theta nu r / c)^2 / 12            of an integration with the turn r,
+
+        the last one for the mean of all directions of the baseline."""
+        lm = np.stack(
+            [
+                self.sky_model.l[self.sky_model.l_index],
+                self.sky_model.m[self.sky_model.m_index],
+            ],
+            axis=-1,
+        )
+        squares, n_samples = np.zeros(len(lm)), 0
+        for ms_name, of_ms in self.data.items():
+            response = of_ms.antenna_response
+            is_used = self.is_used[ms_name].any(axis=(2, 3))
+            if not is_used.any():
+                continue
+            width = np.max(response.get("channel_width", 0.0))
+            factor = (
+                1.0 if np.any(response.get("hanning_smoothing", False)) else 1.0 / 6.0
+            )
+            turn = response.get("uvw_rotation", np.zeros((1, 3)))
+            turn_squared = np.nanmean(np.sum(turn**2, axis=-1))
+            per_square = (np.pi / SPEED_OF_LIGHT) ** 2 * (
+                factor * width**2 + of_ms.frequency.mean() ** 2 * turn_squared / 12.0
+            )
+            phase_center = self.ps_xdt[ms_name][
+                "tangent_plane_geometry_xds"
+            ].PHASE_CENTER_LM.values
+            phase_center = np.unique(
+                phase_center[np.isfinite(phase_center).all(axis=1)], axis=0
+            )
+            distance, _ = cKDTree(phase_center).query(lm)
+            length = np.hypot(*np.moveaxis(of_ms.uvw[is_used][:, :2], -1, 0))
+            length = np.nanquantile(length, (np.arange(_N_LENGTHS) + 0.5) / _N_LENGTHS)
+            loss = -np.expm1(-per_square * (distance[:, None] * length) ** 2)
+            count = np.count_nonzero(is_used)
+            squares += count * np.mean(loss**2, axis=1)
+            n_samples += count
+        if not squares.any():
+            return None
+        return np.sqrt(self.tolerance**2 + squares / n_samples)
 
     def _channel_to_measure(self):
         """The number of the channel with used samples that is farthest from its tables, and
