@@ -78,8 +78,12 @@ def model_update_by_regions_bytes(
         window = (stop - start + 2 * border).max(axis=0)
         # The residual, the components and the mask.
         of_window = (2 * itemsize + 1) * int(np.prod(window))
-        # malloc can still have the arrays of the window beside these.
+        # malloc can still have the arrays of the window beside these, and those of the
+        # statistics at the end of its clean: each thread that cleans a plane keeps its own.
         of_response = _response_bytes((last - first).max(axis=0), psf_shape, itemsize)
+        of_response += residual_statistics_bytes(
+            (1, 1, 1, *window.tolist()), processing_function_threads
+        )
     of_psf = itemsize * int(np.prod((2 if has_double_size_psf else 1) * window))
     of_deconvolver = deconvolver_bytes(
         deconvolver,
