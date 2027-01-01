@@ -523,6 +523,9 @@ def run_wide_field_cycles(
             stage_kind="imaging_cycle",
         )
         fit.append((n_cycles, last_result["chi_squared"], last_result["n_valid"]))
+        if number == 0:
+            # Flags can leave much less to do for one image channel than for another.
+            tasks = _tasks(image_channels, len(tasks), last_result["n_valid"])
         if of_prediction is None and last_result["warning_of_prediction"] is not None:
             of_prediction = last_result["warning_of_prediction"]
             logger.warning(of_prediction)
@@ -667,13 +670,36 @@ def _record_peak(peak_memory, stage, timing_df):
         peak_memory[stage] = max(peak, peak_memory.get(stage, 0))
 
 
-def _tasks(image_channels, n_tasks):
-    """The image channels, which stand side by side in the band, divided into tasks."""
+def _tasks(image_channels, n_tasks, work=None):
+    """The image channels, which stand side by side in the band, divided into tasks: with
+    ``work``, a number for each image channel, so that the largest sum of a task is as small
+    as possible, else with as many image channels each."""
     parts = np.array_split(np.arange(len(image_channels)), n_tasks)
+    if work is not None:
+        parts = np.split(np.arange(len(image_channels)), _ends_of_tasks(work, n_tasks))
     return [
         {"image_channels": [image_channels[number] for number in part]}
         for part in parts
     ]
+
+
+def _ends_of_tasks(work, n_tasks):
+    """Where to divide a list of numbers into ``n_tasks`` parts, none of them empty, with the
+    smallest largest sum."""
+    n = len(work)
+    total = np.append(0.0, np.cumsum(work, dtype=float))
+    # largest[i] is the largest sum with the first i numbers in the parts so far.
+    largest, starts = np.append(np.inf, total[1:]), []
+    for _ in range(n_tasks - 1):
+        # [i, j]: the next part has the numbers from j to i.
+        of_next = np.maximum(largest, total[:, None] - total)
+        of_next[np.triu_indices(n + 1)] = np.inf
+        starts.append(of_next.argmin(axis=1))
+        largest = of_next.min(axis=1)
+    ends = [n]
+    for of_part in reversed(starts):
+        ends.insert(0, int(of_part[ends[0]]))
+    return ends[:-1]
 
 
 def _finish_image(image_store, static_xds, config, ps_xdt):

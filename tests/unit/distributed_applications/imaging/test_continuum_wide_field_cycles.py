@@ -2,6 +2,7 @@
 image channels: what they do with the data, with their files and after an error."""
 
 import inspect
+import itertools
 import shutil
 
 import numpy as np
@@ -452,3 +453,27 @@ def test_a_refused_call_leaves_the_old_image(options, message, one_source, tmp_p
     with pytest.raises(ValueError, match=message):
         image(one_source, tmp_path, overwrite=True, **options)
     assert list(xr.open_zarr(image_store)) == ["SKY"]
+
+
+def test_the_tasks_get_about_the_same_work():
+    """The channels stay side by side, and no task is empty."""
+
+    def sums(work, n_tasks):
+        tasks = cycles._tasks(range(len(work)), n_tasks, work)
+        numbers = [task["image_channels"] for task in tasks]
+        assert all(numbers) and sum(numbers, []) == list(range(len(work)))
+        return [sum(work[number] for number in of_task) for of_task in numbers]
+
+    rng = np.random.default_rng(2)
+    for work in (
+        [0, 0, 0, 0, 7, 0],
+        [5, 1, 1, 1, 5, 5],
+        rng.integers(0, 9, 8).tolist(),
+    ):
+        for n_tasks in range(1, len(work) + 1):
+            divisions = itertools.combinations(range(1, len(work)), n_tasks - 1)
+            best = min(
+                max(sum(part) for part in np.split(np.array(work), ends))
+                for ends in divisions
+            )
+            assert max(sums(work, n_tasks)) == best
