@@ -408,6 +408,9 @@ def test_the_files_of_fits(run, one_source, tmp_path):
     header = fits.getheader(tmp_path / "field" / "SKY_RESTORED_FLAT_SKY.tt0.fits")
     in_degrees = [header[name] for name in ("BMAJ", "BMIN", "BPA")]
     np.testing.assert_allclose(in_degrees, np.degrees(beam), rtol=1e-6)
+    assert header["BUNIT"] == "Jy/beam"
+    number = fits.getheader(tmp_path / "field" / "N_TAYLOR_TERMS.fits")
+    assert "BUNIT" not in number
 
 
 @pytest.mark.parametrize(

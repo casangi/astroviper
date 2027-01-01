@@ -84,6 +84,11 @@ _VARIABLE_FITS_UNITS = {
     "point_spread_function": ("", "Intensity"),
     "primary_beam": ("", "Intensity"),
     "mask": ("", "Intensity"),
+    # The names of the types are those of casacore.
+    "alpha": ("", "Spectral Index"),
+    "alpha_error": ("", "Spectral Index"),
+    "beta": ("", "Undefined"),
+    "n_taylor_terms": ("", "Undefined"),
 }
 _DEFAULT_FITS_UNITS = ("Jy/beam", "Intensity")
 

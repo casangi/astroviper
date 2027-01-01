@@ -1170,7 +1170,18 @@ def _add_deconvolution(document, return_dict, parameters, images, channel):
     if record is None:
         return
     channels = [channel]
-    if images.axis == "taylor_term":
+    if images.axis == "taylor_term" and "taylor_normalization_xds" in return_dict:
+        document.text(
+            "The deconvolution works on all Taylor terms together. A residual here is the "
+            "size of its orthonormal terms at a pixel: the root of the sum of their "
+            "squares. They are combinations of the terms that have the same noise. The "
+            "summary and the images give the residual of each fitted Taylor term, which "
+            "the restored image holds."
+            if images.n_channels > 1
+            else "The deconvolution works on the weighted mean of the residuals of the "
+            "channels."
+        )
+    elif images.axis == "taylor_term":
         document.text(
             "The deconvolution works on the residual of Taylor term 0, the weighted mean "
             "of the residuals of the channels, and all numbers here are those of this "
