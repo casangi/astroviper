@@ -38,6 +38,12 @@ What to know before using them:
   VLASS data at 3.06 GHz, the only frequency where this was compared, and the four years agree with
   each other. A leakage that all antennas share cannot be measured with this holography, so it is not
   in the models.
+- The phase between R and L of the `evla_s_holography_*` models was set with 3C 138 (2014 and 2021) and
+  3C 286 (2015 and 2025), with the polarization angles of Perley et al. 2026 (arXiv:2603.09001) and the
+  Faraday rotation of the ionosphere in the scan of the calibrator. The remaining error of this phase
+  is about 1 to 3 degrees, which is at most 0.05 % of I in the leakage inside half power. The same
+  angle of 3C 286 should be used to calibrate the data: the VLASS pipeline uses 33 degrees, which is
+  1.2 to 3.1 degrees more.
 - The width of the holography beams along one axis is uncertain by about 0.3 to 0.5 %.
 - Interference left gaps in the holography models, where AstroVIPER interpolates in frequency:
 
