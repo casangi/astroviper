@@ -142,22 +142,12 @@ def make_wide_field_products(
         gridder with a beam, if the correlations of a sample have different imaging
         weights; and as for the functions named above. Then nothing is changed.
     """
-    params = resolve_imaging_beam_params(beam_params)
     gridder_class = check_gridder(gridder)
     for ms_name, ms_xdt in ps_xdt.items():
         _check_data_group(ms_name, ms_xdt, ms_data_group_in_name)
-    # Only add_tangent_plane_data_group makes this role.
-    on_tangent_plane = all(
-        "uvw_phase_center" in ms_xdt.attrs["data_groups"][ms_data_group_in_name]
-        for ms_xdt in ps_xdt.values()
+    antenna_responses = make_antenna_responses(
+        ps_xdt, img_xds, beam_models, beam_params, ms_data_group_in_name
     )
-    geometry = observation_geometries(
-        ps_xdt, img_xds, one_phase_center=not on_tangent_plane
-    )
-    antenna_responses = {
-        ms_name: _antenna_response(ms_xdt, geometry[ms_name], beam_models, params)
-        for ms_name, ms_xdt in ps_xdt.items()
-    }
     # add_primary_beam asks the same, but after the change of the Measurement Sets.
     create_data_groups_in_and_out(
         img_xds,
@@ -258,6 +248,50 @@ def make_wide_field_products(
         "antenna_responses": antenna_responses,
         "normalization_xds": normalization_xds,
         **products,
+    }
+
+
+def make_antenna_responses(
+    ps_xdt, img_xds, beam_models, beam_params, ms_data_group_in_name
+):
+    """The beams, pointings and angles of the antennas of each Measurement Set.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        Measurement Sets ``{name: node}`` as for :func:`make_wide_field_products`.
+    img_xds : xarray.Dataset
+        The image. Its coordinates and its reference direction are read.
+    beam_models : list of dict or xarray.Dataset
+    beam_params : dict or None
+    ms_data_group_in_name : str
+        Data group of the Measurement Sets that is imaged, as for
+        :func:`make_wide_field_products`. It does not need its imaging weights.
+
+    Returns
+    -------
+    dict
+        ``{name: antenna response}`` from
+        :func:`~astroviper.processing_functions.visibility_prediction.antenna_response.make_antenna_response`,
+        with the beams at the channels that ``ps_xdt`` has.
+
+    Raises
+    ------
+    KeyError, ValueError
+        As for :func:`make_wide_field_products`.
+    """
+    params = resolve_imaging_beam_params(beam_params)
+    # Only add_tangent_plane_data_group makes this role.
+    on_tangent_plane = all(
+        "uvw_phase_center" in ms_xdt.attrs["data_groups"][ms_data_group_in_name]
+        for ms_xdt in ps_xdt.values()
+    )
+    geometry = observation_geometries(
+        ps_xdt, img_xds, one_phase_center=not on_tangent_plane
+    )
+    return {
+        ms_name: _antenna_response(ms_xdt, geometry[ms_name], beam_models, params)
+        for ms_name, ms_xdt in ps_xdt.items()
     }
 
 

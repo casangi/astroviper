@@ -1,4 +1,4 @@
-"""Unit tests for ``map_visibility_frequencies_to_image``.
+"""Unit tests for ``map_visibility_frequencies_to_image`` and ``make_frequency_groups``.
 
 Coverage:
   * Identity axes and sparse (partitioned) visibility axes map to the expected
@@ -8,6 +8,7 @@ Coverage:
   * Single-channel image / visibility axes and many-to-one mapping.
   * Invalid coordinates (non-1-D, empty, non-finite) raise.
   * The visibility, PSF and model paths share the same physical map.
+  * The groups of channels of a continuum image.
 """
 
 import unittest
@@ -33,6 +34,7 @@ from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     calculate_frequency_boundaries,
     get_frequency_boundaries,
     get_frequency_map,
+    make_frequency_groups,
     map_visibility_frequencies_to_image,
     select_frequency_boundaries,
 )
@@ -717,3 +719,90 @@ def test_finished_image_metadata_cleanup_preserves_input_and_array_buffers():
     for name in image.data_vars:
         assert cleaned[name].data is image[name].data
     assert without_frequency_mapping_metadata(cleaned) is cleaned
+
+
+# 16 spectral windows with 64 channels each.
+VLASS = 1.988e9 + 2e6 * np.arange(1024)
+WINDOWS = VLASS.reshape(16, 64)
+TWO_LINES = np.concatenate([line + 1e3 * np.arange(500) for line in (2e9, 4e9)])
+
+
+def _group_of_channels(frequency, groups):
+    """The group of each channel, as the imager finds it."""
+    return get_frequency_map(
+        xr.Dataset(coords={"frequency": groups}),
+        xr.Dataset(coords={"frequency": frequency}),
+    )
+
+
+def test_the_groups_of_the_vlass_band_are_its_spectral_windows():
+    """Also if windows are missing, and for two sets of channels that are 1 kHz apart."""
+    groups = make_frequency_groups(VLASS[::-1], 2)
+    np.testing.assert_allclose(groups, WINDOWS.mean(axis=1), rtol=1e-15)
+    left = [0, 1, 2, 7, 11, 12, 15]
+    groups = make_frequency_groups(WINDOWS[left], least_number=4)
+    np.testing.assert_allclose(groups, WINDOWS[left].mean(axis=1), rtol=1e-15)
+    both = np.concatenate([VLASS, VLASS + 1e3])
+    groups = make_frequency_groups(both, least_number=12)
+    np.testing.assert_array_equal(
+        _group_of_channels(both, groups), np.tile(np.repeat(np.arange(16), 64), 2)
+    )
+
+
+@pytest.mark.parametrize(
+    "frequency, least_number, largest_number",
+    [
+        (np.linspace(2e9, 4e9, 1000), 16, 16),
+        *[(WINDOWS[3], number, number) for number in (2, 4, 8, 12, 16)],
+        # Steps in the gaps have no channel: more steps, until 12 of them have one.
+        (WINDOWS[[0, 1, 2, 7, 11, 12, 15]], 12, 14),
+        (TWO_LINES, 12, 14),
+        # The fifth channel is on the border of the two groups.
+        (1e9 + 1e6 * np.arange(9), 2, 2),
+        # The third channel is on the border of two of four steps. It belongs to the first
+        # one, and the second one has no other: three groups need five steps.
+        (1e9 + 1e7 * np.array([0, 1, 2, 9]), 3, 3),
+    ],
+)
+def test_groups_of_channels(frequency, least_number, largest_number):
+    """Each has channels, not wider than 6.5 percent, and the centres are in equal steps."""
+    groups = make_frequency_groups(frequency, least_number=least_number)
+    assert least_number <= groups.size <= largest_number
+    channels = np.ravel(frequency)
+    group = _group_of_channels(channels, groups)
+    np.testing.assert_array_equal(np.unique(group), np.arange(groups.size))
+    for i in range(groups.size):
+        assert np.ptp(channels[group == i]) <= 0.065 * channels[group == i].min()
+    steps = np.diff(groups) / np.diff(groups).min()
+    np.testing.assert_allclose(steps, np.round(steps), rtol=0, atol=1e-3)
+
+
+def test_a_group_for_each_channel():
+    """If there are not more channels than groups. A channel of two Measurement Sets is one
+    channel if the difference comes from rounding."""
+    frequency = np.array([3.9e9, 2.1e9, 2.5e9, 3.3e9])
+    for number in (4, 12):
+        groups = make_frequency_groups(frequency, least_number=number)
+        np.testing.assert_array_equal(groups, np.sort(frequency))
+    # Far apart, each is alone.
+    groups = make_frequency_groups(frequency, 1)
+    np.testing.assert_array_equal(groups, np.sort(frequency))
+    twice = np.concatenate([frequency, np.nextafter(frequency, 0.0)])
+    groups = make_frequency_groups(twice, least_number=6)
+    np.testing.assert_allclose(groups, np.sort(frequency), rtol=1e-15)
+    np.testing.assert_array_equal(make_frequency_groups([3e9, 3e9], 1), [3e9])
+
+
+@pytest.mark.parametrize(
+    "arguments, message",
+    [
+        (([], 2), "must be positive and finite"),
+        (([1e9, np.nan], 2), "must be positive and finite"),
+        (([0.0, 1e9], 2), "must be positive and finite"),
+        ((VLASS, 2, 0.0), "least_number and largest_width must be positive, got 2 and"),
+        ((VLASS, 0), "least_number and largest_width must be positive"),
+    ],
+)
+def test_bands_without_groups_are_refused(arguments, message):
+    with pytest.raises(ValueError, match=message):
+        make_frequency_groups(*arguments)

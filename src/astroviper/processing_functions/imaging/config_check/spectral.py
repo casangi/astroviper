@@ -9,6 +9,9 @@ import numpy as np
 from astroviper.processing_functions.imaging.config_check.predicates import (
     check_taylor_count,
 )
+from astroviper.processing_functions.imaging.utils.taylor_planes import (
+    taylor_variable,
+)
 from astroviper.utils.value_checks import require_finite_real
 
 
@@ -88,7 +91,7 @@ def make_weighted_taylor_design(
     # --- Common weight units and frequency offsets ---
     normalized_weights = weights / weights.max()
     sqrt_weights = np.sqrt(normalized_weights)
-    x = (frequencies.astype(np.float64) - reference_frequency) / reference_frequency
+    x = taylor_variable(frequencies, reference_frequency)
 
     # --- Weighted polynomial columns ---
     # Build the design directly; the spectral check uses its SVD, while the

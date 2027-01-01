@@ -458,7 +458,7 @@ def make_point_spread_function_single_field(
         for ms_xdt in ps_xdt.values():
             drop_auto_correlations(ms_xdt)
         if _correlation_weights_equal(ps_xdt, ms_data_group_in_name):
-            ps_xdt = _first_correlation(ps_xdt, img_xds, ms_data_group_in_name)
+            ps_xdt = first_correlation(ps_xdt, img_xds, ms_data_group_in_name)
             image_of_all = img_xds
             img_xds = img_xds.drop_vars(img_xds.data_vars).isel(
                 polarization=slice(0, 1)
@@ -896,7 +896,7 @@ def make_subtraction_point_spread_function_single_field(
         do_sky_coords=False,
     )
     if made_once:
-        ps_xdt = _first_correlation(ps_xdt, psf_xds, ms_data_group_in_name)
+        ps_xdt = first_correlation(ps_xdt, psf_xds, ms_data_group_in_name)
         psf_xds = psf_xds.isel(polarization=slice(0, 1))
     psf_xds.frequency.attrs.update(img_xds.frequency.attrs)
     psf_xds.attrs["type"] = "image_dataset"
@@ -938,12 +938,13 @@ def _correlation_weights_equal(ps_xdt, ms_data_group_in_name):
     return True
 
 
-def _first_correlation(ps_xdt, img_xds, ms_data_group_in_name):
+def first_correlation(ps_xdt, img_xds, ms_data_group_in_name):
     """``{ms_name: measurement set}`` of ``ps_xdt`` (a processing set or, as
     the node task hands it over, a dict of measurement sets) with the correlation
     of the first plane of ``img_xds`` alone: views of its arrays, except the
-    imaging weights, a C-contiguous copy for the gridders. Each measurement set
-    can have its correlations in another order."""
+    imaging weights, a C-contiguous copy for the gridders. ``img_xds`` has all
+    correlations of the data, and each measurement set can have them in another
+    order."""
     from astroviper.processing_functions.imaging.utils.plane_mapping import (
         get_polarization_map,
     )
@@ -1194,7 +1195,11 @@ def make_point_spread_function_continuum_single_field(
         Continuum imaging also requires
         ``n_taylor_terms`` (CASA ``nterms``) and ``reference_frequency`` in Hz.
         ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
+        sets the spectral frame (default ``"lsrk"``). ``taylor_variable`` is the
+        variable ``x`` of the Taylor terms: ``"frequency"`` (default), ``nu /
+        reference_frequency - 1``, or, only for the imager with beam models of the
+        antennas, ``"log_frequency"``, ``ln(nu / reference_frequency)``. That imager
+        refuses the keys that follow, of a round beam. ``primary_beam_model``
         selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and

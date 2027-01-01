@@ -12,6 +12,7 @@ from astroviper.processing_functions.visibility_prediction.image_point_sources i
     image_point_sources,
     image_reference_direction,
     pixels_with_flux,
+    taylor_point_sources,
     turn_of_north,
 )
 from tests.unit.processing_functions.simulation import exact_interferometer as exact
@@ -218,6 +219,81 @@ def test_pixels_without_a_flux_density_or_a_direction_are_refused(changed, messa
     selection = np.tile(~THIRD_COLUMN, (L.size, 1))
     ((flux, _),) = image_point_sources(**arguments, selection=selection)
     assert len(flux) == 15 and np.isfinite(flux).all()
+
+
+def _taylor_terms(n_taylor_terms):
+    """The Taylor terms of 9 pixels, their direction cosines and the Taylor variable of
+    three channels, and the image of these channels."""
+    rng = np.random.default_rng(8)
+    pixel = np.sort(rng.choice(L.size * M.size, 9, replace=False))
+    i_l, i_m = np.unravel_index(pixel, (L.size, M.size))
+    flux, x = rng.normal(size=(9, n_taylor_terms, 4)), np.array([-0.3, 0.1, 0.4])
+    planes = np.zeros((3, 4, L.size, M.size))
+    order = ["IQUV".index(label) for label in STOKES]
+    for channel in range(3):
+        for t in range(n_taylor_terms):
+            planes[channel, :, i_l, i_m] += x[channel] ** t * flux[:, t, order]
+    return flux, np.stack([L[i_l], M[i_m]], axis=-1), x, planes
+
+
+@pytest.mark.parametrize("block_bytes", [1, 4 * 800, 32 << 20])
+@pytest.mark.parametrize("n_taylor_terms", [1, 3])
+@pytest.mark.parametrize("polarization", [["RR", "LL"], ["YX"]])
+def test_taylor_terms_are_the_sources_given_one_by_one(
+    polarization, n_taylor_terms, block_bytes
+):
+    *arguments, planes = _taylor_terms(n_taylor_terms)
+    expected, directions = _one_by_one(planes, range(3), polarization == ["RR", "LL"])
+    blocks = list(
+        taylor_point_sources(*arguments, CENTER, polarization, block_bytes=block_bytes)
+    )
+    # The flux of one term is the same in all channels.
+    n_channel = 1 if n_taylor_terms == 1 else 3
+    assert all(flux.shape[1:] == (1, n_channel, 4) for flux, _ in blocks)
+    assert len(blocks) > 1 or block_bytes == 32 << 20
+    flux = np.concatenate([flux for flux, _ in blocks])
+    ra_dec = np.concatenate([ra_dec for _, ra_dec in blocks], axis=1)
+    np.testing.assert_allclose(flux[:, 0], expected[:, :n_channel], rtol=0, atol=1e-14)
+    np.testing.assert_allclose(
+        exact.unit_vector(ra_dec[0]), directions, rtol=0, atol=1e-15
+    )
+
+
+@pytest.mark.parametrize("frame, direction_frame", [("icrs", "icrs"), ("fk5", "icrs")])
+def test_taylor_terms_relative_to_the_axis_m(frame, direction_frame):
+    """The same as the image of the channels."""
+    *arguments, planes = _taylor_terms(3)
+    options = {
+        "frame": frame,
+        "direction_frame": direction_frame,
+        "polarization_frame": "image_axes",
+    }
+    ((flux, ra_dec),) = taylor_point_sources(*arguments, CENTER, ["XX"], **options)
+    ((expected, expected_ra_dec),) = image_point_sources(
+        planes, STOKES, L, M, CENTER, ["XX"], range(3), **options
+    )
+    np.testing.assert_allclose(flux, expected, rtol=0, atol=1e-14)
+    np.testing.assert_array_equal(ra_dec, expected_ra_dec)
+
+
+@pytest.mark.parametrize(
+    "position, value, message",
+    [
+        (0, np.ones((9, 4)), "flux must have shape"),
+        (0, np.ones((9, 3, 3)), "flux must have shape"),
+        (0, np.full((9, 3, 4), np.nan), "flux is not finite at 9 of the 9 pixels"),
+        (1, np.zeros((8, 2)), "lm must have shape"),
+        (1, np.full((9, 2), 0.8), "not in the celestial sphere at 9 of the 9 pixels"),
+        (2, np.ones((3, 1)), "x must have shape"),
+        (3, CENTER[:1], "reference_direction must have shape"),
+    ],
+)
+def test_unusable_taylor_terms_are_refused(position, value, message):
+    arguments = [*_taylor_terms(3)[:3], CENTER, ["XX"]]
+    assert list(taylor_point_sources(*arguments))
+    arguments[position] = value
+    with pytest.raises(ValueError, match=message):
+        next(taylor_point_sources(*arguments))
 
 
 def test_turn_of_north_is_that_of_spherical_trigonometry():

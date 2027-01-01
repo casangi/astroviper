@@ -163,6 +163,7 @@ def imaging_cycle(
           threshold and ``3 * n`` against the sensitivity (``EXTRA_CYCLES``
           and ``NOISY_CYCLE_SAFETY`` of
           :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
+          Continuum imaging with ``beam_models`` takes ``n + 3`` for both.
           With a ``polarization_threshold_fraction`` ``F`` above 0.1 a plane that
           has waited for a brighter one needs about
           ``w = ceil(ln(F / 0.1) / ln(1 / f))`` cycles more: the limits are then
@@ -191,7 +192,10 @@ def imaging_cycle(
           ``1 + threshold_tolerance``; the threshold is
           also a hard floor on ``threshold_per_cycle``. ``0`` disables the
           absolute stop. *Differs from CASA*: floats in Jy only, no ``'1mJy'``
-          strings.
+          strings. Continuum imaging with ``beam_models`` compares it with the
+          size of all Taylor terms of a pixel, whose noise peaks are higher:
+          where one image needs 5 times the noise, two, three and four terms
+          need 5.4, 5.6 and 5.9 times.
         - ``threshold_tolerance`` : Relative tolerance of the threshold stop,
           a finite number ``>= 0``: a plane whose threshold is above 0 stops
           with imaging stop code 2, and gets no iterations while other planes of
@@ -739,7 +743,9 @@ def imaging_cycle(
         iteration gets stop code 4 when its mask grows onto pixels above the
         threshold, and is cleaned again only if another plane keeps the imaging
         cycles going. Continuum imaging makes the mask from Taylor term zero
-        and applies it to every term. *Differs from CASA*: the clean beam and
+        and applies it to every term. With ``beam_models`` it makes a mask of
+        each term in Q, U and V, whose mean over the band can be 0, and takes
+        them together. *Differs from CASA*: the clean beam and
         the largest PSF sidelobe are those of each plane, not of the whole
         cube; a plane stops updating on its own, from its own
         ``threshold_per_cycle``, not with its channel or the peak of the cube;
@@ -752,7 +758,7 @@ def imaging_cycle(
           peak residual (the sidelobe level) or, when larger,
           ``noise_threshold`` times the noise. In a mosaic this is the sidelobe of
           the PSF of the image, also with regions (``psf_region_size``). ``None``
-          is the default of the cube applications with ``beam_models``, and
+          is the default of the applications with ``beam_models``, and
           possible only there. The sidelobe level is then 2 times the largest
           sidelobe times the peak, because a model update does not look for new
           sources deeper (``psf_sidelobe_factor``), but at most
@@ -773,7 +779,7 @@ def imaging_cycle(
         - ``negative_threshold`` (0.0) [``negativethreshold``] : Above 0, the
           mask takes the pixels below minus this times the noise or, when
           lower, minus the sidelobe level, and smooths them. With ``None``, the
-          default of the cube applications with ``beam_models``, it takes none
+          default of the applications with ``beam_models``, it takes none
           in I. In Q, U and V, whose sources have both signs, it treats the
           negative features as the positive ones: the same thresholds, pruning,
           smoothing and growth.
@@ -1145,7 +1151,7 @@ def imaging_cycle(
         for this; a processing function needs data after this call. The attribute
         ``measurement_equation`` of the image names the effects.
     log_warnings : bool, optional
-        Whether a cube with ``beam_models`` logs its warnings on the data and on the
+        Whether an image with ``beam_models`` logs its warnings on the data and on the
         images. Default ``True``. ``False`` is for a caller with a part of the
         channels: it gets their record, from which the warnings of the whole run
         come

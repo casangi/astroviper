@@ -1827,9 +1827,11 @@ def resolve_restoration_continuum_mode(img_xds, residual_da, continuum_mode):
     }
 
     allowed_modes = tuple(
-        imager.continuum_mode
-        for imager in IMAGERS.values()
-        if imager.imaging_kind == "continuum"
+        dict.fromkeys(
+            imager.continuum_mode
+            for imager in IMAGERS.values()
+            if imager.imaging_kind == "continuum"
+        )
     )
     for source, mode in metadata_modes.items():
         if mode not in allowed_modes:
@@ -2241,6 +2243,58 @@ def prepare_continuum_restoration(
     }
 
 
+def _write_spectral_products(
+    img_xds,
+    continuum_restored_group,
+    restoration_residual_da,
+    apparent_da,
+    corrected_da,
+    corrected_spectral_residual,
+    correction_primary_beam,
+):
+    """Write the spectral index and what belongs to it into the image and its data group,
+    from the restored terms of :func:`write_continuum_restoration`."""
+    spectral_restored_da = apparent_da
+    spectral_residual_da = restoration_residual_da
+    if corrected_da is not None:
+        # The corrected Taylor stack is the best estimate of the intrinsic sky.
+        spectral_restored_da = corrected_da
+        spectral_residual_da = corrected_spectral_residual
+
+    flat_noise_residual_zero_da = restoration_residual_da.isel(taylor_term=0, drop=True)
+    flat_noise_restored_zero_da = None
+    if spectral_restored_da is not None:
+        if apparent_da is not None:
+            flat_noise_restored_zero_da = apparent_da.isel(taylor_term=0, drop=True)
+        elif corrected_da is not None:
+            correction_beam_zero = correction_primary_beam.isel(
+                taylor_term=0, drop=True
+            )
+            # Corrected-only output deliberately avoids constructing another
+            # full restored Taylor stack; only its tt0 flat-noise proxy is
+            # needed for the spectral-product validity mask.
+            flat_noise_restored_zero_da = (
+                corrected_da.isel(taylor_term=0, drop=True) * correction_beam_zero
+            )
+    spectral_products = (
+        _restored_spectral_products(
+            spectral_restored_da,
+            spectral_residual_da,
+            flat_noise_restored_zero_da=flat_noise_restored_zero_da,
+            flat_noise_residual_zero_da=flat_noise_residual_zero_da,
+        )
+        if spectral_restored_da is not None
+        else {}
+    )
+    for product_name, product in spectral_products.items():
+        img_xds[product_name] = product
+    if "ALPHA" in spectral_products:
+        continuum_restored_group["alpha"] = "ALPHA"
+        continuum_restored_group["alpha_error"] = "ALPHA_ERROR"
+    if "BETA" in spectral_products:
+        continuum_restored_group["beta"] = "BETA"
+
+
 def write_continuum_restoration(
     img_xds,
     prepared,
@@ -2252,6 +2306,7 @@ def write_continuum_restoration(
     image_data_group_out_restore_name,
     restoration_output,
     restoring_beam,
+    with_spectral_index=True,
 ):
     """Write the products of a continuum restore into the image, in place.
 
@@ -2279,6 +2334,9 @@ def write_continuum_restoration(
         The restored images.
     restoring_beam : sequence of float or None
         The target beam, or ``None``.
+    with_spectral_index : bool, optional
+        Whether ``ALPHA``, ``ALPHA_ERROR`` and ``BETA`` are made from the ratios of the
+        restored terms (default).
 
     Returns
     -------
@@ -2354,45 +2412,16 @@ def write_continuum_restoration(
         if restoration_output == "both":
             continuum_restored_group["sky_flat_sky"] = corrected_name
 
-    spectral_restored_da = apparent_da
-    spectral_residual_da = restoration_residual_da
-    if corrected_da is not None:
-        # The corrected Taylor stack is the best estimate of the intrinsic sky.
-        spectral_restored_da = corrected_da
-        spectral_residual_da = corrected_spectral_residual
-
-    flat_noise_residual_zero_da = restoration_residual_da.isel(taylor_term=0, drop=True)
-    flat_noise_restored_zero_da = None
-    if spectral_restored_da is not None:
-        if apparent_da is not None:
-            flat_noise_restored_zero_da = apparent_da.isel(taylor_term=0, drop=True)
-        elif corrected_da is not None:
-            correction_beam_zero = correction_primary_beam.isel(
-                taylor_term=0, drop=True
-            )
-            # Corrected-only output deliberately avoids constructing another
-            # full restored Taylor stack; only its tt0 flat-noise proxy is
-            # needed for the spectral-product validity mask.
-            flat_noise_restored_zero_da = (
-                corrected_da.isel(taylor_term=0, drop=True) * correction_beam_zero
-            )
-    spectral_products = (
-        _restored_spectral_products(
-            spectral_restored_da,
-            spectral_residual_da,
-            flat_noise_restored_zero_da=flat_noise_restored_zero_da,
-            flat_noise_residual_zero_da=flat_noise_residual_zero_da,
+    if with_spectral_index:
+        _write_spectral_products(
+            img_xds,
+            continuum_restored_group,
+            restoration_residual_da,
+            apparent_da,
+            corrected_da,
+            corrected_spectral_residual,
+            correction_primary_beam,
         )
-        if spectral_restored_da is not None
-        else {}
-    )
-    for product_name, product in spectral_products.items():
-        img_xds[product_name] = product
-    if "ALPHA" in spectral_products:
-        continuum_restored_group["alpha"] = "ALPHA"
-        continuum_restored_group["alpha_error"] = "ALPHA_ERROR"
-    if "BETA" in spectral_products:
-        continuum_restored_group["beta"] = "BETA"
 
     description = (
         "Continuum Taylor images restored with the shared clean-beam and "
@@ -2502,6 +2531,19 @@ def restore_continuum_single_field(
         restoration_output,
         restoring_beam,
     )
+
+
+def _refuse_image_with_beam_models(img_xds):
+    """Raise for a stored image that :func:`restore_continuum_image` would divide by wrong
+    terms: its attribute ``imager`` names an imager with beam models."""
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    imager = img_xds.attrs.get("imager")
+    if imager in IMAGERS and IMAGERS[imager].uses_beam_models:
+        raise ValueError(
+            f"img_xds is an image of the imager {imager!r}, with beam_models: it cannot be "
+            "restored again. Give restoring_beam to the application that makes the image."
+        )
 
 
 @shares_param_docs
@@ -2646,6 +2688,12 @@ def restore_continuum_image(
     timing_df : pandas.DataFrame
         Timing information returned by the shared restoration core.
 
+    Raises
+    ------
+    ValueError
+        For an image that was made with ``beam_models``, whose terms are not divided by one
+        primary beam here, and for a configuration that does not fit the image.
+
     Notes
     -----
     Primary-beam correction is not a post-restoration division: the apparent
@@ -2669,6 +2717,7 @@ def restore_continuum_image(
 
     if not input_checked:
         check_continuum_restore_configuration(locals(), img_xds)
+    _refuse_image_with_beam_models(img_xds)
 
     from astroviper.processing_functions.imaging.config_check import (
         CONTINUUM_SINGLE_FIELD,

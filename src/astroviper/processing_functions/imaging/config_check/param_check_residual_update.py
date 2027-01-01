@@ -4,6 +4,7 @@ import numpy as np
 
 from astroviper.processing_functions import fft
 from astroviper.processing_functions.imaging.config_check.common import (
+    configured_imager,
     imaging_weighting_scope,
     makes_channel_images,
     require_boolean,
@@ -242,9 +243,10 @@ def check_residual_update(config, *, mode, require_complete=False):
         check_gridder,
     )
 
-    is_mvc = mode.imaging_kind == "continuum" and makes_channel_images(
-        config, mode=mode
-    )
+    imager = None
+    if mode.imaging_kind == "continuum":
+        imager = configured_imager(config, mode=mode)
+    is_mvc = imager is not None and imager.images_channels
     check_gridder(config.get("gridder", "anti_alias"))
 
     # --- Cube weighting scope ---
@@ -408,7 +410,7 @@ def check_residual_update(config, *, mode, require_complete=False):
         correlations = correlations_for_stokes(
             image_params["polarization_coords"], config["instrument_polarization_basis"]
         )
-        if is_mvc:
+        if is_mvc and not imager.uses_beam_models:
             from astroviper.processing_functions.imaging.utils.imaging_polarization import (
                 is_four_correlation_basis,
             )
@@ -416,7 +418,7 @@ def check_residual_update(config, *, mode, require_complete=False):
             # Real MVC Taylor images cannot retain the imaginary cross-hand plane.
             if is_four_correlation_basis(correlations):
                 raise ValueError(
-                    f"continuum_mode='mvc' does not image polarization_coords {list(image_params['polarization_coords'])}: request the two parallel hands or use continuum_mode='mfs'."
+                    f"continuum_mode='mvc' does not image polarization_coords {list(image_params['polarization_coords'])} without beam_models: request the two parallel hands, use continuum_mode='mfs' or give beam_models."
                 )
 
     # --- Primary-beam prescription ---
@@ -432,13 +434,14 @@ def check_residual_update(config, *, mode, require_complete=False):
         check_cube_primary_beam(config["primary_beam_params"])
 
     # --- Beam models of the antennas ---
-    # Only cube imaging has them.
-    if mode.imaging_kind == "cube":
-        from astroviper.processing_functions.imaging.config_check.wide_field import (
-            check_wide_field_params,
-        )
+    from astroviper.processing_functions.imaging.config_check.wide_field import (
+        check_wide_field_continuum_params,
+        check_wide_field_params,
+    )
 
-        check_wide_field_params(config)
+    check_wide_field_params(config)
+    if mode.imaging_kind == "continuum":
+        check_wide_field_continuum_params(config, imager)
 
     # ========================================================================
     # 5. Gridding kernels and imaging weights

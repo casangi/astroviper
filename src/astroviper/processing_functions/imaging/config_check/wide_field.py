@@ -39,6 +39,14 @@ from astroviper.processing_functions.imaging.config_check.mosaic import (
 from astroviper.processing_functions.imaging.config_check.predicates import (
     check_primary_beam_limit,
 )
+from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+    LARGEST_CHANNEL_WIDTH,
+    get_frequency_map,
+)
+from astroviper.processing_functions.imaging.utils.taylor_planes import (
+    TAYLOR_VARIABLES,
+    WIDE_FIELD_TAYLOR_VARIABLE,
+)
 from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
     uv_grid_of_image,
     wavelengths_on_uv_grid,
@@ -74,6 +82,25 @@ _CENTER_TOLERANCE = 0.01
 # An antenna that observes while it moves goes less far in an integration, in units of
 # wavelength / diameter.
 _LONGEST_MOTION = 0.5
+
+# What the continuum imagers without beam models can be asked for, with the defaults.
+_CONTINUUM_DEFAULTS = {
+    "mvc_model_update_approximation": "local_beam_moments",
+    "visibility_memory_mode": "recompute",
+    "wideband_primary_beam_memory_mode": "recompute",
+    "cache_directory": None,
+    "clear_cache": True,
+    "cycle_acceleration": "none",
+}
+
+# The round primary beam of a continuum image is given in image_params.
+_ROUND_PRIMARY_BEAM = (
+    "primary_beam_model",
+    "list_dish_diameters",
+    "list_blockage_diameters",
+    "primary_beam_max_radius_1ghz",
+    "primary_beam_ipower",
+)
 
 # The radius of a beam is calculated at frequencies with this step in their logarithm.
 _FREQUENCY_STEP = 0.02
@@ -288,8 +315,16 @@ def check_wide_field_params(config):
             "primary_beam_params must be None with beam_models, which give the primary "
             f"beam; got {config['primary_beam_params']}."
         )
-    limit = (config.get("cycle_control_params") or {}).get("primary_beam_limit")
-    if limit is not None:
+    # That of a continuum image is an argument of its own.
+    for name, limit in (
+        (
+            "cycle_control_params['primary_beam_limit']",
+            (config.get("cycle_control_params") or {}).get("primary_beam_limit"),
+        ),
+        ("primary_beam_limit", config.get("primary_beam_limit")),
+    ):
+        if limit is None:
+            continue
         check_primary_beam_limit(limit)
         smallest, owner, advice = SMALLEST_PRIMARY_BEAM_LIMIT, "beam_models", ""
         gridder = config.get("gridder", "anti_alias")
@@ -303,9 +338,8 @@ def check_wide_field_params(config):
             )
         if limit < smallest:
             raise ValueError(
-                f"cycle_control_params['primary_beam_limit'] must be at least {smallest} "
-                f"with {owner}, got {limit}: where the beams are weaker, the sky model "
-                f"gets false sources.{advice}"
+                f"{name} must be at least {smallest} with {owner}, got {limit}: where "
+                f"the beams are weaker, the sky model gets false sources.{advice}"
             )
 
     # --- Frame of the image ---
@@ -395,6 +429,136 @@ def _check_own_elements(name, selection, correlations):
             f"of {', '.join(correlations)} to themselves, got "
             f"{np.asarray(selection).tolist()}."
         )
+
+
+def check_wide_field_continuum_params(config, imager=None):
+    """Check what a continuum image with ``beam_models`` can be asked for.
+
+    :func:`check_wide_field_params` checks what is the same for a cube.
+
+    Parameters
+    ----------
+    config : mapping
+        The parameters of a continuum application, node task or processing function. Only
+        supplied keys are checked.
+    imager : type, optional
+        The registered imager of ``config``.
+
+    Raises
+    ------
+    ValueError
+    """
+    image_params = config.get("image_params", {})
+    has_beam_models = config.get("beam_models") is not None
+    if imager is not None and "beam_models" not in config:
+        # A residual update gets the responses of the antennas.
+        has_beam_models = imager.uses_beam_models
+    elif imager is not None and imager.uses_beam_models != has_beam_models:
+        raise ValueError(
+            f"The imager {imager.name!r} "
+            + (
+                "cannot be used with beam_models."
+                if has_beam_models
+                else "needs beam_models, got None."
+            )
+        )
+    if not has_beam_models:
+        taylor_variable = image_params.get("taylor_variable", "frequency")
+        if taylor_variable != "frequency":
+            raise ValueError(
+                "image_params['taylor_variable'] must be 'frequency' without "
+                f"beam_models, got {taylor_variable!r}."
+            )
+        return
+    taylor_variable = image_params.get("taylor_variable", WIDE_FIELD_TAYLOR_VARIABLE)
+    if taylor_variable not in TAYLOR_VARIABLES:
+        raise ValueError(
+            f"image_params['taylor_variable'] must be one of {TAYLOR_VARIABLES}, got "
+            f"{taylor_variable!r}."
+        )
+    options = {**config, **(config.get("imager_params") or {})}
+    for name, default in _CONTINUUM_DEFAULTS.items():
+        if options.get(name, default) != default:
+            raise ValueError(
+                f"{name} must be {default!r} with beam_models, got {options[name]!r}."
+            )
+    gridder = config.get("gridder", "anti_alias")
+    if check_gridder(gridder).applies_beam:
+        raise ValueError(
+            f"gridder={gridder!r} applies a beam to the data: a continuum image cannot "
+            "use it."
+        )
+    given = [name for name in _ROUND_PRIMARY_BEAM if image_params.get(name) is not None]
+    if given:
+        raise ValueError(
+            f"image_params must not have {given} with beam_models, which give the "
+            "primary beam."
+        )
+
+
+def check_image_channel_width(ps_xdt, img_xds):
+    """Check that the image channels of a continuum image are narrow enough.
+
+    The beams that the matrices of the weights have are those at one frequency for each
+    image channel. The visibilities of the sky model have the beams of each channel.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        Measurement Sets ``{name: node}`` with the channels that the image uses.
+    img_xds : xarray.Dataset
+        The image. Its ``frequency`` is read.
+
+    Raises
+    ------
+    ValueError
+        If the data of an image channel cover more than 6.5 % of its frequency.
+    """
+    frequencies = img_xds.frequency.values
+    lowest, highest = np.full(len(frequencies), np.inf), np.zeros(len(frequencies))
+    for ms_xdt in ps_xdt.values():
+        image_channel = get_frequency_map(img_xds, ms_xdt)
+        np.minimum.at(lowest, image_channel, ms_xdt.frequency.values)
+        np.maximum.at(highest, image_channel, ms_xdt.frequency.values)
+    width = np.maximum(highest - lowest, 0.0) / frequencies
+    widest = np.argmax(width)
+    if width[widest] > LARGEST_CHANNEL_WIDTH:
+        raise ValueError(
+            f"The data of the image channel at {frequencies[widest]:.6g} Hz cover "
+            f"{width[widest]:.3g} of its frequency. With beam_models an image channel can "
+            f"be at most {LARGEST_CHANNEL_WIDTH} of its frequency wide: "
+            "image_params['frequency_coords'] must be from make_frequency_groups."
+        )
+
+
+def warning_of_beam_ends(n_pixel, ends, frequency):
+    """The warning of a continuum image that has fewer good Taylor terms where beams end.
+
+    Parameters
+    ----------
+    n_pixel : int
+        The number of pixels with fewer terms.
+    ends : dict
+        ``{number: radius}`` of the beam models that end, in rad at 1 GHz.
+    frequency : float, Hz
+        The radii of the text are those at this frequency.
+
+    Returns
+    -------
+    str
+    """
+    to_arcmin = np.degrees(60.0) * 1e9 / frequency
+    models = ", ".join(
+        f"number {number} at {radius * to_arcmin:.3g} arcmin"
+        for number, radius in ends.items()
+    )
+    return (
+        f"In {n_pixel} pixels not all channels see the sky, because beam models end: "
+        f"{models} from the pointing at {frequency / 1e9:.4g} GHz. There the spectrum of a "
+        "source is not reliable, and N_TAYLOR_TERMS is smaller. The beam goes on with "
+        "beam_params={'beyond_valid_radius': 'extrapolate'}, that of an analytic model "
+        "with a larger max_rad_1GHz."
+    )
 
 
 def observation_geometry(ms_name, ms_xdt, image_frame):
@@ -804,9 +968,7 @@ def check_wide_field_data(
         frequency,
         img_xds,
         phase_center_lm,
-        most_model_pixels(
-            img_xds, clean_mask, config["deconvolver"], controls["max_iter"]
-        ),
+        clean_mask,
     )
     sky_components, distance = _known_sources(
         config.get("sky_components"), ps_xdt, img_xds, centers
@@ -1414,11 +1576,11 @@ def most_model_pixels(img_xds, clean_mask, deconvolver, max_iter):
 
 
 def _prediction_of_model(
-    config, ps_xdt, antenna_responses, frequency, img_xds, pointing_lm, n_pixels
+    config, ps_xdt, antenna_responses, frequency, img_xds, pointing_lm, clean_mask
 ):
     """What the record says of the prediction, and the warning, in a list, if the degridder
-    is not possible for a sky model that needs it. This has at most ``n_pixels``.
-    ``pointing_lm``, ``[n, 2]``, are the directions of the phase centres."""
+    is not possible for a sky model that needs it. ``pointing_lm``, ``[n, 2]``, are the
+    directions of the phase centres."""
     from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
         radius_with_sidelobes,
     )
@@ -1428,7 +1590,15 @@ def _prediction_of_model(
     resolved = resolve_visibility_prediction_params(params, antenna_responses)
     direct_sum = "direct sum over the pixels of the sky model"
     request = (params or {}).get("predict")
-    if request == "dft" or (request is None and n_pixels <= resolved["n_dft_pixels"]):
+    if request == "dft":
+        return direct_sum, []
+    n_pixels = most_model_pixels(
+        img_xds,
+        clean_mask,
+        config["deconvolver"],
+        config["cycle_control_params"]["max_iter"],
+    )
+    if request is None and n_pixels <= resolved["n_dft_pixels"]:
         return direct_sum, []
     tolerance = resolved["convolution_function_tolerance"]
     try:

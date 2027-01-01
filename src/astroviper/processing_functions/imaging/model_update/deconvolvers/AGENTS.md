@@ -117,4 +117,10 @@ The deconvolvers have the largest arrays of an imaging run. Keep them small:
 - The spatial planes of the residual, the PSF and the model must be contiguous.
   The stride between Taylor terms can be larger than one plane, so that one
   polarization can be a view of the image.
+- `clean_plane` cleans the Taylor terms of one Stokes plane, as `deconvolve` does for
+  each plane of the image. The imagers with beam models call it.
+- `clean_plane` with `all_terms` stops at the size of the residual of all terms,
+  `sqrt(R^T H^-1 R)`. This is the root of the score that also selects a component.
+  Without it, Taylor term 0 decides: an emission with a spectrum through zero then
+  stays in the residual.
 - `prepare_restoration` gives the residual that the restore adds to the model.

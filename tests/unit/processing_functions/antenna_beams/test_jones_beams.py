@@ -19,7 +19,9 @@ from astroviper.processing_functions.antenna_beams.beam_models import (
 )
 from astroviper.processing_functions.antenna_beams.jones_beams import (
     MAP_MUELLER_TO_JONES,
+    aperture_diameters,
     apply_mueller,
+    beam_at_frequencies,
     beam_model_effects,
     beam_without_end,
     check_receptors,
@@ -228,6 +230,39 @@ def test_pack_beam_models_resolves_beam_polynomials_to_the_channels():
         packed[1]["coefficients"],
         bpc.BPC.sel(frequency=[34052e6, 2052e6, 3052e6]).values[:, 0],
     )
+
+
+def test_packed_models_at_frequencies_between_their_channels():
+    """The aperture model is that packed for the frequencies themselves, as no frequency of
+    the model is between two of the channels. The channels are in no order."""
+    model = aperture_model(1, elevation=(0.4, 0.9))
+    aperture = as_dataset(model, LINEAR)
+    models = [
+        aperture,
+        read_beam_polynomial_coefficients("EVLA_"),
+        airy_disk_model("vla_nvss"),
+    ]
+    channels = np.array([1.15e9, 1.4e9, 1.05e9, 1.2e9])
+    packed = pack_beam_models(models, channels)
+    frequency = np.array([1.09e9, 1.31e9, 1.2e9, 1.45e9])
+    found = [beam_at_frequencies(beam, frequency) for beam in packed]
+    expected = pack_beam_models(models, [*frequency[:3], 1.4e9])
+    for beam in found[:2]:
+        np.testing.assert_array_equal(beam["frequency"], frequency)
+    for name in ("coefficients", "radius", "axis_ratio"):
+        np.testing.assert_allclose(found[0][name], expected[0][name], atol=1e-14)
+    np.testing.assert_array_equal(
+        found[1]["coefficients"], packed[1]["coefficients"][[2, 1, 3, 1]]
+    )
+    assert found[2] == packed[2]
+
+    # The aperture changes with the frequency. That of the whole model does not depend on
+    # the channels.
+    axes = 2.0 * np.stack([model["radius"], model["radius"] * model["axis_ratio"]])
+    diameters = axes.min(), axes.max()
+    assert aperture_diameters(packed[0], True) == pytest.approx(diameters)
+    assert aperture_diameters(packed[0])[1] < diameters[1]
+    assert aperture_diameters(packed[2], True) == aperture_diameters(packed[2])
 
 
 def test_sample_jones_analytic_and_polynomial():

@@ -63,6 +63,40 @@ SUMS_OF_SQUARES = {
 }
 
 
+def valid_samples_in_blocks(ms_xdt, ms_data_group_name):
+    """Tell which samples of a Measurement Set enter the image, block after block.
+
+    These are the samples of
+    :func:`~astroviper.processing_functions.imaging.weight_statistics.valid_sample_mask`
+    without autocorrelations.
+
+    Parameters
+    ----------
+    ms_xdt : xarray.DataTree
+    ms_data_group_name : str
+        Data group with the roles ``weight``, ``weight_imaging`` and ``flag``.
+
+    Yields
+    ------
+    times : slice
+        The integrations of the block.
+    valid : numpy.ndarray of bool, [n_time, n_baseline, n_frequency, n_polarization]
+    """
+    data_group = ms_xdt.attrs["data_groups"][ms_data_group_name]
+    samples = [
+        ms_xdt[data_group[role]]
+        .transpose("time", "baseline_id", "frequency", "polarization")
+        .values
+        for role in ("weight", "weight_imaging", "flag")
+    ]
+    antenna1, antenna2 = baseline_antennas(ms_xdt)
+    is_cross = (antenna1 != antenna2)[:, None, None]
+    n_time = max(1, _BLOCK_SAMPLES // max(1, samples[0][0].size))
+    for start in range(0, len(samples[0]), n_time):
+        times = slice(start, start + n_time)
+        yield times, is_cross & valid_sample_mask(*(part[times] for part in samples))
+
+
 def add_chi_squared(
     ps_xdt, img_xds, ms_data_group_in_name, image_data_group_out_name="residual"
 ):
@@ -90,21 +124,14 @@ def add_chi_squared(
     of_weights, of_imaging_weights, n_valid = sums.values()
     for ms_xdt in ps_xdt.values():
         data_group = ms_xdt.attrs["data_groups"][ms_data_group_in_name]
-        visibility, weight, weight_imaging, flag = (
+        visibility, weight, weight_imaging = (
             ms_xdt[data_group[role]]
             .transpose("time", "baseline_id", "frequency", "polarization")
             .values
-            for role in ("correlated_data", "weight", "weight_imaging", "flag")
+            for role in ("correlated_data", "weight", "weight_imaging")
         )
-        antenna1, antenna2 = baseline_antennas(ms_xdt)
-        is_cross = (antenna1 != antenna2)[:, None, None]
         image_channel = get_frequency_map(img_xds, ms_xdt)
-        n_time = max(1, _BLOCK_SAMPLES // max(1, visibility[0].size))
-        for start in range(0, len(visibility), n_time):
-            times = slice(start, start + n_time)
-            valid = is_cross & valid_sample_mask(
-                weight[times], weight_imaging[times], flag[times]
-            )
+        for times, valid in valid_samples_in_blocks(ms_xdt, ms_data_group_in_name):
             squared = np.square(visibility[times].real, dtype=np.float64)
             squared += np.square(visibility[times].imag, dtype=np.float64)
             for total, weights in (

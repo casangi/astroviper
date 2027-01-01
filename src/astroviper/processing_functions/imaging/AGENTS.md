@@ -13,9 +13,9 @@ cube image through the code.
 | `model_update/` | Clean mask, fit of the listed point sources, deconvolution, regions of a mosaic, continuum model |
 | `imaging_conclude/` | Restore, primary beam correction |
 | `gridders/`, `model_update/deconvolvers/` | The gridders and the deconvolvers |
-| `normalization/` | uv to image and image to uv, with the grid correction; the weight matrix, which takes the beams of the antennas out of an image (`weight_matrix.py`) |
+| `normalization/` | uv to image and image to uv, with the grid correction; the weight matrix, which takes the beams of the antennas out of an image (`weight_matrix.py`), and its form for Taylor terms (`taylor_normalization.py`) |
 | `config_check/` | All checks of the parameters |
-| `utils/` | Cycle control, frequency and plane maps, polarization |
+| `utils/` | Cycle control, frequency and plane maps, Taylor terms, polarization |
 | `imaging_cycle.py` | The imaging cycles of a cube channel |
 
 **An imager owns the mode.** A mode is a kind (cube or continuum) and a field
@@ -90,6 +90,28 @@ parameters. `transform_polarization_basis` converts between the two.
   All planes thus have the same uv coverage and the same PSF.
 - The image of a cross hand is complex. Stokes images are real.
 
+## Taylor terms
+
+- `utils/taylor_planes.py::taylor_variable` is the only definition of the variable
+  `x` of the Taylor terms. Call it; do not write the formula again.
+- The image channels of a continuum image are groups of the channels of the data,
+  and `utils/frequency_mapping.py::make_frequency_groups` makes them. A prediction
+  gives each channel of the data its own flux, not that of its group.
+- With beam models `normalization/taylor_normalization.py` has all equations between
+  the images of the channels and the Taylor terms. `x` of an image channel belongs to
+  the mean frequency of its data, not to its centre: take `TAYLOR_VARIABLE` and
+  `CHANNEL_BEAM` from there.
+- A residual image has one of two names: `SKY_RESIDUAL` always has the moments, as they
+  are made and stored, `SKY_RESIDUAL_ORTHONORMAL` always the orthonormal terms, which
+  are cleaned. `turn_taylor_residual` turns one into the other in the same memory. With
+  natural weights all orthonormal terms have the same noise and are not correlated; for
+  other weights take `LARGEST_ORTHONORMAL_NOISE`. The model has Taylor terms:
+  `orthonormal_to_taylor_terms` makes them from what the clean finds.
+- Far from the pointing only the lowest channels see the sky. There a term that the
+  data do not determine is left out of the cycles, and `count_taylor_terms` tells which
+  terms are good enough for the flat sky images. `limit_terms_at_beam_ends` lowers this
+  number where beam models end inside the image: only the primary beam has their ends.
+
 ## The exact PSF subtraction
 
 `exact_psf_subtraction` (cube, Hogbom) subtracts a PSF of twice the image size.
@@ -117,11 +139,15 @@ beam and the restore use the PSF of the image size.
 
 ## Beam models of the antennas
 
-With `beam_models` each antenna of a cube has its own beam, with its own pointing
-and parallactic angle.
+With `beam_models` each antenna has its own beam, with its own pointing and
+parallactic angle. A cube and a continuum image (`ImagerContinuumMvcWideField`, which
+`imager_name` selects) do the following in the same way.
 
 - The setup makes the response of the antennas and the weight matrix once
   (`wide_field_products.py`). They go to the residual update in `setup_products`.
+- `make_weight_sums` can work on parts of a band, whose sums are then added. Give each
+  part the axis of all image channels and the highest frequency of the band
+  (`raster_frequency`), so that all have the same raster.
 - The model visibilities are the exact sum over the pixels of the model
   (`predict_sky_model.py`). If there are more than `n_dft_pixels`, a degridder
   predicts the faint ones (`degrid_sky_model.py`), whatever gridder makes the
@@ -137,6 +163,8 @@ and parallactic angle.
 - These tables are large. They are made, used and dropped for one channel of the
   image after the other, and at most 2 GiB of them are in the memory, unless one
   alone has more (`groups_of_tables`).
+- `predict_taylor_sky.py` predicts a sky with Taylor terms, a list of pixels in the
+  place of an image cube, always with the exact sum.
 - Strong sources outside of the image are subtracted from the data before the
   cycles (`simulation/subtract_sky_components.py`): the model has only the pixels
   of the image, and their sidelobes would stop the cycles.
@@ -241,8 +269,54 @@ and parallactic angle.
   images. For a report `utils/data_effect_rows.py` tells how much each effect changes the
   image of a source if it is not corrected.
 - A small residual does not prove that the model is right. Tests compare the
-  model and the restored image with the true sky (`exact_small_field.py`, and
-  `exact_small_mosaic.py` for several pointings).
+  model and the restored image with the true sky (`exact_small_field.py`,
+  `exact_small_continuum.py`, and `exact_small_mosaic.py` for several pointings).
+
+## Continuum images with beam models
+
+`ImagerContinuumMvcWideField` makes the images of one group of channels after the other
+and adds them to sums:
+
+- `taylor_setup_sums.py` has the sums of the setup, and makes the PSFs, the matrices and
+  `PRIMARY_BEAM` from them; `taylor_sky_sums.py` has those of a residual update. The
+  sums of two tasks are added. Whatever one factor for the whole band changes is applied
+  after that: a task does not know the band. The attribute `taylor_terms` of the sums of
+  the setup has the arguments of `make_taylor_normalization`, which refuses others.
+- `TAYLOR_SKY_SUM` has the moments of the residual times the weights, without a division
+  by the beam. The images of Taylor terms are made from it once, after the sum.
+- `CHI_SQUARED` and `N_VALID` count the samples that the gridder uses, of all
+  correlations. For the right sky model and right weights chi squared is twice the
+  number.
+- A sample that one correlation cannot use is left out in all of them, before the
+  weighting (`leave_out_unusable_samples`): the matrices of the weights need one set of
+  baselines for all correlations.
+- One mask holds for all Taylor terms of a plane. `make_auto_mask_taylor_terms` makes it
+  from the first term in Stokes I and from all in Q, U and V: with a rotation measure
+  their mean over the band can be 0. The sidelobe level comes from the largest term.
+- A Stokes plane is cleaned where, and as long as, the size of all orthonormal terms
+  together (`size_of_terms`) is above its level. The steps of `model_update_levels` see all
+  of them at once, too, and the flux of the components in the same terms.
+- `update_taylor_sky.py` gives the deconvolver the residual and the PSFs of a source at the
+  centre of the image, for the whole image. The PSFs of other places differ from them the
+  more the farther out they are, by 0.05 of the peak at 0.76 of the primary beam and by 0.3
+  at 0.1. The next residual updates take away most of what this leaves, but a source far out
+  can get false components in the pixels beside it. Ten fields with 20 sources, three terms
+  and no noise end at 3e-6 to 4e-5 of the brightest source after 12 updates with boxes about
+  the sources, and at 3e-9 to 5e-6 after 18 with the automatic mask.
+- A point source is wider than the clean beam where the antennas see it at the low
+  frequencies only, or if its spectrum falls. What tells it from other components needs this
+  width (`point_source_width`).
+- The sky model is `sky_xds`, a list of pixels with the Taylor terms of the true sky.
+  `update_taylor_sky.py` adds to it, `predict_taylor_sky.py` predicts from it, and
+  `install_taylor_sky` makes an image from it at the end.
+- `model_update_continuum_wide_field` has all that follows a residual update: mask,
+  statistics, stop test, model update. It leaves the state of its caller as it was, so
+  that a residual update can be made again from there. Only `imaging_cycle` shortens a
+  change of the model (`take_model_step`) and gives the best one back.
+- `restore_taylor_sky.py` convolves the sky model, and turns the residual back to Taylor
+  terms. `restore_continuum_image` refuses these images.
+- The imagers without beam models refuse the products of those with them
+  (`refuse_beam_model_products`), and take any other argument as before.
 
 ## Several pointings in one image
 

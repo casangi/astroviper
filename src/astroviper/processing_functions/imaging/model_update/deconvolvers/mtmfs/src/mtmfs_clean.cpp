@@ -207,6 +207,25 @@ void check_geometry(int nterms, int nx, int ny) {
     if (nx < 2 || ny < 2) throw std::invalid_argument("image dimensions must be >= 2 pixels");
 }
 
+// The largest size sqrt(R^T H^-1 R) of the residual R of all Taylor terms at one pixel,
+// inside the mask. H^-1 is that of scale 0.
+template <typename T>
+T largest_size(const T* residual, std::ptrdiff_t term_stride, const deconvolvers::CleanMask<T>& mask,
+               const std::vector<double>& inverse_hessian, int nterms, std::size_t nimg) {
+    double largest = 0.0;
+    for (std::size_t k = 0; k < nimg; ++k) {
+        if (mask.given() && mask.at(k) == static_cast<T>(0)) continue;
+        std::array<double, kMaxTaylorTerms> r{};
+        for (int t = 0; t < nterms; ++t) r[t] = astroviper::scalar_load(residual + t * term_stride, k);
+        double size = 0.0;
+        for (int t1 = 0; t1 < nterms; ++t1)
+            for (int t2 = 0; t2 < nterms; ++t2)
+                size += r[t1] * inverse_hessian[static_cast<std::size_t>(t1) * nterms + t2] * r[t2];
+        largest = std::max(largest, size);
+    }
+    return static_cast<T>(std::sqrt(largest));
+}
+
 // Per-call working state. Constructed, used, destroyed inside one free function.
 template <typename T>
 struct Work {
@@ -535,6 +554,90 @@ void make_right_hand_sides(Work<T>& w, const T* residual, std::vector<ScaleSearc
     for (ScaleSearch<T, W>& search : searches) search.score.resize(search.box.size());
 }
 
+// Subtracts from each Taylor term t1 of the residual the convolutions of the terms t2 of
+// `components` [nterms][ny][nx] with the PSF Taylor orders t1 + t2, and frees `components`.
+// The PSF is 0 beyond its end. On a grid of the size of the image, which is periodic, a
+// component near one edge would also change the opposite edge. So the grid is larger, by as
+// much as the components are away from the centre: up to half of the image on each axis. In
+// memory only the rows have this length. The columns are filled up with zeros a few at a
+// time, so that these arrays are not larger than those of the search.
+template <typename T>
+void subtract_components(const Work<T>& w, T* residual, const T* psf, std::vector<Buf<T>>& components) {
+    using complex_t = typename Work<T>::complex_t;
+    const int nx = w.nx, ny = w.ny, nt = w.nterms;
+    Box box{nx, ny, -1, -1};  // the pixels with a component
+    for (const Buf<T>& of_term : components)
+        for (int j = 0; j < ny; ++j) {
+            const T* row = of_term.data() + static_cast<std::size_t>(j) * nx;
+            for (int i = 0; i < nx; ++i)
+                if (row[i] != static_cast<T>(0))
+                    box = {std::min(box.i0, i), std::min(box.j0, j), std::max(box.i1, i), std::max(box.j1, j)};
+        }
+    if (box.empty()) return;
+    // The component at the pixel p changes the pixel x by the PSF at x - p + n / 2. On a grid
+    // of this size no other product reaches the image.
+    const auto grid_size = [](int n, int first, int last) {
+        const int size = std::max(last + n - n / 2, n + n / 2 - first);
+        return static_cast<int>(pocketfft::detail::util::good_size_cmplx(static_cast<std::size_t>(size)));
+    };
+    const int gx = grid_size(nx, box.i0, box.i1), gy = grid_size(ny, box.j0, box.j1);
+    const std::size_t hx = gx / 2 + 1;
+    const int n_rows = box.j1 - box.j0 + 1;
+    std::vector<Buf<complex_t>> component_rows(static_cast<std::size_t>(nt));
+    for (int t = 0; t < nt; ++t) {
+        Buf<T>& of_term = components[static_cast<std::size_t>(t)];
+        component_rows[static_cast<std::size_t>(t)].resize(n_rows * hx);
+        astroviper::fft::rfft_rows<T>(
+            gx, n_rows, component_rows[static_cast<std::size_t>(t)].data(), w.threads, [&](int r, T* row) {
+                std::copy_n(of_term.data() + static_cast<std::size_t>(box.j0 + r) * nx + box.i0, box.width(), row);
+                std::fill(row + box.width(), row + gx, static_cast<T>(0));
+            });
+        of_term.release();
+    }
+    Buf<complex_t> psf_rows(ny * hx), product(ny * hx);
+    for (int order = 0; order < w.npsf; ++order) {
+        const T* of_order = psf + order * w.strides.psf;
+        astroviper::fft::rfft_rows<T>(gx, ny, psf_rows.data(), w.threads, [&](int iy, T* row) {
+            std::memcpy(row,
+                        reinterpret_cast<const unsigned char*>(of_order) + static_cast<std::size_t>(iy) * nx * sizeof(T),
+                        nx * sizeof(T));
+            std::fill(row + nx, row + gx, static_cast<T>(0));
+        });
+        for (int t2 = std::max(0, order - (nt - 1)); t2 <= std::min(order, nt - 1); ++t2) {
+            const complex_t* rows = component_rows[static_cast<std::size_t>(t2)].data();
+            // Each block has the columns of the PSF and behind them those of the components.
+            astroviper::fft::column_blocks<T>(
+                static_cast<int>(hx), 2 * gy, w.threads, [&](int k0, int count, complex_t* columns) {
+                    const std::size_t size = static_cast<std::size_t>(gy) * count;
+                    complex_t* others = columns + size;
+                    const auto transform = [&](const complex_t* from, int n, complex_t* to) {
+                        astroviper::fft::copy_rows<complex_t>(from + k0, hx, to, count, n, count);
+                        std::fill(to + static_cast<std::size_t>(n) * count, to + size, complex_t(0));
+                        astroviper::fft::fft_columns(to, gy, count, pocketfft::FORWARD);
+                    };
+                    transform(psf_rows.data(), ny, columns);
+                    transform(rows, n_rows, others);
+                    for (std::size_t k = 0; k < size; ++k) columns[k] = columns[k] * others[k];
+                    astroviper::fft::fft_columns(columns, gy, count, pocketfft::BACKWARD);
+                    for (int iy = 0; iy < ny; ++iy)
+                        std::copy_n(columns + static_cast<std::size_t>((iy + ny / 2 - box.j0 + gy) % gy) * count, count,
+                                    product.data() + iy * hx + k0);
+                });
+            T* of_term = residual + (order - t2) * w.strides.residual;
+            const int first = (nx / 2 - box.i0 + gx) % gx;
+            astroviper::fft::irfft_rows<T>(
+                product.data(), gx, ny, T(1) / (static_cast<T>(gx) * static_cast<T>(gy)), w.threads,
+                [&](int iy, const T* row) {
+                    const std::size_t begin = static_cast<std::size_t>(iy) * nx;
+                    for (int ix = 0, k = first; ix < nx; ++ix) {
+                        astroviper::scalar_sub(of_term, begin + ix, row[k]);
+                        if (++k == gx) k = 0;
+                    }
+                });
+        }
+    }
+}
+
 }  // namespace
 
 std::vector<float> effective_scales(const std::vector<float>& scales, int nx, int ny) {
@@ -582,7 +685,7 @@ template <typename T, typename W>
 void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvolvers::CleanMask<T>& mask,
                   int max_iter_per_cycle_updated, T gain, T threshold_per_cycle,
                   const deconvolvers::DivergenceControl<T>& divergence, bool record_iteration_history,
-                  CleanResult<T>& out);
+                  bool all_terms, bool update_residual, CleanResult<T>& out);
 
 }  // namespace
 
@@ -591,7 +694,8 @@ CleanResult<T> clean(T* residual, T* model, const T* psf, const deconvolvers::Cl
                      int ny, const std::vector<float>& scales, float small_scale_bias, int max_iter_per_cycle_updated,
                      T gain, T threshold_per_cycle, T mask_threshold,
                      const deconvolvers::DivergenceControl<T>& divergence, TermStrides strides,
-                     bool record_iteration_history, int processing_function_threads) {
+                     bool record_iteration_history, int processing_function_threads, bool all_terms,
+                     bool update_residual) {
     if (max_iter_per_cycle_updated < 0) throw std::invalid_argument("max_iter_per_cycle_updated must be >= 0");
     if (!std::isfinite(static_cast<double>(gain)) ||
         !std::isfinite(static_cast<double>(threshold_per_cycle)) ||
@@ -619,12 +723,15 @@ CleanResult<T> clean(T* residual, T* model, const T* psf, const deconvolvers::Cl
     // Without a threshold the convolved mask weighs the search with its own values.
     if (mask.given() && !(mask_threshold > static_cast<T>(0)))
         clean_scales<T, T>(w, residual, model, psf, mask, max_iter_per_cycle_updated, gain, threshold_per_cycle,
-                           divergence, record_iteration_history, out);
+                           divergence, record_iteration_history, all_terms, update_residual, out);
     else
         clean_scales<T, unsigned char>(w, residual, model, psf, mask, max_iter_per_cycle_updated, gain,
-                                       threshold_per_cycle, divergence, record_iteration_history, out);
+                                       threshold_per_cycle, divergence, record_iteration_history, all_terms,
+                                       update_residual, out);
 
-    if (mask.given())
+    if (all_terms)
+        out.peak_residual = largest_size<T>(residual, w.strides.residual, mask, w.inv_mat_a[0], nterms, w.nimg());
+    else if (mask.given())
         out.peak_residual = peak_abs_masked<T>(residual, mask, w.nimg());
     else
         out.peak_residual = peak_abs<T>(residual, w.nimg());
@@ -641,8 +748,7 @@ template <typename T, typename W>
 void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvolvers::CleanMask<T>& mask,
                   int max_iter_per_cycle_updated, T gain, T threshold_per_cycle,
                   const deconvolvers::DivergenceControl<T>& divergence, bool record_iteration_history,
-                  CleanResult<T>& out) {
-    using complex_t = typename Work<T>::complex_t;
+                  bool all_terms, bool update_residual, CleanResult<T>& out) {
     const int ns = w.nscales;
     const int nt = w.nterms;
     const int nx = w.nx, ny = w.ny;
@@ -680,7 +786,7 @@ void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvo
     };
 
     // The signed peak and the RMS of the Taylor-0 residual in the mask at the
-    // last test (record_iteration_history).
+    // last test (record_iteration_history); with all_terms those of the size.
     double last_peak = 0.0, last_rms = 0.0;
     const double n_masked =
         record_iteration_history
@@ -688,14 +794,35 @@ void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvo
                                                 searches[0].weight.data() + searches[0].box.size(),
                                                 [](W v) { return v != static_cast<W>(0); }))
             : 0.0;
+    // With all_terms: the sum of the squares of the sizes, the scores of scale 0, in the
+    // mask. Only the patch of the last component changes it.
+    double sum_scores = 0.0;
+    auto sum_in_patch = [&]() -> double {
+        const ScaleSearch<T, W>& search = searches[0];
+        const Box patch = search.box.overlap({blc[0], blc[1], trc[0], trc[1]});
+        double sum = 0.0;
+        for (int iy = patch.j0; iy <= patch.j1; ++iy)
+            for (int ix = patch.i0; ix <= patch.i1; ++ix) {
+                const std::size_t k = search.box.at(ix, iy);
+                sum += static_cast<double>(search.score[k]) * search.weight[k];
+            }
+        return sum;
+    };
     auto check_convergence = [&](int itercount, bool component_selected) -> int {
         double sum_squares = 0.0;
-        const PeakResult<T> pr = find_max_abs_mask<true>(searches[0].rhs[0].data(), searches[0].weight.data(), nx, ny,
-                                                         searches[0].box, sum_squares);
-        const T norma = static_cast<T>(1.0 / w.mat_a[0][0]);
-        const T rmaxval = std::abs(pr.value * norma);
+        T peak = static_cast<T>(0), norma = static_cast<T>(1);
+        if (all_terms) {
+            peak = std::sqrt(std::max(max_scale_val[0], static_cast<T>(0)));
+            sum_squares = std::max(sum_scores, 0.0);
+        } else {
+            const PeakResult<T> pr = find_max_abs_mask<true>(searches[0].rhs[0].data(), searches[0].weight.data(), nx,
+                                                             ny, searches[0].box, sum_squares);
+            norma = static_cast<T>(1.0 / w.mat_a[0][0]);
+            peak = pr.value * norma;
+        }
+        const T rmaxval = std::abs(peak);
         if (record_iteration_history) {
-            last_peak = static_cast<double>(pr.value * norma);
+            last_peak = static_cast<double>(peak);
             last_rms = n_masked > 0 ? std::sqrt(sum_squares / n_masked) * std::abs(static_cast<double>(norma)) : 0.0;
         }
         int flag = 0;
@@ -722,23 +849,26 @@ void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvo
         return flag;
     };
 
-    int stop = check_convergence(0, false);
+    // With all_terms the test needs the scores. It comes after them, at the start of each
+    // iteration, and once more after the last component.
+    int stop = all_terms ? kStopNone : check_convergence(0, false);
     int iterdone = 0;
     if (stop != 0) {
         out.iterations = 0;
         out.stop_code = stop;
     } else {
-        std::vector<Buf<T>> delta_model(static_cast<std::size_t>(nt));  // the new components
-        for (Buf<T>& delta : delta_model) {
-            delta.resize(nimg);
-            std::fill_n(delta.data(), nimg, static_cast<T>(0));
-        }
-        for (int itercount = 0; itercount < max_iter_per_cycle_updated; ++itercount) {
-            global_max_val = static_cast<T>(-1e10);
+        std::vector<Buf<T>> delta_model(static_cast<std::size_t>(nt));  // the new components, for the residual
+        if (update_residual)
+            for (Buf<T>& delta : delta_model) {
+                delta.resize(nimg);
+                std::fill_n(delta.data(), nimg, static_cast<T>(0));
+            }
+        for (int itercount = 0; all_terms || itercount < max_iter_per_cycle_updated; ++itercount) {
             if (itercount == 0) {
                 blc = {0, 0};
                 trc = {nx - 1, ny - 1};
             }
+            if (all_terms && itercount > 0) sum_scores -= sum_in_patch();
             for (int scale = 0; scale < ns; ++scale) {
                 // Score sum_t1 c[t1] * R[t1], with c = H^-1 R evaluated per pixel (coeff_at).
                 ScaleSearch<T, W>& search = searches[static_cast<std::size_t>(scale)];
@@ -757,6 +887,13 @@ void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvo
                 max_scale_val[static_cast<std::size_t>(scale)] = pr.value;
                 max_scale_pos[static_cast<std::size_t>(scale)] = {pr.ix, pr.iy};
             }
+            if (all_terms) {
+                sum_scores += sum_in_patch();
+                stop = check_convergence(itercount - 1, itercount > 0);
+                if (record_iteration_history && itercount > 0) out.history_rms.push_back(last_rms);
+                if (stop != kStopNone || itercount == max_iter_per_cycle_updated) break;
+            }
+            global_max_val = static_cast<T>(-1e10);
             for (int scale = 0; scale < ns; ++scale)
                 if (max_scale_val[static_cast<std::size_t>(scale)] * w.scale_bias[static_cast<std::size_t>(scale)] >
                     global_max_val) {
@@ -795,7 +932,7 @@ void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvo
             for (int t = 0; t < nt; ++t) {
                 const T coeff = coeffs[t];
                 T* mdl = model + t * w.strides.model;
-                T* dlt = delta_model[static_cast<std::size_t>(t)].data();
+                T* dlt = update_residual ? delta_model[static_cast<std::size_t>(t)].data() : nullptr;
                 for (int dy = 0; dy <= bh; ++dy)
                     for (int dx = 0; dx <= bw; ++dx) {
                         const std::size_t km = static_cast<std::size_t>(blc[1] + dy) * nx + (blc[0] + dx);
@@ -803,7 +940,7 @@ void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvo
                             static_cast<std::size_t>(blc_psf[1] + dy) * w.psf_support_x + (blc_psf[0] + dx);
                         const T add = scale_sub[kp] * loopgain * coeff;
                         astroviper::scalar_add(mdl, km, add);
-                        dlt[km] += add;
+                        if (dlt != nullptr) dlt[km] += add;
                         if (t == 0) flux += add;
                     }
             }
@@ -829,10 +966,10 @@ void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvo
             ++iterdone;
             const double scale_size = w.scales[static_cast<std::size_t>(max_scale_index)];
             ++(scale_size == 0.0 ? out.n_point_components : out.n_scale_components);
-            stop = check_convergence(itercount, true);
+            if (!all_terms) stop = check_convergence(itercount, true);
             if (record_iteration_history) {
                 out.history_peak.push_back(peak_before);
-                out.history_rms.push_back(last_rms);
+                if (!all_terms) out.history_rms.push_back(last_rms);
                 out.history_l.push_back(global_max_pos[1]);
                 out.history_m.push_back(global_max_pos[0]);
                 out.history_scale.push_back(scale_size);
@@ -844,31 +981,10 @@ void clean_scales(Work<T>& w, T* residual, T* model, const T* psf, const deconvo
         out.iterations = iterdone;
         out.stop_code = stop;
 
-        // The residual after the components: minus the spectrum of each Taylor
-        // term of them, which replaces it, times that of each PSF Taylor order.
+        // The residual after the components.
         searches.clear();
         w.cube_a.release();
-        std::vector<Buf<complex_t>> model_ft(static_cast<std::size_t>(nt));
-        for (int t = 0; t < nt; ++t) {
-            w.forward_image(model_ft[static_cast<std::size_t>(t)], delta_model[static_cast<std::size_t>(t)].data());
-            delta_model[static_cast<std::size_t>(t)].release();
-        }
-        Buf<complex_t> psf_ft, spec;
-        for (int order = 0; order < w.npsf; ++order) {
-            w.forward_image(psf_ft, psf + order * w.strides.psf);
-            for (int t2 = std::max(0, order - (nt - 1)); t2 <= std::min(order, nt - 1); ++t2) {
-                const complex_t* pf = psf_ft.data();
-                const complex_t* mf = model_ft[static_cast<std::size_t>(t2)].data();
-                T* d = residual + (order - t2) * w.strides.residual;
-                w.inverse(spec, 1, 0, ny - 1, [&](int kx, int ky) {
-                    const std::size_t k = static_cast<std::size_t>(ky) * w.ncx + kx;
-                    return pf[k] * mf[k];
-                }, [&](int iy, const T* row) {
-                    const std::size_t begin = static_cast<std::size_t>(iy) * nx;
-                    for (int ix = 0; ix < nx; ++ix) astroviper::scalar_sub(d, begin + ix, row[ix]);
-                });
-            }
-        }
+        if (update_residual) subtract_components(w, residual, psf, delta_model);
     }
 }
 
@@ -900,10 +1016,12 @@ template int taylor_hessian<double>(const double*, int, int, int, std::vector<fl
                                     std::vector<double>&, std::vector<double>&, int&, std::ptrdiff_t);
 template CleanResult<float> clean<float>(float*, float*, const float*, const deconvolvers::CleanMask<float>&, int, int, int,
                                          const std::vector<float>&, float, int, float, float, float,
-                                         const deconvolvers::DivergenceControl<float>&, TermStrides, bool, int);
+                                         const deconvolvers::DivergenceControl<float>&, TermStrides, bool, int,
+                                         bool, bool);
 template CleanResult<double> clean<double>(double*, double*, const double*, const deconvolvers::CleanMask<double>&, int, int, int,
                                            const std::vector<float>&, float, int, double, double, double,
-                                           const deconvolvers::DivergenceControl<double>&, TermStrides, bool, int);
+                                           const deconvolvers::DivergenceControl<double>&, TermStrides, bool, int,
+                                           bool, bool);
 template void principal_solution<float>(float*, const double*, int, int, int);
 template void principal_solution<double>(double*, const double*, int, int, int);
 

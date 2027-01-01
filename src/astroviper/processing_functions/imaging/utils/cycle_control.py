@@ -139,6 +139,18 @@ IMAGING_STOP_DESCRIPTIONS = {
     IMAGING_ENTROPY: "Residual entropy passed its maximum",
 }
 
+# What planes did that stopped for different reasons, in the order of the description: first
+# the reasons that the user can change something about.
+_WHAT_PLANES_DID = {
+    IMAGING_MAX_ITER: "reached max_iter",
+    IMAGING_MAX_CYCLES: "reached max_cycles",
+    IMAGING_DIVERGENCE: "diverged",
+    IMAGING_NO_PROGRESS: "made no progress",
+    IMAGING_ENTROPY: "passed the maximum of the residual entropy",
+    IMAGING_THRESHOLD: "reached the threshold",
+    IMAGING_ZERO_MASK: "had an empty mask",
+}
+
 # Stop code descriptions for model update codes
 MODEL_UPDATE_STOP_DESCRIPTIONS = {
     MODEL_UPDATE_CONTINUE: "No model update ran",
@@ -1779,7 +1791,11 @@ def refinement_threshold_per_cycle(
 
 
 def resolve_max_cycles(
-    cycle_control_state, imaging_dict, sensitivity=None, mask_pixels=None
+    cycle_control_state,
+    imaging_dict,
+    sensitivity=None,
+    mask_pixels=None,
+    noise_is_threshold=False,
 ):
     """Predict ``max_cycles="auto"`` from the dirty image.
 
@@ -1803,6 +1819,7 @@ def resolve_max_cycles(
     threshold and ``NOISY_CYCLE_SAFETY * n`` when ``L`` is its
     sensitivity (the controls of
     :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
+    With ``noise_is_threshold`` it is ``n + EXTRA_CYCLES`` for both.
     The sensitivity is the noise of the plane when the weights are
     absolute (``WEIGHT = 1 / sigma**2``). With unit weights (``WEIGHT =
     1``, as a simulation without noise writes them) it is not a noise
@@ -1852,6 +1869,9 @@ def resolve_max_cycles(
         ``(ntime, nchan, npol)`` number of pixels in the clean mask of the
         planes, indexed ``(time, chan, pol)``; the ``masksum`` of the
         entries when omitted.
+    noise_is_threshold : bool, optional
+        The constant of the imager. ``True`` where a model update cleans as deep as the
+        prediction assumes, so that more cycles only change the noise.
 
     Returns
     -------
@@ -1895,7 +1915,7 @@ def resolve_max_cycles(
                 )
         limits[idx] = (
             cycles + EXTRA_CYCLES + cycles_after_wait
-            if threshold > 0
+            if threshold > 0 or noise_is_threshold
             else max(NOISY_CYCLE_SAFETY * cycles, cycles + 1 + cycles_after_wait)
         )
     cycle_control_state["max_cycles_auto"] = limits
@@ -2038,11 +2058,14 @@ def check_convergence(
         Aggregate StopCode(imaging, model_update) across the selected planes.
         imaging=0 (CONTINUE) while *any* selected plane is still active;
         once every plane has stopped it is a representative nonzero code
-        (the shared code if uniform, else the largest). Per-plane codes
-        are available in ``stop_code_imaging`` / ``stop_code_model_update``.
+        (the shared code if uniform, else the largest, which hides the other
+        reasons). Per-plane codes are available in ``stop_code_imaging`` /
+        ``stop_code_model_update``.
 
     stopdescription : str
-        Human-readable description of the aggregate stop reason.
+        Human-readable description of the aggregate stop reason. If the planes
+        stopped for different reasons it names all of them with their number of
+        planes, first those that the user can change something about.
 
     Side Effects:
     -------------
@@ -2186,7 +2209,12 @@ def check_convergence(
     else:
         # All planes stopped, but for different reasons.
         agg_imaging = max(plane_imaging_codes)
-        cycle_control_state["stopdescription"] = "All planes stopped (mixed reasons)"
+        reasons = ", ".join(
+            f"{plane_imaging_codes.count(code)} {what}"
+            for code, what in _WHAT_PLANES_DID.items()
+            if code in plane_imaging_codes
+        )
+        cycle_control_state["stopdescription"] = f"All planes stopped: {reasons}"
 
     cycle_control_state["stopcode"] = StopCode(
         imaging=agg_imaging, model_update=MODEL_UPDATE_CONTINUE
@@ -3349,6 +3377,7 @@ def copy_residual_statistics(imaging_dict, residual_imaging_dict):
         )
     }
     copied.update({field: f"start_{field}" for field in imgstats.RESIDUAL_STATISTICS})
+    copied["peakres_taylor_terms"] = "start_peakres_taylor_terms"
     for key, residual_fields in residual_imaging_dict.items():
         if key not in imaging_dict:
             continue

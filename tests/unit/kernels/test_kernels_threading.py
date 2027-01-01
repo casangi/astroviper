@@ -220,6 +220,14 @@ CHAIN = {
         f"{IM}/residual_update_continuum_single_field.py",
         "residual_update_continuum_single_field",
     ): KEYWORD,
+    (
+        f"{IM}/residual_update_continuum_wide_field.py",
+        "continuum_wide_field_setup",
+    ): KEYWORD,
+    (
+        f"{IM}/residual_update_continuum_wide_field.py",
+        "residual_update_continuum_wide_field",
+    ): KEYWORD,
     (f"{SIM}/sky_image_visibilities.py", "sky_image_visibilities"): KEYWORD,
     (f"{SIM}/sky_image_visibilities.py", "_predict"): KEYWORD,
     (f"{SIM}/simulate_processing_set.py", "_sky_image_visibilities"): KEYWORD,
@@ -232,11 +240,19 @@ CHAIN = {
         f"{IM}/residual_update/predict_sky_model.py",
         "predict_sky_model_visibilities",
     ): KEYWORD,
+    (f"{IM}/residual_update/predict_taylor_sky.py", "predict_taylor_sky"): KEYWORD,
+    (
+        f"{IM}/model_update_continuum_wide_field.py",
+        "model_update_continuum_wide_field",
+    ): KEYWORD,
+    (f"{IM}/model_update/update_taylor_sky.py", "update_taylor_sky"): KEYWORD,
+    (f"{IM}/model_update/update_taylor_sky.py", "_clean"): KEYWORD,
     (f"{VP}/point_source_visibilities.py", "add_point_source_visibilities"): KEYWORD,
     (f"{VP}/calculate_visibilities_cpp.py", "calculate_visibilities_cpp"): KEYWORD,
     # the deconvolvers (hogbom, asp): the interfaces and their implementations
     (f"{DC}/deconvolver_base.py", "DeconvolverPixels.deconvolve"): KEYWORD,
     (f"{DC}/deconvolver_base.py", "DeconvolverTaylorTerms.deconvolve"): KEYWORD,
+    (f"{DC}/deconvolver_base.py", "DeconvolverTaylorTerms.clean_plane"): KEYWORD,
     (f"{DC}/hogbom/deconvolver_hogbom.py", "DeconvolverHogbom.deconvolve"): KEYWORD,
     (
         f"{DC}/hogbom/deconvolver_hogbom_many_threads.py",
@@ -250,6 +266,7 @@ CHAIN = {
         f"{IM}/model_update/model_update_by_regions_bytes.py",
         "model_update_by_regions_bytes",
     ): KEYWORD,
+    (f"{DC}/mtmfs/deconvolver_mtmfs.py", "DeconvolverMtmfs.clean_plane"): KEYWORD,
     # the imagers: the interfaces of the families and their implementations
     (f"{IM}/imager_cube_base.py", "ImagerCube.imaging_setup"): KEYWORD,
     (f"{IM}/imager_cube_base.py", "ImagerCube.residual_update"): KEYWORD,
@@ -295,6 +312,22 @@ CHAIN = {
     (
         f"{IM}/imager_continuum_mvc_single_field.py",
         "ImagerContinuumMvcSingleField.prepare_combine",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_wide_field.py",
+        "ImagerContinuumMvcWideField.imaging_setup",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_wide_field.py",
+        "ImagerContinuumMvcWideField.residual_update",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_wide_field.py",
+        "ImagerContinuumMvcWideField.prepare_combine",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_wide_field.py",
+        "ImagerContinuumMvcWideField.model_update",
     ): KEYWORD,
     (
         f"{IM}/imager_continuum_single_field.py",
@@ -501,6 +534,7 @@ CHAIN = {
         f"{IM}/residual_update/predict_sky_model.py",
         "add_listed_point_sources",
     ): KEYWORD,
+    (f"{IM}/residual_update/predict_sky_model.py", "add_point_sources"): KEYWORD,
     (f"{IM}/residual_update/degrid_sky_model.py", "make_degridder"): KEYWORD,
     (
         f"{IM}/residual_update/degrid_sky_model.py",
@@ -564,6 +598,7 @@ INTERFACE_METHODS = {
     (f"{GR}/gridder_base.py", "LayeredGridder.degrid_measurement_sets"),
     (f"{DC}/deconvolver_base.py", "DeconvolverPixels.deconvolve"),
     (f"{DC}/deconvolver_base.py", "DeconvolverTaylorTerms.deconvolve"),
+    (f"{DC}/deconvolver_base.py", "DeconvolverTaylorTerms.clean_plane"),
     (f"{IM}/imager_cube_base.py", "ImagerCube.imaging_setup"),
     (f"{IM}/imager_cube_base.py", "ImagerCube.residual_update"),
     (f"{IM}/imager_cube_base.py", "ImagerCube.model_update"),
@@ -658,6 +693,18 @@ DOCUMENTED_BY = {
         ":meth:`LayeredGridder.degrid_measurement_sets`",
         (f"{GR}/gridder_base.py", "LayeredGridder.degrid_measurement_sets"),
     ),
+    (f"{IM}/model_update/update_taylor_sky.py", "_clean"): (
+        ":func:`update_taylor_sky`",
+        (f"{IM}/model_update/update_taylor_sky.py", "update_taylor_sky"),
+    ),
+    # it takes the place of a method that the other continuum imagers inherit
+    (
+        f"{IM}/imager_continuum_mvc_wide_field.py",
+        "ImagerContinuumMvcWideField.model_update",
+    ): (
+        "imager_continuum_base.ImagerContinuum.model_update`",
+        (f"{IM}/imager_continuum_base.py", "ImagerContinuum.model_update"),
+    ),
 }
 
 #: Keyword functions that take ``kernels`` and do not read it: their entry.
@@ -665,6 +712,9 @@ UNUSED = {
     (f"{DC}/mtmfs/deconvolver_mtmfs.py", "DeconvolverMtmfs.deconvolve"): [
         "Not used: no kernel of the MT-MFS model update has other",
         "implementations (see :mod:`astroviper._kernels`).",
+    ],
+    (f"{DC}/mtmfs/deconvolver_mtmfs.py", "DeconvolverMtmfs.clean_plane"): [
+        "Not used, as in :meth:`deconvolve`.",
     ],
 }
 
@@ -799,6 +849,19 @@ ROOTS = {
                 "add_uv_sampling_grid_continuum_single_field",
             ),
         )
+    ),
+    # Nothing calls them yet.
+    (
+        f"{IM}/residual_update_continuum_wide_field.py",
+        "continuum_wide_field_setup",
+    ),
+    (
+        f"{IM}/residual_update_continuum_wide_field.py",
+        "residual_update_continuum_wide_field",
+    ),
+    (
+        f"{IM}/model_update_continuum_wide_field.py",
+        "model_update_continuum_wide_field",
     ),
 }
 
@@ -1936,6 +1999,10 @@ def test_the_walk_sees_every_edge(tree):
         (
             (f"{IM}/residual_update_continuum_single_field.py", "residual_update_continuum_single_field"),
             (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.prepare_combine"),
+        ),
+        (
+            (f"{IM}/residual_update_continuum_wide_field.py", "residual_update_continuum_wide_field"),
+            (f"{IM}/imager_continuum_mvc_wide_field.py", "ImagerContinuumMvcWideField.residual_update"),
         ),
         (
             (f"{NT}/imaging/image_continuum_single_field.py", "_prepare_continuum_image"),

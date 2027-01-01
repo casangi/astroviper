@@ -158,7 +158,8 @@ class DeconvolverTaylorTerms(Deconvolver):
     """Base class of the deconvolvers whose model is the Taylor terms of a continuum image.
 
     :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_continuum_single_field`
-    calls them on the continuum image dataset.
+    calls :meth:`deconvolve` on the continuum image dataset, the imagers with beam models
+    :meth:`clean_plane` on one Stokes plane.
     """
 
     model_basis = "taylor_terms"
@@ -219,4 +220,63 @@ class DeconvolverTaylorTerms(Deconvolver):
         timing : pandas.DataFrame
             One row of times in seconds, ``T_model_update_cycle`` of the whole
             model update among them.
+        """
+
+    @staticmethod
+    @abstractmethod
+    def clean_plane(
+        residual,
+        psf,
+        model,
+        mask,
+        max_iter,
+        threshold,
+        deconvolve_params,
+        processing_function_threads=1,
+        *,
+        all_terms=False,
+        update_residual=True,
+        kernels: str | dict | None = None,
+    ):
+        """Clean the Taylor terms of one Stokes plane, or of a window of it, in place.
+
+        Parameters
+        ----------
+        residual : numpy.ndarray
+            Residual ``[taylor_term, l, m]``, changed in place.
+        psf : numpy.ndarray
+            Point spread function ``[psf_taylor_order, l, m]`` of the shape and the type
+            of the residual, its centre at the pixel ``(n_l // 2, n_m // 2)``.
+        model : numpy.ndarray
+            Model, like the residual. The components are added in place.
+        mask : numpy.ndarray
+            The pixels ``[l, m]`` where a component may be placed.
+        max_iter : int
+            The largest number of components.
+        threshold : float
+            The clean ends when the residual inside of the mask is below it, in the unit
+            of the residual.
+        deconvolve_params : dict
+            The other iteration controls and the controls of the deconvolver.
+        processing_function_threads : int, optional
+            Threads of the C++ kernel.
+        all_terms : bool, optional
+            Compare the size of the residual of all Taylor terms with ``threshold``,
+            ``sqrt(R^T H^-1 R)`` with the point spread functions at their centre in
+            ``H[t, q] = psf[t + q]``. ``False`` takes Taylor term 0 alone, which does not
+            show an emission whose spectrum goes through zero.
+        update_residual : bool, optional
+            Subtract the convolution of the components with the point spread function
+            from the residual at the end. ``False`` leaves the residual, and the
+            ``peak_residual`` of the results, as they were at the start. This saves time
+            for a caller that subtracts the components itself.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels, as the distributed applications
+            take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+        Returns
+        -------
+        dict
+            The results of the kernel; ``iterations_performed``, ``stop_code`` and
+            ``peak_residual`` are among them.
         """

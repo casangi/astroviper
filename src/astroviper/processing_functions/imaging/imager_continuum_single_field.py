@@ -4,6 +4,7 @@ import numpy as np
 
 from astroviper.processing_functions.imaging.imager_continuum_base import (
     ImagerContinuum,
+    refuse_beam_model_products,
 )
 from astroviper.processing_functions.imaging.imaging_conclude.restore_primary_beam_corrected import (
     restore_mfs_primary_beam_corrected,
@@ -51,8 +52,17 @@ class ImagerContinuumSingleField(ImagerContinuum):
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
+        beam_models=None,
+        beam_params=None,
+        taylor_setup_sums_xds=None,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_setup`: the Taylor PSFs and the primary beam at the reference frequency."""
+        refuse_beam_model_products(
+            ImagerContinuumSingleField,
+            beam_models=beam_models,
+            beam_params=beam_params,
+            taylor_setup_sums_xds=taylor_setup_sums_xds,
+        )
         if not input_checked:
             from astroviper.processing_functions.imaging.config_check import (
                 CONTINUUM_SINGLE_FIELD,
@@ -143,7 +153,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         )
         primary_beam_return_df = pd.DataFrame({"T_primary_beam": [time.time() - start]})
         T_primary_beam = float(primary_beam_return_df["T_primary_beam"].iloc[0])
-        return continuum_setup_timing(
+        timing_df = continuum_setup_timing(
             T_weights,
             T_make_point_spread_function,
             T_primary_beam,
@@ -152,6 +162,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
             weights_were_calculated,
             point_spread_function_return_df,
         )
+        return timing_df, {}
 
     @staticmethod
     def residual_update(
@@ -177,8 +188,15 @@ class ImagerContinuumSingleField(ImagerContinuum):
         kernels: str | dict | None = None,
         input_checked: bool = False,
         gridder="anti_alias",
+        sky_xds=None,
+        setup_products=None,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.residual_update`: in a later cycle the model visibilities and the residual, then the Taylor grids."""
+        refuse_beam_model_products(
+            ImagerContinuumSingleField,
+            sky_xds=sky_xds,
+            setup_products=setup_products,
+        )
         if not input_checked:
             from astroviper.processing_functions.imaging.config_check import (
                 CONTINUUM_SINGLE_FIELD,
@@ -325,8 +343,15 @@ class ImagerContinuumSingleField(ImagerContinuum):
         gridder,
         *,
         kernels: str | dict | None = None,
+        taylor_sums_xds=None,
+        setup_products=None,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.prepare_combine`: nothing to prepare; the reduction combines the Taylor grids."""
+        refuse_beam_model_products(
+            ImagerContinuumSingleField,
+            taylor_sums_xds=taylor_sums_xds,
+            setup_products=setup_products,
+        )
         return 0.0
 
     @staticmethod
@@ -343,8 +368,14 @@ class ImagerContinuumSingleField(ImagerContinuum):
         restoring_beam=None,
         input_checked=False,
         fft_backend="scipy",
+        *,
+        setup_products=None,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_conclude`: the primary-beam corrected Taylor terms are divided by the primary-beam Taylor polynomial before they are restored."""
+        refuse_beam_model_products(
+            ImagerContinuumSingleField,
+            setup_products=setup_products,
+        )
         from astroviper.processing_functions.imaging.imaging_conclude.restore import (
             check_continuum_restore_configuration,
             restore_continuum_single_field,

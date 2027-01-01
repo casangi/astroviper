@@ -72,6 +72,13 @@ def check_model_update(config, *, mode, require_complete=False):
     deconvolver = config.get("deconvolver")
     image_params = require_mapping("image_params", config.get("image_params", {}))
 
+    # --- Beam models ---
+    # A function behind the application gets the name of the imager instead of them.
+    imager = configured_imager(config, mode=mode)
+    has_beam_models = config.get("beam_models") is not None or (
+        imager is not None and imager.uses_beam_models is True
+    )
+
     # --- Automatic mask ---
     # The two sources of a mask exclude each other, and a misspelled key must not
     # leave a requested setting unused. Keys left out take make_auto_mask's defaults.
@@ -81,7 +88,7 @@ def check_model_update(config, *, mode, require_complete=False):
             raise ValueError("clean_mask and auto_mask_params exclude each other.")
         if (
             config["auto_mask_params"].get("sidelobe_threshold", 0.0) is None
-            and config.get("beam_models") is None
+            and not has_beam_models
         ):
             raise ValueError(
                 "sidelobe_threshold of auto_mask_params can only be None with "
@@ -196,9 +203,10 @@ def check_model_update(config, *, mode, require_complete=False):
     # The imagers fill them in after this check; the configuration does not change.
     controls = complete_cycle_control_params(
         controls,
-        wide_field=config.get("beam_models") is not None,
+        wide_field=has_beam_models,
         deconvolver=deconvolver,
-        has_point_sources=can_have_point_sources(
+        has_point_sources=mode.imaging_kind == "cube"
+        and can_have_point_sources(
             image_params, config.get("output_image_format", "zarr")
         ),
     )
@@ -346,7 +354,6 @@ def check_model_update(config, *, mode, require_complete=False):
         raise ValueError("min_psf_fraction must not exceed max_psf_fraction.")
     if controls.get("refinement_fraction") is not None:
         check_refinement_fraction(controls["refinement_fraction"])
-        imager = configured_imager(config, mode=mode)
         if imager is not None and not imager.uses_refinement_fraction:
             raise ValueError(
                 f"refinement_fraction={controls['refinement_fraction']!r} is not used by "

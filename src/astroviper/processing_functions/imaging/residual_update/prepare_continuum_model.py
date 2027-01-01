@@ -5,6 +5,9 @@ import copy
 import numpy as np
 import xarray as xr
 
+from astroviper.processing_functions.imaging.utils.taylor_planes import (
+    taylor_variable,
+)
 from astroviper.utils.param_docs import shares_param_docs
 
 
@@ -185,7 +188,11 @@ def prepare_model_uv_mvc_single_field(
         Continuum imaging also requires
         ``n_taylor_terms`` (CASA ``nterms``) and ``reference_frequency`` in Hz.
         ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
+        sets the spectral frame (default ``"lsrk"``). ``taylor_variable`` is the
+        variable ``x`` of the Taylor terms: ``"frequency"`` (default), ``nu /
+        reference_frequency - 1``, or, only for the imager with beam models of the
+        antennas, ``"log_frequency"``, ``ln(nu / reference_frequency)``. That imager
+        refuses the keys that follow, of a round beam. ``primary_beam_model``
         selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
@@ -362,7 +369,7 @@ def prepare_model_uv_mvc_single_field(
 
     model_taylor = model_xds[model_name].isel(taylor_term=slice(0, n_taylor_terms))
 
-    x = (frequency_values - reference_frequency) / reference_frequency
+    x = taylor_variable(frequency_values, reference_frequency)
 
     model_cube = xr.DataArray(
         _taylor_model_cube(model_taylor, x),
@@ -556,7 +563,11 @@ def prepare_model_uv_continuum_single_field(
         Continuum imaging also requires
         ``n_taylor_terms`` (CASA ``nterms``) and ``reference_frequency`` in Hz.
         ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
+        sets the spectral frame (default ``"lsrk"``). ``taylor_variable`` is the
+        variable ``x`` of the Taylor terms: ``"frequency"`` (default), ``nu /
+        reference_frequency - 1``, or, only for the imager with beam models of the
+        antennas, ``"log_frequency"``, ``ln(nu / reference_frequency)``. That imager
+        refuses the keys that follow, of a round beam. ``primary_beam_model``
         selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and

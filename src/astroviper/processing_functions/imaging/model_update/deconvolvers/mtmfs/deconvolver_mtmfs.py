@@ -4,6 +4,7 @@ from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolv
     DeconvolverTaylorTerms,
 )
 from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.mtmfs_clean import (
+    clean_taylor_plane,
     model_update_native_mtmfs,
     mtmfs_principal_residual_for_restoration,
 )
@@ -16,7 +17,13 @@ class DeconvolverMtmfs(DeconvolverTaylorTerms):
     imaging_kinds = ("continuum",)
     label = "MT-MFS"
     n_taylor_terms_range = (2, 4)
-    own_controls = ("scales", "small_scale_bias", "mask_threshold")
+    own_controls = (
+        "scales",
+        "small_scale_bias",
+        "mask_threshold",
+        "refinement_fraction",
+        "refinement_threshold_per_cycle",
+    )
     records_iteration_history = True
 
     @staticmethod
@@ -59,6 +66,42 @@ class DeconvolverMtmfs(DeconvolverTaylorTerms):
             image_data_group_out_name,
             processing_function_threads,
             input_checked=input_checked,
+        )
+
+    @staticmethod
+    def clean_plane(
+        residual,
+        psf,
+        model,
+        mask,
+        max_iter,
+        threshold,
+        deconvolve_params,
+        processing_function_threads=1,
+        *,
+        all_terms=False,
+        update_residual=True,
+        kernels: str | dict | None = None,
+    ):
+        """:meth:`DeconvolverTaylorTerms.clean_plane` by
+        :func:`~astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.mtmfs_clean.clean_taylor_plane`.
+
+        Parameters
+        ----------
+        kernels : str, dict or None, optional
+            Not used, as in :meth:`deconvolve`.
+        """
+        return clean_taylor_plane(
+            residual,
+            psf,
+            model,
+            mask,
+            max_iter,
+            threshold,
+            deconvolve_params,
+            processing_function_threads,
+            all_terms=all_terms,
+            update_residual=update_residual,
         )
 
     @staticmethod

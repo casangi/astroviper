@@ -252,7 +252,11 @@ def _mtmfs_bytes(shape, itemsize, params, box, threads, planes, kernel, placemen
     )
     iterations = (terms + 1) * itemsize * sum(searched) + terms * itemsize * pixels
     iterations += weight * sum(searched)
-    residual_after_them = (terms + 2) * spectrum
+    # The residual after the components: the spectra of the rows with a component, of each
+    # Taylor term, and those of all rows of two images. A row has room for half of an image
+    # more.
+    rows = terms * min(image[0], box[0] + 4 * math.ceil(scales[-1])) + 2 * image[0]
+    residual_after_them = _half_spectrum((rows, 3 * image[1] // 2 + 1), itemsize)
     clean = scale_patches + max(
         masks,
         psf_patches + max(set_up, right_hand_sides, iterations),

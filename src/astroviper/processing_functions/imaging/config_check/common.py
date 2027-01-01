@@ -181,15 +181,16 @@ def selected_frequency_mask(frequencies, requested_frequencies):
 def configured_imager(config, *, mode):
     """The imager class of a configuration.
 
-    The application takes the user's ``continuum_mode``; its graph nodes and
-    the map task's step take the registry name of the imager it resolved
-    (``imager``).
+    The application takes the user's ``continuum_mode`` and ``beam_models``;
+    its graph nodes and the map task's step take the registry name of the
+    imager it resolved (``imager``).
 
     Parameters
     ----------
     config : mapping
         A configuration with ``imager``, the registry name of an imager, or
-        with ``continuum_mode``, or with neither.
+        with ``continuum_mode`` and, for an imager that uses them,
+        ``beam_models``, or with neither.
     mode : ImagingMode
         Spectral imaging kind and field layout.
 
@@ -215,11 +216,12 @@ def configured_imager(config, *, mode):
 
     if mode.imaging_kind == "cube":
         return IMAGERS[imager_name(mode)]
-    if "continuum_mode" in config:
-        return IMAGERS[imager_name(mode, config["continuum_mode"])]
     if "imager" in config:
         check_imager(config["imager"], imaging_kind=mode.imaging_kind)
         return IMAGERS[config["imager"]]
+    if "continuum_mode" in config:
+        has_beam_models = config.get("beam_models") is not None
+        return IMAGERS[imager_name(mode, config["continuum_mode"], has_beam_models)]
     return None
 
 

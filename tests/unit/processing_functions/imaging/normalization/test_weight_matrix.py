@@ -333,7 +333,119 @@ def test_matrices_are_those_of_the_exact_beams(
     xr.testing.assert_allclose(sums, first, rtol=1e-12)
 
 
+def test_sums_of_the_parts_of_a_band_add_up():
+    """Each part has the beam models for its own channels, whose apertures change with the
+    frequency, and the image of the whole band. An image channel gets the beams at the mean
+    frequency of its data, between two channels: one of them has fewer data."""
+    frequency = np.array([1.02, 1.04, 1.1, 1.13, 1.21, 1.25, 1.4, 1.44]) * 1e9
+    observation = _observation(
+        "linear", CENTER[1], [0, 1], 5e-3, frequency=frequency, order=(3, 0, 1, 2)
+    )
+    observation.ms_xdt.FLAG[:3, :, 3] = True
+    observation.weight_imaging[:3, :, 3] = 0.0
+    img_xds = _image(CENTER, 7, 4, 4e-3, frequency.reshape(4, 2).mean(axis=1))
+    datasets = [as_dataset(model, CORRELATIONS["linear"]) for model in MODELS]
+
+    def sums(channels, **options):
+        response = {
+            **observation.response,
+            "beam_models": pack_beam_models(datasets, frequency[channels]),
+        }
+        ps_xdt = {"a": observation.ms_xdt.isel(frequency=channels)}
+        return make_weight_sums(ps_xdt, img_xds, {"a": response}, "base", **options)
+
+    parts = slice(0, 4), slice(4, 8)
+    options = {"raster_frequency": frequency[-1], "beam_frequency": "image"}
+    whole = sums(slice(0, 8), **options)
+    first, second = (sums(part, **options) for part in parts)
+    for name, values in whole.items():
+        limit = 1e-13 * float(abs(values).max())
+        np.testing.assert_allclose(
+            first[name] + second[name], values, rtol=0, atol=limit
+        )
+    # Without the frequency of the raster its step is that of the channels of each part.
+    largest = max((2.0 * model["radius"]).max() for model in MODELS)
+    step = 0.11 * exact.SPEED_OF_LIGHT / (frequency[-1] * largest)
+    assert float(whole.raster_step) == pytest.approx(step, rel=1e-12)
+    assert sums(parts[0]).raster_step != sums(parts[1]).raster_step
+
+    weight = observation.weight_imaging.sum(axis=(0, 1, 3)).reshape(4, 2)
+    of_channel = frequency.reshape(4, 2)
+    mean = (weight * of_channel).sum(axis=1) / weight.sum(axis=1)
+    found = whole.FREQUENCY_SUM[0] / whole.SUM_OF_WEIGHTS[0].sum("correlation")
+    np.testing.assert_allclose(found, mean, rtol=1e-14)
+    assert mean[1] < of_channel[1].mean() - 5e6
+    at_mean = SimpleNamespace(
+        truth={**observation.truth, "frequency": mean},
+        to_correlations=observation.to_correlations,
+        order=observation.order,
+    )
+    weight_imaging = observation.weight_imaging.reshape(4, 3, 4, 2, 4).sum(axis=3)
+    for node in [(0, 0), (4, 3)]:
+        direction = _direction(
+            CENTER, whole.l_raster.values[node[0]], whole.m_raster.values[node[1]]
+        )
+        seen = _response(at_mean, direction) @ _axis_to_north(CENTER, direction)
+        expected = np.einsum("tbfc,tbfcs->fcs", weight_imaging, seen)
+        np.testing.assert_allclose(
+            whole.WEIGHT_MATRIX_SUM.values[(0, ..., *node)][:, observation.order],
+            expected,
+            atol=1e-10,
+        )
+
+
 @needs_fast_kernel
+def test_a_round_beam_at_the_mean_frequency_of_an_image_channel():
+    """The sums are those of data with one channel at that frequency, which has the weights
+    of both channels. One of them has fewer data. The array scans, so the beam of the
+    gridder counts."""
+    channels, image_frequency = np.array([1.02e9, 1.1e9]), [1.06e9]
+    observation = _observation(
+        "linear", CENTER[1], [0, 1], 2e-3, frequency=channels, scan_step=3e-3
+    )
+    observation.ms_xdt.FLAG[:3, :, 1] = True
+    observation.weight_imaging[:3, :, 1] = 0.0
+    img_xds = _image(CENTER, 7, 4, 4e-3, image_frequency)
+    dish = {"dish_diameter": 25.0, "blockage_diameter": 2.0, "max_rad_1GHz": 0.0132}
+    round_beam = make_round_beam(
+        pack_beam_models([{"func": "airy", **dish}], image_frequency),
+        [0],
+        image_frequency,
+    )
+    datasets = [as_dataset(model, CORRELATIONS["linear"]) for model in MODELS]
+
+    def sums(ms_xdt, **options):
+        packed = pack_beam_models(datasets, ms_xdt.frequency.values)
+        responses = {"a": {**observation.response, "beam_models": packed}}
+        return make_weight_sums(
+            {"a": ms_xdt},
+            img_xds,
+            responses,
+            "base",
+            round_beam=round_beam,
+            raster_frequency=image_frequency[0],
+            **options,
+        )
+
+    weight = observation.weight_imaging.sum(axis=2, keepdims=True)
+    variance = observation.weight_imaging**2 / observation.weight
+    variance = variance.sum(axis=2, keepdims=True)
+    mean = np.average(channels, weights=observation.weight_imaging.sum((0, 1, 3)))
+    has_data = weight > 0
+    one_channel = observation.ms_xdt.isel(frequency=[0])
+    one_channel.dataset = one_channel.to_dataset().assign(
+        frequency=[mean],
+        FLAG=(DIMS, ~has_data),
+        WEIGHT_IMAGING=(DIMS, weight),
+        WEIGHT=(DIMS, weight**2 / np.where(has_data, variance, 1.0)),
+    )
+    found = sums(observation.ms_xdt, beam_frequency="image")
+    for name, expected in sums(one_channel).items():
+        np.testing.assert_allclose(
+            found[name], expected, rtol=0, atol=1e-12 * float(abs(expected).max())
+        )
+
+
 def test_fast_kernel_gives_the_same_sums(tmp_path):
     observation = _observation("circular", -0.35, [0, 1], 5e-3)
     arguments = (
@@ -548,15 +660,22 @@ def test_one_round_beam_over_the_whole_sky():
 )
 def test_beams_that_are_not_those_of_an_aperture(beam_model):
     """The polynomial has a kink at its end and the Airy disk of CASA a narrow peak at
-    its centre. Both beams end inside of the image, whose pixels are between the nodes."""
-    observation = _observation("circular", -0.35, [0, 0], 0.0)
-    packed = pack_beam_models([beam_model], [1.1e9])
-    observation.response["beam_models"] = packed
-    empty = _image(CENTER, 160, 4, 1.8e-4).assign_coords(m=[0.0, 3e-4, 7e-4, 5e-3])
-    _, normalization = _normalization(observation, empty)
+    its centre. Both beams end inside of the image, whose pixels are between the nodes.
+
+    The image channel has the beams at the mean frequency of its two channels of the data,
+    the polynomial with the coefficients of the nearer one."""
+    channels = np.array([1.04e9, 1.1e9])
+    observation = _observation("circular", -0.35, [0, 0], 0.0, frequency=channels)
+    observation.response["beam_models"] = pack_beam_models([beam_model], channels)
+    empty = _image(CENTER, 160, 4, 1.8e-4, [1.07e9])
+    empty = empty.assign_coords(m=[0.0, 3e-4, 7e-4, 5e-3])
+    _, normalization = _normalization(observation, empty, beam_frequency="image")
     primary_beam = effective_primary_beam(normalization, empty)[0]
+    mean = np.average(channels, weights=observation.weight_imaging.sum((0, 1, 3)))
+    nearest = channels[np.abs(channels - mean).argmin()]
+    (packed,) = pack_beam_models([beam_model], [nearest])
     lm = np.stack(np.meshgrid(empty.l, empty.m, indexing="ij"), axis=-1)
-    jones = sample_jones(packed[0], lm.reshape(-1, 2), np.array([1.1e9]), 0.0)
+    jones = sample_jones(packed, lm.reshape(-1, 2), np.array([mean]), 0.0)
     power = np.abs(jones[:, 0, 0].reshape(primary_beam.shape)) ** 2
     assert (power == 0.0).any()
     strong = power > 0.05
@@ -851,6 +970,23 @@ def test_integrations_that_see_the_same_beam_are_one(
             lambda a: a.update(round_beam=(), gridding_mueller_selection=range(16)),
             ValueError,
             "only one of round_beam and gridding_mueller_selection",
+        ),
+        (
+            lambda a: a.update(raster_frequency=1.09e9),
+            ValueError,
+            "at least the highest frequency of img_xds, 1100000000.0 Hz, got 1090000000.0",
+        ),
+        (
+            lambda a: a.update(beam_frequency="mean"),
+            ValueError,
+            r"one of \('data', 'image'\), got 'mean'",
+        ),
+        (
+            lambda a: a.update(
+                beam_frequency="image", gridding_mueller_selection=range(16)
+            ),
+            ValueError,
+            "'image' is not possible with gridding_mueller_selection",
         ),
     ],
 )

@@ -1,8 +1,80 @@
-"""Frequency-coordinate mapping helpers for partitioned imaging."""
+"""Frequency-coordinate mapping helpers for partitioned imaging, and the image channels of
+a continuum image."""
 
 import numpy as np
 
 from astroviper.utils.param_docs import shares_param_docs
+
+#: Largest width of an image channel of a continuum image with beam models, as a part of its
+#: frequency: its data have one beam in the matrices of the weights.
+LARGEST_CHANNEL_WIDTH = 0.065
+
+
+def make_frequency_groups(frequency, least_number, largest_width=LARGEST_CHANNEL_WIDTH):
+    """Divide the channels of the data into groups, the image channels of a continuum image.
+
+    The centres of the groups are in equal steps over the band of the data. A channel
+    belongs to the group with the nearest centre, as :func:`get_frequency_map` gives it. A
+    step without a channel, in a gap of the band, is no group.
+
+    Parameters
+    ----------
+    frequency : array_like, [n_frequency], Hz
+        Channels of all Measurement Sets together, in any order.
+    least_number : int
+        At least so many groups, or one for each channel if there are not so many channels.
+        A single group can hold two neighbouring channels only: :func:`get_frequency_map`
+        refuses all others for the only channel of an image.
+    largest_width : float, optional
+        Largest width of a group as a fraction of its frequency. The default makes 16
+        groups of a band from 2 to 4 GHz.
+
+    Returns
+    -------
+    numpy.ndarray, [n_group], Hz
+        Centres of the groups, increasing. If each channel has a group of its own, these
+        are the channels.
+
+    Raises
+    ------
+    ValueError
+        If ``frequency`` is empty or has a value that is not positive and finite, or if
+        ``least_number`` or ``largest_width`` is not positive.
+    """
+    from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
+
+    channels = np.unique(np.asarray(frequency, dtype=np.float64))
+    if not channels.size or not np.all((channels > 0) & np.isfinite(channels)):
+        raise ValueError(
+            f"The frequencies must be positive and finite, got {frequency!r}."
+        )
+    if not least_number > 0 or not largest_width > 0:
+        raise ValueError(
+            "least_number and largest_width must be positive, got "
+            f"{least_number!r} and {largest_width!r}."
+        )
+    # A channel of two Measurement Sets can have two frequencies that differ by rounding.
+    channels = channels[np.append(True, np.diff(channels) > 1e-9 * channels[1:])]
+    if channels.size <= least_number:
+        return channels
+    # The channels at the two ends of the band have the width of the narrowest channel.
+    channel_width = np.diff(channels).min()
+    start = channels[0] - channel_width / 2
+    band = channels[-1] + channel_width / 2 - start
+    n_step = max(least_number, int(np.ceil(band / (largest_width * channels[0]))))
+    while True:
+        step = band / n_step
+        centers = start + step * (np.unique((channels - start) // step) + 0.5)
+        if centers.size > 1:
+            # A channel on the border of two steps is in one of them only.
+            nearest = map_to_nearest_coordinate(channels, centers)
+            centers = centers[np.unique(nearest)]
+        if centers.size == channels.size:
+            return channels
+        if centers.size >= least_number:
+            return centers
+        # Too many steps are in gaps of the band.
+        n_step += 1 + n_step // 8
 
 
 @shares_param_docs

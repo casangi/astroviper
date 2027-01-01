@@ -145,16 +145,53 @@ def test_which_sources_are_point_sources(width, is_point_source):
 )
 def test_a_component_beside_its_source(offset, is_at_centre, flux_of_component, n_term):
     """The source is 0.4 pixels away at most. What the component has taken of its flux
-    already does not change this."""
+    already does not change this, nor how wide a point source is."""
     pixel = (20, 25)
-    residual = _source(np.add(pixel, offset)) - flux_of_component * _source(pixel)
     model = np.zeros(SHAPE)
     model[pixel] = flux_of_component
     of_term = np.array([0.8, -0.6])[:n_term, None, None]
-    found = module.point_source_pixels(
-        of_term * residual, of_term * model, None, 0.1, module.make_ring(BEAM, CELL)
-    )
-    assert found.tolist() == (_flat(pixel) if is_at_centre else [])
+    for width in (1.0, 1.4):
+        beam = BEAM * [width, width, 1.0]
+        residual = _source(np.add(pixel, offset), beam=beam)
+        residual -= flux_of_component * _source(pixel, beam=beam)
+        ring = module.make_ring(BEAM, CELL, width=width)
+        found = module.point_source_pixels(
+            of_term * residual, of_term * model, None, 0.1, ring
+        )
+        assert found.tolist() == (_flat(pixel) if is_at_centre else [])
+
+
+def test_each_component_is_judged_with_the_width_of_its_source():
+    """In the second half of the image a point source is 1.4 times as wide as the clean beam.
+    Beside a point each half has a source that is as wide as a point is there. The measure
+    takes the width of the residual, and the distance that of the source with its
+    component."""
+    points, wide_sources = ((8, 12), (30, 12)), ((8, 40), (30, 40))
+    residual, model, width = np.zeros((3, *SHAPE))
+    for rows, factor, point, wide_source in zip(
+        (slice(20), slice(20, 40)), (1.0, 1.4), points, wide_sources, strict=True
+    ):
+        beam = BEAM * [factor, factor, 1.0]
+        both = _source(point, beam=beam) + _source(wide_source, (1.0, 1.0), beam=beam)
+        residual[rows] = both[rows]
+        width[rows] = factor
+        model[point] = model[wide_source] = 1.0
+    asked = []
+
+    def ring_of(pixels, sources):
+        asked.append((pixels, sources))
+        return module.make_ring(BEAM, CELL, width=width.flat[pixels])
+
+    for ring, expected in (
+        (ring_of, points),
+        (module.make_ring(BEAM, CELL), points[:1]),
+    ):
+        found = module.point_source_pixels(residual[None], model[None], None, 0.1, ring)
+        assert sorted(found) == _flat(*expected)
+    for (pixels, sources), image in zip(
+        asked[1:], (residual, residual + model), strict=True
+    ):
+        np.testing.assert_array_equal(sources, [image.flat[pixels]])
 
 
 @pytest.mark.parametrize(

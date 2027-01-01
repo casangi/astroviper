@@ -69,7 +69,7 @@ def pixels_to_widths(beam, cell):
     return np.array([[sine, cosine], [cosine, -sine]]) * cell / [[major], [minor]]
 
 
-def make_ring(beam, cell, distances=_RING):
+def make_ring(beam, cell, distances=_RING, *, width=1.0):
     """What a point source looks like in the pixels around it.
 
     Parameters
@@ -81,6 +81,9 @@ def make_ring(beam, cell, distances=_RING):
         its sign.
     distances : tuple of float, optional
         The inner and the outer edge of the ring, in widths of the clean beam.
+    width : float or numpy.ndarray, [n_component], optional
+        How many times as wide as the clean beam a point source is, at the pixel of each
+        component if they differ. Default 1.
 
     Returns
     -------
@@ -88,9 +91,9 @@ def make_ring(beam, cell, distances=_RING):
         Pixels along ``l`` and ``m`` from a component to each pixel of the ring. The step at
         the end is the opposite of the first one, and so on. Without a clean beam, or with
         one that is narrower than 1.25 pixels in both directions, the ring is empty.
-    mean_of_point_source : float
+    mean_of_point_source : float or numpy.ndarray, [n_component]
         Mean of a point source with the peak 1 over the ring.
-    offset_of_difference : numpy.ndarray, [2, 2]
+    offset_of_difference : numpy.ndarray, [2, 2] or [2, 2, n_component]
         Gives the distance of a point source with the flux 1 from a pixel, along ``l`` and
         ``m`` in pixels, from the differences between the pixel after and the one before it
         along ``l`` and ``m``.
@@ -108,12 +111,15 @@ def make_ring(beam, cell, distances=_RING):
     steps = stride * np.mgrid[-n_l : n_l + 1, -n_m : n_m + 1].reshape(2, -1).T
     distance = np.hypot(*(to_widths @ steps.T))
     is_in_ring = (distance > distances[0]) & (distance <= distances[1])
-    of_point_source = 0.5 ** (4 * distance[is_in_ring] ** 2)
-    # The beam is exp(-x @ curvature @ x / 2). Beside its peak its slope is the distance times
-    # the curvature. The difference over two pixels is 2 exp(-curvature / 2) times the slope.
+    square = np.square(width)
+    of_point_source = 0.5 ** (4 * np.divide.outer(distance[is_in_ring] ** 2, square))
+    # A point source is exp(-x @ curvature @ x / 2). Beside its peak its slope is the distance
+    # times the curvature. The difference over two pixels is 2 exp(-curvature / 2) times the
+    # slope.
     curvature = 8 * np.log(2) * to_widths.T @ to_widths
-    offset_of_difference = np.linalg.inv(curvature) * np.exp(np.diag(curvature) / 2) / 2
-    mean_of_point_source = of_point_source.mean() if len(of_point_source) else 0.0
+    offset_of_difference = np.multiply.outer(np.linalg.inv(curvature), square)
+    offset_of_difference *= np.exp(np.divide.outer(np.diag(curvature), square) / 2) / 2
+    mean_of_point_source = of_point_source.mean(axis=0) if len(of_point_source) else 0.0
     return steps[is_in_ring], mean_of_point_source, offset_of_difference
 
 
@@ -132,6 +138,11 @@ def point_source_pixels(residual, model, mask, threshold, ring):
     slope there. The slope and the flux of the source, which is the component and the
     residual together, tell how far it is away.
 
+    In a continuum image a point source is not as wide as the clean beam where the antennas
+    see it at the low frequencies only, or if it has a spectrum. With a band from 2 to 4 GHz
+    the measure would be 0.65 where the primary beam is 0.1, and between 0.8 and 1.2 at the
+    centre. With the width of each source it is 1 again.
+
     Parameters
     ----------
     residual : numpy.ndarray, [term, l, m]
@@ -143,8 +154,10 @@ def point_source_pixels(residual, model, mask, threshold, ring):
         Clean mask; ``None`` for the whole plane.
     threshold : float
         Level down to which these pixels are to be cleaned.
-    ring : tuple
-        From :func:`make_ring`.
+    ring : tuple or callable
+        From :func:`make_ring`, for all pixels. If point sources differ in their width: a
+        callable that takes pixels, as indices into the flat plane, with the terms
+        ``[term, n]`` of a source at each of them, and returns the ring for these sources.
 
     Returns
     -------
@@ -154,9 +167,11 @@ def point_source_pixels(residual, model, mask, threshold, ring):
     """
     n_term, n_l, n_m = residual.shape
     n_row = max(1, SCAN_BLOCK_ELEMENTS // n_m)
-    n_at_a_time = max(1, SCAN_BLOCK_ELEMENTS // max(1, len(ring[0])))
     found, is_above = [np.zeros(0, dtype=np.intp)], False
-    for first in range(0, n_l if len(ring[0]) else 0, n_row):
+    ring_of = ring if callable(ring) else lambda pixels, sources: ring
+    n_step = len(ring_of(found[0], np.zeros((n_term, 0)))[0])
+    n_at_a_time = max(1, SCAN_BLOCK_ELEMENTS // max(1, n_step))
+    for first in range(0, n_l if n_step else 0, n_row):
         rows = slice(first, first + n_row)
         has_component = np.logical_or.reduce(model[:, rows])
         if mask is not None:
@@ -212,11 +227,13 @@ def look_for_point_sources(residual, model, pixels, ring):
         Distance of the source from the centre of the pixel along ``l`` and ``m``, in pixels.
         Infinite if the component and the residual together have no flux.
     """
-    steps, _, offset_of_difference = ring
+    ring_of = ring if callable(ring) else lambda pixels, sources: ring
     n_term, n_l, n_m = residual.shape
     residual, model = residual.reshape(n_term, -1), model.reshape(n_term, -1)
 
     value = residual[:, pixels].astype(float)
+    of_sources = ring_of(pixels, value)
+    steps = of_sources[0]
     squared = np.einsum("tn,tn->n", value, value)
     # The ring, [step, pixel]. A pixel whose opposite one lies outside of the image counts
     # twice.
@@ -227,7 +244,7 @@ def look_for_point_sources(residual, model, pixels, ring):
     around = residual[:, np.where(is_inside, ring_l * n_m + ring_m, pixels)]
     around = np.einsum("tsn,sn->tn", around, weight) / np.maximum(weight.sum(axis=0), 1)
     fall = squared - np.einsum("tn,tn->n", value, around)
-    is_point = fall >= smallest_fall(ring) * squared
+    is_point = fall >= smallest_fall(of_sources) * squared
 
     pixels, l, m, squared = (of_all[is_point] for of_all in (pixels, l, m, squared))
     flux = value[:, is_point] + model[:, pixels]
@@ -237,7 +254,15 @@ def look_for_point_sources(residual, model, pixels, ring):
         step = np.where((place > 0) & (place < size - 1), step, 0)
         difference[axis] = residual[:, pixels + step]
         difference[axis] -= residual[:, pixels - step]
-    moment = np.einsum("ab,btn,tn->an", offset_of_difference, difference, flux)
+    if callable(ring):
+        _, _, offset_of_difference = ring(pixels, flux)
+        moment = np.einsum(
+            "ab...,b...->a...",
+            offset_of_difference,
+            np.einsum("atn,tn->an", difference, flux),
+        )
+    else:
+        moment = np.einsum("ab,btn,tn->an", ring[2], difference, flux)
     flux_squared = np.einsum("tn,tn->n", flux, flux)
     offset = np.divide(
         moment, flux_squared, out=np.full_like(moment, np.inf), where=flux_squared > 0.0
@@ -270,8 +295,8 @@ def model_update_levels(
         Level of the last search.
     refinement_threshold_per_cycle : float
         Level of the known point sources.
-    ring : tuple
-        From :func:`make_ring`.
+    ring : tuple or callable
+        See :func:`point_source_pixels`.
 
     Yields
     ------

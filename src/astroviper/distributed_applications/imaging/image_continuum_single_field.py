@@ -1436,6 +1436,15 @@ def combine_continuum_chunks(input_data, input_params):
                 f"input[{input_index}]={candidate_frequency}."
             )
 
+        # The sums of the setup of an imager with beam models have their own record.
+        reference_terms = reference_dataset.attrs.get("taylor_terms")
+        candidate_terms = candidate_dataset.attrs.get("taylor_terms")
+        if reference_terms != candidate_terms:
+            raise ValueError(
+                "Continuum metadata mismatch for 'taylor_terms': "
+                f"reference={reference_terms}, input[{input_index}]={candidate_terms}."
+            )
+
     # validate that additive variables match in dimensions
     def _validate_additive_variable(
         reference_array,
@@ -2419,7 +2428,11 @@ def image_continuum_single_field(
         Continuum imaging also requires
         ``n_taylor_terms`` (CASA ``nterms``) and ``reference_frequency`` in Hz.
         ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
+        sets the spectral frame (default ``"lsrk"``). ``taylor_variable`` is the
+        variable ``x`` of the Taylor terms: ``"frequency"`` (default), ``nu /
+        reference_frequency - 1``, or, only for the imager with beam models of the
+        antennas, ``"log_frequency"``, ``ln(nu / reference_frequency)``. That imager
+        refuses the keys that follow, of a round beam. ``primary_beam_model``
         selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
@@ -2616,6 +2629,7 @@ def image_continuum_single_field(
           threshold and ``3 * n`` against the sensitivity (``EXTRA_CYCLES``
           and ``NOISY_CYCLE_SAFETY`` of
           :mod:`~astroviper.processing_functions.imaging.utils.cycle_control_heuristics`).
+          Continuum imaging with ``beam_models`` takes ``n + 3`` for both.
           With a ``polarization_threshold_fraction`` ``F`` above 0.1 a plane that
           has waited for a brighter one needs about
           ``w = ceil(ln(F / 0.1) / ln(1 / f))`` cycles more: the limits are then
@@ -2644,7 +2658,10 @@ def image_continuum_single_field(
           ``1 + threshold_tolerance``; the threshold is
           also a hard floor on ``threshold_per_cycle``. ``0`` disables the
           absolute stop. *Differs from CASA*: floats in Jy only, no ``'1mJy'``
-          strings.
+          strings. Continuum imaging with ``beam_models`` compares it with the
+          size of all Taylor terms of a pixel, whose noise peaks are higher:
+          where one image needs 5 times the noise, two, three and four terms
+          need 5.4, 5.6 and 5.9 times.
         - ``threshold_tolerance`` : Relative tolerance of the threshold stop,
           a finite number ``>= 0``: a plane whose threshold is above 0 stops
           with imaging stop code 2, and gets no iterations while other planes of
@@ -3146,7 +3163,9 @@ def image_continuum_single_field(
         iteration gets stop code 4 when its mask grows onto pixels above the
         threshold, and is cleaned again only if another plane keeps the imaging
         cycles going. Continuum imaging makes the mask from Taylor term zero
-        and applies it to every term. *Differs from CASA*: the clean beam and
+        and applies it to every term. With ``beam_models`` it makes a mask of
+        each term in Q, U and V, whose mean over the band can be 0, and takes
+        them together. *Differs from CASA*: the clean beam and
         the largest PSF sidelobe are those of each plane, not of the whole
         cube; a plane stops updating on its own, from its own
         ``threshold_per_cycle``, not with its channel or the peak of the cube;
@@ -3159,7 +3178,7 @@ def image_continuum_single_field(
           peak residual (the sidelobe level) or, when larger,
           ``noise_threshold`` times the noise. In a mosaic this is the sidelobe of
           the PSF of the image, also with regions (``psf_region_size``). ``None``
-          is the default of the cube applications with ``beam_models``, and
+          is the default of the applications with ``beam_models``, and
           possible only there. The sidelobe level is then 2 times the largest
           sidelobe times the peak, because a model update does not look for new
           sources deeper (``psf_sidelobe_factor``), but at most
@@ -3180,7 +3199,7 @@ def image_continuum_single_field(
         - ``negative_threshold`` (0.0) [``negativethreshold``] : Above 0, the
           mask takes the pixels below minus this times the noise or, when
           lower, minus the sidelobe level, and smooths them. With ``None``, the
-          default of the cube applications with ``beam_models``, it takes none
+          default of the applications with ``beam_models``, it takes none
           in I. In Q, U and V, whose sources have both signs, it treats the
           negative features as the positive ones: the same thresholds, pruning,
           smoothing and growth.
