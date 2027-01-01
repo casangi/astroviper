@@ -369,6 +369,20 @@ def test_briggs_weights_come_from_all_data_of_a_channel(
         **five_sources["image_params"],
         "frequency_coords": BAND.reshape(-1, 2).mean(axis=1),
     }
+    attach = image_continuum_wide_field._load_continuum_weights_in_place
+
+    def attach_and_check(ps_xdt, image_store, group_name):
+        attach(ps_xdt, image_store, group_name)
+        for ms_xdt in ps_xdt.values():
+            group = ms_xdt.attrs["data_groups"][group_name]
+            # The estimated memory of a residual update has room for no larger type.
+            assert (
+                ms_xdt[group["weight_imaging"]].dtype == ms_xdt[group["weight"]].dtype
+            )
+
+    monkeypatch.setattr(
+        image_continuum_wide_field, "_load_continuum_weights_in_place", attach_and_check
+    )
     found = []
     for n_blocks in (1, 2):
         monkeypatch.setattr(

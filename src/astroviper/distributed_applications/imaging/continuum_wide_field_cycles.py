@@ -132,11 +132,12 @@ def run_wide_field_imaging(ps_xdt, config, timing):
     img_xds, image_channels, params, stage_memory, phase_centers = _prepare_run(
         ps_xdt, config, timing
     )
-    # Without a density the weights of a block are made again from its data.
+    # The comparison with a known sky needs the sums of each image channel.
     params["keep_weight_sums"] = (
         config.get("report") is not None
         or config.get("report_known_sky_image") is not None
     )
+    # Without a density the weights of a block are made again from its data.
     params["caches_imaging_weights"] = (
         config["imaging_weights_params"].get("weighting", "natural") != "natural"
         or config["write_imaging_weights_to_ps"]
@@ -173,6 +174,7 @@ def run_wide_field_imaging(ps_xdt, config, timing):
                 image_store,
                 group_name,
                 config["compressor"],
+                has_type_of_input=True,
             )
             timing["T_create_in_place_weight_cache"] = time.time() - start
         graph_options = {

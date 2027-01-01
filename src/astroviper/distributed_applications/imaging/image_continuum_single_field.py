@@ -344,8 +344,13 @@ def _create_continuum_weight_cache_store(
     image_store,
     processing_set_data_group_name,
     compressor,
+    has_type_of_input=False,
 ):
-    """Create a temporary disk-backed weight cache beside the output image."""
+    """Create a temporary disk-backed weight cache beside the output image.
+
+    With ``has_type_of_input`` the weights have the type of the input weights. Every
+    residual update reads them, and its estimated memory has room for no larger type.
+    """
     import numpy as np
 
     weight_sources = []
@@ -404,7 +409,7 @@ def _create_continuum_weight_cache_store(
             # Imaging-weight calculations accumulate in float64 even when the
             # input statistical weights are float32.  Preserve that precision
             # so in-place and in-memory execution remain numerically identical.
-            "dtype": np.dtype("<f8"),
+            "dtype": source.dtype if has_type_of_input else np.dtype("<f8"),
             "chunks": tuple(chunks),
             "fill_value": np.nan,
             "attributes": dict(source.attrs),

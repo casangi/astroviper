@@ -208,7 +208,7 @@ def calculate_mosaic_imaging_weights(
         if np.any(antenna1 == antenna2):
             weight = np.where((antenna1 == antenna2)[:, None, None], np.nan, weight)
         data_weight[name] = weight
-        weight_imaging[name] = np.full(weight.shape, np.nan)
+        weight_imaging[name] = np.full_like(weight, np.nan)
         frequency_map[name] = get_frequency_map(img_xds, ms_xdt)
 
     delta_lm = np.asarray(img_xds.xr_img.get_lm_cell_size(), dtype=float)
