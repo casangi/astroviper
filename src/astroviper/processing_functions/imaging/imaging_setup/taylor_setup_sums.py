@@ -62,6 +62,7 @@ def make_taylor_setup_sums(
     single_precision_image=True,
     n_power=0,
     taylor_variable=taylor_planes.WIDE_FIELD_TAYLOR_VARIABLE,
+    n_psf_taylor_order=None,
 ):
     """The sums of the setup of a continuum map task before its first image channel.
 
@@ -85,6 +86,10 @@ def make_taylor_setup_sums(
     taylor_variable : {"frequency", "log_frequency"}, optional
         See
         :func:`~astroviper.processing_functions.imaging.utils.taylor_planes.taylor_variable`.
+    n_psf_taylor_order : int or None, optional
+        Orders of the point spread function. ``None``: the ``2 n_taylor_terms - 1`` of a model
+        update with one set of them for the whole image. One that has the functions of each
+        region needs only the first, for the clean beam and the automatic mask.
 
     Returns
     -------
@@ -98,13 +103,15 @@ def make_taylor_setup_sums(
         Only sums with the same ones can be added. The attribute ``beam_ends`` has the
         radius, in rad at 1 GHz, of each beam model that ends, by its number.
     """
+    if n_psf_taylor_order is None:
+        n_psf_taylor_order = 2 * n_taylor_terms - 1
     sums_xds = img_xds.drop_dims(["frequency", "polarization"], errors="ignore")
     # Both have the same time, but only that of the image has its attributes.
     sums_xds = sums_xds.assign_coords(
         weight_sums_xds.drop_dims("frequency").drop_vars("time").coords
     ).assign_coords(
         frequency=np.asarray(image_frequencies, dtype=np.float64),
-        psf_taylor_order=np.arange(2 * n_taylor_terms - 1),
+        psf_taylor_order=np.arange(n_psf_taylor_order),
     )
     sums_xds.attrs = copy.deepcopy(img_xds.attrs) | {
         "data_groups": {},

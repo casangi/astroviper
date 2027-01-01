@@ -83,14 +83,15 @@ def build_continuum_residual_imaging_dict(
     else:
         measured = residual.values
         absolute = np.abs(measured)
-    sidelobe = plane_zero(
-        img_xds[
-            group.get(
-                "max_sidelobe_point_spread_function",
-                "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
-            )
-        ]
+    # A model update cleans all regions down to one level, that of the region with the
+    # largest sidelobe.
+    sidelobe_name = group.get(
+        "max_sidelobe_all_regions",
+        group.get(
+            "max_sidelobe_point_spread_function", "MAX_SIDELOBE_POINT_SPREAD_FUNCTION"
+        ),
     )
+    sidelobe = plane_zero(img_xds[sidelobe_name])
     sidelobe = sidelobe.broadcast_like(residual.isel(l=0, m=0, drop=True))
     sidelobe = sidelobe.transpose("time", "polarization").values
     entropy_residual = residual.expand_dims(frequency=[0], axis=1)

@@ -1,6 +1,7 @@
 """The response of a residual image to a change of the sky model."""
 
 import numpy as np
+from scipy.linalg import solve_triangular
 
 from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
 
@@ -107,6 +108,70 @@ def subtract_response(
                 processing_function_threads,
                 fft_backend,
             )
+
+
+def subtract_response_of_terms(
+    residual,
+    places,
+    components,
+    functions,
+    factor,
+    processing_function_threads=1,
+    *,
+    kernels: str | dict | None = None,
+):
+    """Subtract the response to some components from the Taylor terms of a Stokes plane.
+
+    With the factor ``L`` a component of the orthonormal terms ``c``
+    (:mod:`~astroviper.processing_functions.imaging.normalization.taylor_normalization`) has
+    the moments ``m = L^-T c``. It changes the term ``t`` of the residual by the sum over
+    ``q`` and ``p`` of ``L^-1[t, q] Q_(q + p) m_p``.
+
+    Parameters
+    ----------
+    residual : numpy.ndarray, [taylor_term, l, m]
+        Orthonormal terms. Changed in place.
+    places : numpy.ndarray of int, [2, n]
+        The rows and the columns of the components, each pixel once.
+    components : numpy.ndarray, [n, taylor_term]
+        What they take out of the residual at their pixels, orthonormal terms.
+    functions : numpy.ndarray, [order, n_l, n_m]
+        ``Q``, the moments of a point source, as :func:`subtract_response` takes a PSF.
+    factor : numpy.ndarray, [taylor_term, taylor_term]
+        ``L``, with ``L L^T = [Q_(t + q)]`` at the peak.
+    processing_function_threads : int, optional
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+    """
+    if not len(components):
+        return
+    n_terms = len(factor)
+    first = places.min(axis=1)
+    n_box = places.max(axis=1) + 1 - first
+    box = np.zeros((n_terms, *n_box), residual.dtype)
+    in_box = (slice(None), *(places - first[:, None]))
+    # Only this part of the functions reaches the image from the box. `subtract_response` takes
+    # its middle for the peak: a shift of the box makes up for this.
+    n_function = np.array(functions.shape[1:])
+    of_first = n_function // 2 - first
+    start = np.maximum(of_first - n_box + 1, 0)
+    stop = np.minimum(of_first + residual.shape[1:], n_function)
+    functions = functions[:, *slices(start, stop)]
+    first = start + (stop - start) // 2 - of_first
+    inverse = solve_triangular(factor, np.eye(n_terms), lower=True)
+    moments = inverse.T @ components.T
+    for order, function in enumerate(functions):
+        q = np.arange(max(0, order - n_terms + 1), min(order, n_terms - 1) + 1)
+        box[in_box] = inverse[:, q] @ moments[order - q]
+        subtract_response(
+            residual,
+            box,
+            first,
+            function[None],
+            processing_function_threads,
+            kernels=kernels,
+        )
 
 
 def _subtract_psfs(image, flux, first, psf, processing_function_threads):

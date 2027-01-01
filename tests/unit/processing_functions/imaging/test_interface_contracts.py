@@ -465,6 +465,7 @@ BEAMS_OF_THE_SETUP = {
     "beam_models": "refused",
     "beam_params": "refused",
     "taylor_setup_sums_xds": "refused",
+    "psf_region_size": "refused",
 }
 # The arguments of each imager method that do not reach a stage function
 # under their own names: "unused"; "refused", every value but ``None`` is an
@@ -672,7 +673,6 @@ NOT_FORWARDED = {
         },
         "model_update": {
             "image_data_group_out_name": "unused",
-            "n_planes_at_once": "unused",
             "input_checked": "read",
             "product_config": "unused",
             "hessian_cache": "unused",
@@ -734,6 +734,7 @@ MFS = f"{IMAGING}.imager_continuum_single_field"
 MVC = f"{IMAGING}.imager_continuum_mvc_single_field"
 WIDE_FIELD = f"{IMAGING}.imager_continuum_mvc_wide_field"
 TAYLOR_SETUP = f"{IMAGING}.imaging_setup.taylor_setup_sums"
+TAYLOR_REGIONS = f"{IMAGING}.imaging_setup.taylor_region_functions"
 WIDE_FIELD_PRODUCTS = f"{IMAGING}.imaging_setup.wide_field_products"
 TAYLOR_PREDICTION = f"{IMAGING}.residual_update.predict_taylor_sky"
 TAYLOR_SUMS = f"{IMAGING}.residual_update.taylor_sky_sums"
@@ -1454,6 +1455,8 @@ def _wide_field_imaging_setup(stages):
     stages.replace(WIDE_FIELD_PRODUCTS, "make_antenna_responses", responses)
     stages.replace(WEIGHT_MATRIX, "make_weight_sums", _Token("sums of weights"))
     stages.replace(TAYLOR_SETUP, "add_taylor_setup_sums", None)
+    region_weights = _Token("weights of the regions")
+    stages.replace(TAYLOR_REGIONS, "make_region_weights", region_weights)
 
     def check(result):
         returned_df, setup_products = _tuple(result, 2)
@@ -1462,6 +1465,7 @@ def _wide_field_imaging_setup(stages):
         assert setup_products == {
             "antenna_responses": responses,
             "taylor_setup_sums_xds": sums_xds,
+            "region_weights": region_weights,
         }
 
     overrides = {
@@ -1531,9 +1535,9 @@ def _wide_field_model_update(stages):
     def check(returned):
         assert _tuple(returned, 3) == (statistics, timing_df, sky_xds)
 
-    products = {"taylor_normalization_xds": _Token("normalization")}
-    entries = {"setup_products": ("taylor_normalization_xds",)}
-    return Case(check, {"setup_products": products}, entries)
+    names = ("taylor_normalization_xds", "regions_xds", "read_region")
+    products = {name: _Token(name) for name in names}
+    return Case(check, {"setup_products": products}, {"setup_products": names})
 
 
 def _wide_field_combine(stages, initialize_static_products=True):

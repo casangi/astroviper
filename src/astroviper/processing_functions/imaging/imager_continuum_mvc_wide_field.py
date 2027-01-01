@@ -61,8 +61,9 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         beam_models=None,
         beam_params=None,
         taylor_setup_sums_xds=None,
+        psf_region_size=None,
     ):
-        """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_setup` for one image channel and its data: its point spread function, the matrices of its weights and beams, and its part of the primary beam. ``img_xds`` keeps none of them."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_setup` for one image channel and its data: its point spread function, the matrices of its weights and beams, its part of the primary beam, and what the functions of the regions need of its weights. ``img_xds`` keeps none of them."""
         if not input_checked:
             _check(locals())
 
@@ -76,6 +77,9 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
             first_correlation,
             make_point_spread_function_single_field,
+        )
+        from astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions import (
+            make_region_weights,
         )
         from astroviper.processing_functions.imaging.imaging_setup.taylor_setup_sums import (
             add_taylor_setup_sums,
@@ -163,6 +167,7 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
                 taylor_variable=image_params.get(
                     "taylor_variable", WIDE_FIELD_TAYLOR_VARIABLE
                 ),
+                n_psf_taylor_order=None if psf_region_size is None else 1,
             )
         add_taylor_setup_sums(
             taylor_setup_sums_xds,
@@ -174,6 +179,11 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
             image_data_group_name=image_data_group_out_name,
             processing_function_threads=processing_function_threads,
         )
+        region_weights = None
+        if psf_region_size is not None:
+            region_weights = make_region_weights(
+                ps_xdt, img_xds, processing_set_data_group_name, psf_region_size
+            )
         T_wide_field_products = time.time() - start
 
         timing_df = continuum_setup_timing(
@@ -189,6 +199,7 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         return timing_df, {
             "antenna_responses": antenna_responses,
             "taylor_setup_sums_xds": taylor_setup_sums_xds,
+            "region_weights": region_weights,
         }
 
     @staticmethod
@@ -504,8 +515,9 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
 
         The model is ``sky_xds``, not a variable of ``img_xds``, so
         ``image_data_group_out_name`` is not used; nor are ``product_config`` and
-        ``hessian_cache``, as nothing of the products has to be checked again. The Stokes
-        parameters are cleaned one after the other, whatever ``n_planes_at_once`` allows.
+        ``hessian_cache``, as nothing of the products has to be checked again. With
+        ``regions_xds`` and ``read_region`` in ``setup_products`` each region has its own
+        point spread functions.
         """
         from astroviper.processing_functions.imaging.model_update.update_taylor_sky import (
             update_taylor_sky,
@@ -524,6 +536,7 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
                     "deconvolve_params": deconvolve_params,
                     "image_params": {"n_taylor_terms": img_xds.sizes["taylor_term"]},
                     "n_planes_at_once": n_planes_at_once,
+                    "setup_products": setup_products,
                     "kernels": kernels,
                 },
                 mode=CONTINUUM_SINGLE_FIELD,
@@ -536,6 +549,9 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
             deconvolve_params,
             processing_function_threads=processing_function_threads,
             image_data_group_in_name=image_data_group_in_name,
+            regions_xds=setup_products.get("regions_xds"),
+            read_region=setup_products.get("read_region"),
+            n_planes_at_once=n_planes_at_once,
             kernels=kernels,
         )
         return deconvolve_dict, return_df, new_sky_xds
@@ -607,6 +623,7 @@ def _check(config):
     from astroviper.processing_functions.imaging.config_check import (
         CONTINUUM_SINGLE_FIELD,
         check_driver_workflow,
+        check_model_update,
         check_residual_update,
     )
 
@@ -617,3 +634,11 @@ def _check(config):
     }
     check_residual_update(config, mode=CONTINUUM_SINGLE_FIELD)
     check_driver_workflow(config, mode=CONTINUUM_SINGLE_FIELD)
+    check_model_update(
+        {
+            "imager": config["imager"],
+            "image_params": config["image_params"],
+            "cycle_control_params": {"psf_region_size": config.get("psf_region_size")},
+        },
+        mode=CONTINUUM_SINGLE_FIELD,
+    )

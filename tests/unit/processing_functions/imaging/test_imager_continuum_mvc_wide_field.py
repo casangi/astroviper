@@ -75,6 +75,7 @@ def stage(name, cycle):
     "name, wrong, message",
     [
         ("imaging_setup", {"gridder": "nearest"}, "gridder must be one of"),
+        ("imaging_setup", {"psf_region_size": 4.0}, "psf_region_size must be above 0"),
         ("residual_update", {"fft_backend": "fftw"}, "fftw"),
         ("auto_mask", {"auto_mask_params": {"noise_threshold": -1.0}}, "noise_thr"),
         ("model_update", {"kernels": "fastest"}, "fastest"),
@@ -99,3 +100,21 @@ def test_the_setup_has_the_power_of_n_of_its_gridder(gridder, n_power, cycle):
     _, products = IMAGER.imaging_setup(*arguments, **options | {"gridder": gridder})
     terms = products["taylor_setup_sums_xds"].attrs["taylor_terms"]
     assert terms["n_power"] == n_power
+
+
+def test_the_setup_for_regions(cycle):
+    """It keeps the weights of the regions, and of the point spread functions of the image
+    only that of order 0, which the clean beam and the automatic mask need."""
+    sums, weights = [], []
+    for psf_region_size in (None, 2.0 * field.ARCMIN):
+        arguments, options, _ = stage("imaging_setup", cycle)
+        _, products = IMAGER.imaging_setup(
+            *arguments, **options, psf_region_size=psf_region_size
+        )
+        sums.append(products["taylor_setup_sums_xds"].POINT_SPREAD_FUNCTION_SUM)
+        weights.append(products["region_weights"])
+    assert weights[0] is None
+    assert list(weights[1]) == ["ms_0"]
+    assert sums[0].sizes["psf_taylor_order"] == 3
+    assert sums[1].psf_taylor_order.values.tolist() == [0]
+    np.testing.assert_array_equal(sums[1], sums[0].isel(psf_taylor_order=[0]))

@@ -118,7 +118,12 @@ The deconvolvers have the largest arrays of an imaging run. Keep them small:
   The stride between Taylor terms can be larger than one plane, so that one
   polarization can be a view of the image.
 - `clean_plane` cleans the Taylor terms of one Stokes plane, as `deconvolve` does for
-  each plane of the image. The imagers with beam models call it.
+  each plane of the image. The imagers with beam models call it, for one region of the image
+  after the other. `window_size` gives the pixels that a region needs around its mask. The
+  components are then subtracted from the whole image, so the clean of a window leaves its
+  residual as it was (`update_residual=False`).
+- The convolutions with the components are linear, as those of Asp. The convolutions with
+  the scales are periodic: `window_size` leaves room for them.
 - `clean_plane` with `all_terms` stops at the size of the residual of all terms,
   `sqrt(R^T H^-1 R)`. This is the root of the score that also selects a component.
   Without it, Taylor term 0 decides: an emission with a spectrum through zero then

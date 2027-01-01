@@ -1061,6 +1061,7 @@ def deconvolve(
         model_update_by_regions,
     )
     from astroviper.processing_functions.imaging.model_update.model_update_levels import (
+        make_ring,
         model_update_in_levels,
     )
 
@@ -1129,17 +1130,23 @@ def deconvolve(
             results = clean(mask_of_planes, *of_planes)
         else:
             of_beams = planes if beams.shape[2] > 1 else planes[:2]
+            selected_beams = beams[of_beams]
+            cell = [np.diff(img_xds[axis].values[:2]).item() for axis in ("l", "m")]
             results = model_update_in_levels(
                 clean,
-                residual_cube,
-                model_cube,
+                residual_cube[:, :, :, None],
+                model_cube[:, :, :, None],
                 _mask_in_box(
                     mask_of_planes, deconvolve_params["clean_box"], residual_cube.shape
                 ),
                 *of_planes,
                 refinement_threshold[planes],
-                beams[of_beams],
-                [np.diff(img_xds[axis].values[:2]).item() for axis in ("l", "m")],
+                lambda time, channel, polarization: make_ring(
+                    selected_beams[
+                        time, channel, polarization % selected_beams.shape[2]
+                    ],
+                    cell,
+                ),
             )
         statistics = _statistics_after_update(
             residual_cube,

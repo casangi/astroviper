@@ -1,5 +1,8 @@
 """Multi-term multi-frequency synthesis (MT-MFS) CLEAN of the Taylor terms of a continuum image."""
 
+import numpy as np
+
+from astroviper.processing_functions import fft
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_base import (
     DeconvolverTaylorTerms,
 )
@@ -103,6 +106,23 @@ class DeconvolverMtmfs(DeconvolverTaylorTerms):
             all_terms=all_terms,
             update_residual=update_residual,
         )
+
+    @staticmethod
+    def window_size(n_pixel, deconvolve_params):
+        """:meth:`DeconvolverTaylorTerms.window_size`.
+
+        A scale of ``s`` pixels reaches ``s`` pixels from its centre. The residual smoothed
+        with it is searched up to ``1.5 s`` from the edge of the window, and periodic beyond
+        it: ``3 s`` around the box are enough. The iterations subtract the side lobes as far
+        as the patch of the point spread function goes. A component at one end of the box has
+        them at the other end only if the window is twice as wide as the box, or as the
+        patch.
+        """
+        largest_scale = max(deconvolve_params.get("scales") or [0.0])
+        size = np.asarray(n_pixel) + 2 * int(np.ceil(3 * largest_scale))
+        patch = int(20 * np.hypot(4, largest_scale))
+        size = np.maximum(size, np.minimum(2 * size, patch))
+        return np.array([fft.next_fast_len(int(n)) for n in size])
 
     @staticmethod
     def prepare_restoration(residual_da, psf_da):

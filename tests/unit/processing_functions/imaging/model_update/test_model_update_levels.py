@@ -226,7 +226,8 @@ def test_a_component_at_the_edge(pixel, other_end, monkeypatch):
 
 
 def test_which_components_are_cleaned(monkeypatch):
-    """All in the mask, if one of them is above the level, and none without a clean beam."""
+    """All in the mask, if one of them is above the level, and none without a clean beam. The
+    model is an image, or a list, in which a pixel can have no flux."""
     monkeypatch.setattr(module, "SCAN_BLOCK_ELEMENTS", 3 * SHAPE[1])
     pixels = [(20, 25), (12, 43), (30, 8)]
     residual, model = np.zeros((2, 1, *SHAPE))
@@ -236,11 +237,16 @@ def test_which_components_are_cleaned(monkeypatch):
     mask = np.ones(SHAPE, bool)
     mask[pixels[0]] = False
     ring = module.make_ring(BEAM, CELL)
+    places = np.array(_flat(*pixels, (20, 26)))
+    as_list = places, model.reshape(1, -1)[:, places]
 
     def found(threshold, ring=ring, mask=mask):
-        return sorted(
-            module.point_source_pixels(residual, model, mask, threshold, ring)
+        of_image, of_list = (
+            module.point_source_pixels(residual, components, mask, threshold, ring)
+            for components in (model, as_list)
         )
+        np.testing.assert_array_equal(of_image, of_list)
+        return sorted(of_image)
 
     assert found(0.5) == _flat(*pixels[1:])
     assert found(0.8) == []
@@ -460,6 +466,18 @@ def test_known_sources_are_cleaned_deeper():
         assert abs(model[0, 0, 0][pixel] - flux) < 0.15
 
 
+def test_a_component_beside_a_known_source_loses_its_flux():
+    """The source has all of its flux at the right pixel, and nothing is above the level of the
+    search. The deep step cleans both pixels."""
+    psf, pixel, beside = _psf(), (20, 25), (20, 26)
+    residual, model = np.zeros((2, 1, 1, 1, *SHAPE))
+    model[0, 0, 0][pixel], model[0, 0, 0][beside] = 1.0, 0.45
+    residual[0, 0, 0] = -0.45 * _at(psf, beside)
+    _in_levels(_hogbom(residual, psf, model), residual, model)
+    assert model[0, 0, 0][pixel] == pytest.approx(1.0, abs=0.02)
+    assert abs(model[0, 0, 0][beside]) <= 0.1
+
+
 def test_the_clean_box_of_a_search():
     """The search goes down from the peak in the box and in the mask."""
     psf = _psf()
@@ -516,18 +534,17 @@ def _hogbom(residual, psf, model, codes=None):
 
 
 def _in_levels(clean, residual, model, max_iter=1000):
-    """A model update down to 0.5 and 0.1 Jy, with one beam for all polarizations."""
+    """A model update down to 0.5 and 0.1 Jy, with one beam for all planes."""
     planes = residual.shape[:3]
     return module.model_update_in_levels(
         clean,
-        residual,
-        model,
+        residual[:, :, :, None],
+        model[:, :, :, None],
         None,
         np.full(planes, max_iter),
         np.full(planes, 0.5),
         np.full(planes, 0.1),
-        np.broadcast_to(BEAM, (*planes[:2], 1, 3)),
-        CELL,
+        lambda *plane: module.make_ring(BEAM, CELL),
     )
 
 

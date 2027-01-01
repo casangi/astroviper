@@ -8,9 +8,9 @@ cube image through the code.
 | Place | Contents |
 | --- | --- |
 | `imager_*.py`, `imager_registry.py` | The imagers: the sequence of steps of each mode |
-| `imaging_setup/` | Imaging weights, PSF, primary beam, fit of the beam, geometry and PSFs of a mosaic |
+| `imaging_setup/` | Imaging weights, PSF, primary beam, fit of the beam, geometry of a mosaic, PSFs of the regions of an image |
 | `residual_update/` | Model visibilities, residual visibilities, gridding |
-| `model_update/` | Clean mask, fit of the listed point sources, deconvolution, regions of a mosaic, continuum model |
+| `model_update/` | Clean mask, fit of the listed point sources, deconvolution, regions of an image, continuum model |
 | `imaging_conclude/` | Restore, primary beam correction |
 | `gridders/`, `model_update/deconvolvers/` | The gridders and the deconvolvers |
 | `normalization/` | uv to image and image to uv, with the grid correction; the weight matrix, which takes the beams of the antennas out of an image (`weight_matrix.py`), and its form for Taylor terms (`taylor_normalization.py`) |
@@ -296,13 +296,51 @@ and adds them to sums:
 - A Stokes plane is cleaned where, and as long as, the size of all orthonormal terms
   together (`size_of_terms`) is above its level. The steps of `model_update_levels` see all
   of them at once, too, and the flux of the components in the same terms.
-- `update_taylor_sky.py` gives the deconvolver the residual and the PSFs of a source at the
-  centre of the image, for the whole image. The PSFs of other places differ from them the
-  more the farther out they are, by 0.05 of the peak at 0.76 of the primary beam and by 0.3
-  at 0.1. The next residual updates take away most of what this leaves, but a source far out
-  can get false components in the pixels beside it. Ten fields with 20 sources, three terms
-  and no noise end at 3e-6 to 4e-5 of the brightest source after 12 updates with boxes about
-  the sources, and at 3e-9 to 5e-6 after 18 with the automatic mask.
+- `update_taylor_sky.py` cleans each region of the image with the PSFs of a source in it
+  (`clean_terms_by_regions`) if the products of the setup have `regions_xds` and `read_region`.
+  Without them it takes those of a source at the centre for the whole image. The PSFs of other
+  places differ from them the more the farther out they are, by 0.05 of the peak at 0.76 of the
+  primary beam and by 0.3 at 0.1. The next residual updates take away most of what this leaves,
+  but a source far out can get false components around it. More updates do not remove them, and
+  the residual does not show them: tests count the pixels of the model. In a test ten fields
+  with 20 sources, three terms, no noise and 3.4 pixels in the major axis of the clean beam
+  ended at 1e-8 to 6e-8 of the brightest source after 16 updates with boxes about the sources.
+  With half of the integrations nine of them ended below 1e-6 and one at 4e-5, with 30 false
+  components. With regions of half the width of the beam all 20 ended at 1e-9 to 4e-8, with one
+  component pixel for each source. With boxes, ten fields with 6.7 pixels ended at 3e-9 to 4e-8
+  and four with 10 pixels at 4e-9 to 6e-8, and nine of these with the automatic mask at 3e-11
+  to 5e-10.
+- Such fine pixels need `merge_components.py`. The sidelobes of other sources move the peak of
+  a faint one, and its first component can be a pixel beside it. What that leaves puts the next
+  ones on the other side, and the deep level leaves such pixels out. So a model update with two
+  levels first gathers the components around a point source at its pixel. Without that four of
+  the ten fields with 6.7 pixels and all with 10 ended above 1e-6, with up to 523 component
+  pixels. So did four with a beam of 9 x 4 pixels, as fields low above the horizon have it, and
+  with it they ended at 9e-9 to 5e-8. More than four component pixels within one clean beam
+  count as extended emission, so two sources in one clean beam can keep false components. An
+  image cube does not have this step.
+- Each region drops the components beside it and has one turn for a level, so extended emission
+  goes down more slowly in the first updates than with one set of PSFs. More turns help only
+  these updates. Near the centre, where one set is right, it stays as good or better: a
+  Gaussian of 9 x 6 pixels at 0.96 of the primary beam, cleaned with two terms and scales, had
+  2e-4 to 3e-4 of its brightest pixel left after 14 updates, and 1e-4 without regions. At 0.8
+  of the primary beam it had 3e-4 left with regions, and 2e-3 without, with errors of 3e-3 and
+  2e-3 in the first restored term. A Gaussian of 20 x 14 pixels, which covers most of the beam,
+  converges only with regions. Allow ten updates for 1e-3 of the peak of the image.
+- `taylor_region_functions.py` makes the PSFs of a region, one for each order of the Taylor
+  Hessian, without visibilities: from the weights of all image channels
+  (`make_region_weights`, one number for each integration, baseline and part of a channel,
+  about 0.1 GB for a large observation) and from what the beams leave of them at the place of
+  the region (`TAYLOR_FIT_WEIGHT`). At a source they are 1, 0 and 1 for the orders 0, 1 and 2.
+  The factor beside them turns the orthonormal terms of the residual into the moments that a
+  deconvolver takes.
+- All Stokes planes clean the regions in one order, and only the PSFs of one region are in
+  memory. `read_region(region)` gives them. The caller makes this function, so no processing
+  function knows where the PSFs are kept.
+- The PSFs of a small image are whole, up to 2.5 GB for all regions. In a larger one they are
+  three regions wide, but reach at least eight clean beams to each side. With few channels and
+  integrations the sidelobes are strong farther away, too, and what bright sources leave there
+  can become false components. `make_regions` measures them in the PSF of the image, and warns.
 - A point source is wider than the clean beam where the antennas see it at the low
   frequencies only, or if its spectrum falls. What tells it from other components needs this
   width (`point_source_width`).
@@ -385,7 +423,8 @@ FFTs and the factor of the layer.
   source had 0.9 of the peak: with windows of three regions the first model update made chi
   squared larger, with whole PSFs four times smaller.
 - `model_update_by_regions.py` cleans the regions one after the other, each in a window
-  that is half a region larger on each side. Three rules keep the errors small, and the
+  that is half a region larger on each side. A continuum image with beam models takes the
+  same turns (`clean_terms_by_regions`). Three rules keep the errors small, and the
   tests at the corner of four regions need them. The deconvolver cleans the whole window,
   but only the components inside the region stay. All regions of a plane have one level,
   from the largest side lobe of all their PSFs (`MAX_SIDELOBE_ALL_REGIONS`). And the
@@ -462,10 +501,12 @@ FFTs and the factor of the layer.
   (`distributed_applications/imaging/task_memory.py`). `aw_projection_sizes` gives the
   size of the uv grid, for `gridder_bytes`, and that of the tables; `degridder_bytes`
   all that the degridder needs. `region_psf_bytes` and `model_update_by_regions_bytes`
-  are for the regions of a mosaic, `deconvolver_bytes` for another model update,
-  `fit_point_sources_bytes` for the fit of the point sources, and `auto_mask_bytes` for an
-  automatic mask. When one of these steps gets a new array, count it there, too: the tests
-  compare the numbers with measured peaks.
+  are for the regions of a mosaic. For those of a continuum image the first one needs
+  `n_taylor_terms`, and `clean_terms_by_regions_bytes` takes the place of the second.
+  `deconvolver_bytes` is for another model update, `fit_point_sources_bytes` for the fit of the
+  listed point sources, and `auto_mask_bytes` for an automatic
+  mask. When one of these steps gets a new array, count it there, too: the tests compare the
+  numbers with measured peaks.
 - `aw_projection_grid` and `aw_projection_degrid` call the kernel `aw` of `kernels`:
   the C++ reference, or its fast version, which is 3 to 7 times as fast.
   `aw_projection_grid_numpy` and `aw_projection_degrid_numpy` are the oracle of the C++ one:

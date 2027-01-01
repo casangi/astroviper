@@ -280,3 +280,24 @@ class DeconvolverTaylorTerms(Deconvolver):
             The results of the kernel; ``iterations_performed``, ``stop_code`` and
             ``peak_residual`` are among them.
         """
+
+    @staticmethod
+    @abstractmethod
+    def window_size(n_pixel, deconvolve_params):
+        """The pixels that :meth:`clean_plane` needs to clean a part of an image by itself.
+
+        The components of the part are then those of the whole image, as far as they depend
+        on the residual in it.
+
+        Parameters
+        ----------
+        n_pixel : numpy.ndarray of int, [2]
+            Pixels of the part along ``l`` and ``m``: a box around all pixels of the mask.
+        deconvolve_params : dict
+            As for :meth:`clean_plane`.
+
+        Returns
+        -------
+        numpy.ndarray of int, [2]
+            Pixels of a window with the part in its middle.
+        """

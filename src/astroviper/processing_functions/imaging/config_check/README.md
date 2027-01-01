@@ -163,6 +163,14 @@ image (`check_max_point_sources`). Only a number that the caller gives is refuse
 100 where a list is possible and 0 elsewhere (`complete_cycle_control_params`,
 `can_have_point_sources`).
 
+Regions with their own PSFs (`psf_region_size`, at least one pixel and at most pi rad) are
+for a mosaic and for a continuum image with `beam_models`. The applications make them there
+if the key is absent. A processing function of the continuum has no such default: it gets the
+size, or the regions themselves in `setup_products`, where `regions_xds` and `read_region` need
+each other. A model update cleans them one after the other, so `clean_box` and
+`record_iteration_history` need `psf_region_size=None`. In another image all sources have the
+same PSF: it refuses a size.
+
 ## Beam models of the antennas
 
 `wide_field.py` has the checks for `beam_models`, those of the parameters and those of
@@ -215,9 +223,6 @@ A mosaic (`mosaic.py`, called from these two checks) has other rules:
 - `beam_models` must be given, the gridder must apply a beam and the weighting must
   be natural. `exact_psf_subtraction` is refused, because each source has its own PSF,
   and so is `find_continuum_first_round`.
-- Only a mosaic has regions with their own PSFs (`psf_region_size`, at least one pixel and
-  at most pi rad). They are the default. A model update cleans them one after the other, so
-  `clean_box` and `record_iteration_history` need `psf_region_size=None`.
 - The phase centres can be anywhere. But in each channel the beam of at least one
   pointing must reach the image, or `phase_direction` is wrong.
   `find_times_that_reach_image` finds the integrations that a channel uses. Those that

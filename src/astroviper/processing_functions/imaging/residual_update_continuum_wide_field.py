@@ -315,8 +315,12 @@ def continuum_wide_field_setup(
         One-row timing frame.
     setup_products : dict
         ``"antenna_responses"``, which :func:`residual_update_continuum_wide_field` takes
-        for the same data, and ``"taylor_setup_sums_xds"``
-        (:mod:`~astroviper.processing_functions.imaging.imaging_setup.taylor_setup_sums`).
+        for the same data; ``"taylor_setup_sums_xds"``
+        (:mod:`~astroviper.processing_functions.imaging.imaging_setup.taylor_setup_sums`);
+        and ``"region_weights"``, of which the weights of all image channels together make
+        the functions of the regions
+        (:mod:`~astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions`),
+        or ``None`` without ``psf_region_size``.
 
     Raises
     ------
@@ -327,10 +331,19 @@ def continuum_wide_field_setup(
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
             CONTINUUM_SINGLE_FIELD,
+            check_model_update,
             check_residual_update,
         )
 
         check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
+        check_model_update(
+            {
+                "imager": imager,
+                "image_params": image_params,
+                "cycle_control_params": cycle_control_params or {},
+            },
+            mode=CONTINUUM_SINGLE_FIELD,
+        )
 
     import pandas as pd
     import toolviper.utils.logger as logger
@@ -377,6 +390,7 @@ def continuum_wide_field_setup(
         beam_models=beam_models,
         beam_params=beam_params,
         taylor_setup_sums_xds=taylor_setup_sums_xds,
+        psf_region_size=cycle_control_params.get("psf_region_size"),
     )
     return pd.concat(
         [pd.DataFrame({"task_id": [task_id]}), timing_df], axis=1
@@ -468,6 +482,14 @@ def residual_update_continuum_wide_field(
         ``"taylor_normalization_xds"`` is for the whole band. It is from
         :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`,
         which makes it of the sums of all setups.
+        ``"regions_xds"`` and ``"read_region"``, which only the model update reads, are for an
+        image with regions (``psf_region_size``): the regions, from
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions.make_regions`,
+        and a function ``read_region(region)`` that returns what
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions.make_taylor_region_functions`
+        makes for a region. The model update asks for one region after the other, for some of
+        them more than once. Without these two entries the whole image has the point spread
+        functions of its centre.
     sky_xds : xarray.Dataset, optional
         For an imager with beam models: the sky model, as its model update returns it.
         It is a list of the pixels with a component: ``SKY`` ``(pixel, taylor_term,

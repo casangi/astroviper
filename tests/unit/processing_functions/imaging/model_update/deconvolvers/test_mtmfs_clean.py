@@ -29,6 +29,9 @@ from scipy.signal import fftconvolve
 
 try:
     from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.deconvolver_mtmfs import (
+        DeconvolverMtmfs,
+    )
 
     MTMFS_AVAILABLE = True
 except ImportError as e:  # pragma: no cover
@@ -2190,3 +2193,54 @@ def test_all_terms_tests_the_size_for_divergence():
     assert result["stop_code"] == mtmfs.STOP_DIVERGED
     sizes = result["iteration_peak_residual"]
     assert result["iterations_performed"] == len(sizes) < 20
+
+
+@pytest.mark.parametrize("scales, n_l", [([0.0], 24), ([0.0, 3.0, 5.0], 150)])
+def test_a_part_of_an_image_in_a_window_of_its_own(scales, n_l):
+    """The components are those of a clean of the whole image. The first mask is as long as the
+    distance of a side lobe, and the second one is longer than the patch that an iteration
+    changes. Extended sources lie at both ends of it."""
+    # The part, and an image with 100 pixels more on each side.
+    n_box, around = np.array([n_l, 7]), 100
+    shape = n_box + 2 * around
+    l, m = np.indices(shape) - shape[:, None, None] // 2  # noqa: E741
+    psf = np.exp(-(l**2 + m**2) / 4.0)
+    for side in (1, -1):
+        psf += 0.2 * np.exp(-((l - side * 20) ** 2 + (m - side * 3) ** 2) / 4.0)
+    sky, rng = np.zeros((1, *shape)), np.random.default_rng(1)
+    for row, flux in ((around + 1, 1.0), (around + n_l - 3, 0.77)):
+        # No two places are alike: rounding would decide between them.
+        sky[0, row - 3 : row + 4, around : around + 7] = rng.uniform(0.0, 0.05, (7, 7))
+        sky[0, row, around + 3] += flux
+    dirty = _dirty_from_model(psf[None], sky)
+
+    params = {"scales": scales, "gain": 0.2}
+    size = DeconvolverMtmfs.window_size(n_box, params)
+    assert np.all(size < n_box + around)
+    runs = []
+    for n_pixel in (shape, size):
+        # The pixels of the image and of the PSF that the window has.
+        first = around - (n_pixel - n_box) // 2
+        window = tuple(map(slice, first, first + n_pixel))
+        center = shape // 2 - n_pixel // 2
+        of_window = tuple(map(slice, center, center + n_pixel))
+        mask = np.zeros(shape, dtype=bool)
+        mask[around : around + n_l, around : around + 7] = True
+        model = np.zeros((1, *n_pixel))
+        results = DeconvolverMtmfs.clean_plane(
+            dirty[(0, *window)][None].copy(),
+            psf[of_window][None].copy(),
+            model,
+            mask[window].copy(),
+            200,
+            0.05,
+            params,
+        )
+        of_image = np.zeros(shape)
+        of_image[window] = model[0]
+        runs.append((results["iterations_performed"], of_image))
+    (n_iter, model), (n_iter_of_window, model_of_window) = runs
+    assert n_iter == n_iter_of_window > 10
+    np.testing.assert_allclose(model_of_window, model, rtol=0, atol=1e-9)
+    # A scale puts flux on the pixels around the mask, too.
+    assert model[:around].any() == (len(scales) > 1)

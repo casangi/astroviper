@@ -11,24 +11,33 @@ from astroviper.processing_functions.image_analysis import image_statistics as i
 from astroviper.processing_functions.image_analysis.make_mask import (
     primary_beam_of_noise,
 )
+from astroviper.processing_functions.imaging.model_update.clean_orthonormal_terms import (
+    HISTORY_OF_TERMS,
+    clean_orthonormal_terms,
+)
 from astroviper.processing_functions.imaging.model_update.continuum_clean_mask import (
     continuum_clean_support,
 )
 from astroviper.processing_functions.imaging.model_update.deconvolve import (
     validate_deconvolve_params,
 )
-from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
-    DECONVOLVERS,
+from astroviper.processing_functions.imaging.model_update.merge_components import (
+    merge_components,
+)
+from astroviper.processing_functions.imaging.model_update.model_update_by_regions import (
+    clean_terms_by_regions,
+    subtract_components_by_regions,
 )
 from astroviper.processing_functions.imaging.model_update.model_update_levels import (
     largest_residual,
     make_ring,
-    model_update_levels,
+    model_update_in_levels,
+)
+from astroviper.processing_functions.imaging.model_update.subtract_response import (
+    subtract_response_of_terms,
 )
 from astroviper.processing_functions.imaging.normalization.taylor_normalization import (
     largest_terms,
-    moments_to_orthonormal,
-    orthonormal_to_moments,
     orthonormal_to_taylor_terms,
     point_source_width,
     size_of_terms,
@@ -40,16 +49,12 @@ from astroviper.processing_functions.imaging.residual_update.predict_taylor_sky 
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_CONTINUE,
-    MODEL_UPDATE_CONTINUE,
     MODEL_UPDATE_DIVERGENCE,
-    MODEL_UPDATE_MAX_ITER_PER_CYCLE,
     MODEL_UPDATE_STOP_DESCRIPTIONS,
-    MODEL_UPDATE_THRESHOLD_PER_CYCLE,
     StopCode,
 )
 from astroviper.processing_functions.imaging.utils.imaging_dict import (
     COMPONENT_COUNT_FIELDS,
-    ITERATION_HISTORY_FIELDS,
     add_to_imaging_dict,
 )
 from astroviper.processing_functions.imaging.utils.taylor_planes import (
@@ -67,17 +72,25 @@ def update_taylor_sky(
     processing_function_threads=1,
     image_data_group_in_name="residual",
     *,
+    regions_xds=None,
+    read_region=None,
+    n_planes_at_once: int | None = None,
     kernels: str | dict | None = None,
 ):
     """Clean the residual of a continuum image with beam models into its sky model.
 
-    All Taylor terms of a Stokes parameter are cleaned together, with one set of point
-    spread functions for the whole image: that of a source at its centre. The Stokes
-    parameters do not depend on each other.
+    All Taylor terms of a Stokes parameter are cleaned together. The Stokes parameters do
+    not depend on each other. Each region of the image has its own point spread functions
+    (:func:`~astroviper.processing_functions.imaging.model_update.model_update_by_regions.clean_terms_by_regions`).
 
-    Sources where the primary beam is below about 0.7 need the functions of their region.
-    Those of the centre are wrong there by up to a third of their peak, and a source can get
-    false components beside it that later model updates do not always take away.
+    Without regions the whole image has those of a source at its centre. They are wrong by
+    up to a third of their peak where the primary beam is below about 0.7. A source can get
+    false components beside it there that later model updates do not always take away.
+
+    With two levels an update first gathers the components that stand around a point source
+    at its pixel
+    (:func:`~astroviper.processing_functions.imaging.model_update.merge_components.merge_components`).
+    Each pixel whose component changes counts as a point component, but not as an iteration.
 
     Parameters
     ----------
@@ -103,6 +116,17 @@ def update_taylor_sky(
         Without the last, or if it is ``None``, a model update has one level.
     processing_function_threads : int, optional
     image_data_group_in_name : str, optional
+    regions_xds : xarray.Dataset or None, optional
+        The regions, from
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions.make_regions`;
+        ``None`` for none.
+    read_region : callable or None, optional
+        ``read_region(region)`` gives the functions and the factor of a region as
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions.make_taylor_region_functions`
+        makes them. Only those of one region are in memory at a time.
+    n_planes_at_once : int or None, optional
+        The most Stokes planes that are cleaned at the same time in a region; ``None`` for
+        as many as threads. Without regions they follow each other.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -114,22 +138,24 @@ def update_taylor_sky(
         polarization)`` float64, the Taylor terms of the true sky in Jy, Q and U relative
         to the axis ``m``, with ``L_INDEX`` and ``M_INDEX``. ``ORTHONORMAL_STEP``, of the
         same shape, is what this update has added, in the orthonormal terms of the
-        residual.
+        residual. A component that went to another pixel is 0, and its pixel stays until
+        the next model update.
     imaging_dict : dict
         The record of the model update, keyed by ``Key(time, pol, chan)``. A residual in it
         is the size of all orthonormal terms
         (:func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.size_of_terms`).
         The fluxes of the model have a value for each Taylor term, and count the pixels
         inside ``primary_beam_limit``. The history of the iterations has the components as
-        the clean finds them, those of a source at the centre of the image.
+        the clean finds them, those of a source at the centre of the image. With regions
+        there is none, but ``n_diverged_windows``.
     timing : pandas.DataFrame
         One row with ``T_deconvolve`` and ``T_model_update_cycle`` in seconds.
 
     Raises
     ------
     ValueError
-        If the image has more than one time, or the band does not determine the Taylor
-        terms at the centre of the image.
+        If the image has more than one time, or if there are no regions and the band does
+        not determine the Taylor terms at the centre of the image.
     """
     start = time.time()
     if img_xds.sizes["time"] != 1:
@@ -137,11 +163,13 @@ def update_taylor_sky(
     group = img_xds.attrs["data_groups"][image_data_group_in_name]
     dims = ("time", "taylor_term", "polarization", "l", "m")
     terms = img_xds[group["sky"]].transpose(*dims).values
-    psf = img_xds[group["point_spread_function"]]
-    psf = psf.transpose("time", "psf_taylor_order", "polarization", "l", "m").values
     primary_beam = plane_zero(img_xds[group["primary_beam"]])
     primary_beam = primary_beam.isel(time=0, polarization=0).transpose("l", "m").values
-    sidelobe = plane_zero(img_xds[group["max_sidelobe_point_spread_function"]])
+    # One level for all regions, from the largest sidelobe of their functions.
+    sidelobe_name = group.get(
+        "max_sidelobe_all_regions", group["max_sidelobe_point_spread_function"]
+    )
+    sidelobe = plane_zero(img_xds[sidelobe_name])
     beams = plane_zero(img_xds[group["beam_fit_params_point_spread_function"]])
     beams = beams.isel(time=0).transpose("polarization", ...).values
     cell = [np.diff(img_xds[axis].values[:2]).item() for axis in ("l", "m")]
@@ -149,54 +177,179 @@ def update_taylor_sky(
     params = validate_deconvolve_params(deconvolve_params, input_checked=True)
     stokes = img_xds.polarization.values.tolist()
     n_terms, n_pol, n_l, n_m = terms.shape[1:]
-    factor = _factor_of_the_center(psf[0, :, 0, n_l // 2, n_m // 2], n_terms)
+    if regions_xds is None:
+        psf = img_xds[group["point_spread_function"]].isel(time=0)
+        psf = psf.transpose("psf_taylor_order", "polarization", "l", "m").values
+        factor = _factor_of_the_center(psf[:, 0, n_l // 2, n_m // 2], n_terms)
 
     old_pixels, old_sky = np.zeros(0, dtype=np.int64), np.zeros((0, n_terms, n_pol))
     if sky_xds is not None:
         old_pixels = sky_xds.L_INDEX.values.astype(np.int64) * n_m
         old_pixels += sky_xds.M_INDEX.values
         old_sky = sky_xds.SKY.values
+        # A component that the update before has moved leaves an empty pixel.
+        has_flux = old_sky.any(axis=(1, 2))
+        old_pixels, old_sky = old_pixels[has_flux], old_sky[has_flux]
     normalization_at = functools.partial(
         _normalization_at, img_xds, taylor_normalization_xds, primary_beam
     )
+    width_of = functools.partial(_width_of, img_xds, taylor_normalization_xds)
     old_factor, old_beam = normalization_at(old_pixels)
     apparent_sky = old_beam[:, None, None] * old_sky
+    # For each Stokes parameter the components of the sky model in the terms of the residual,
+    # and behind them those of each step of this update.
+    components = [
+        [(old_pixels, taylor_to_orthonormal_terms(old_factor, apparent_sky[:, :, pol]))]
+        for pol in range(n_pol)
+    ]
+    thresholds = np.broadcast_to(params.get("threshold", 0.0), (1, 1, n_pol))[0, 0]
+    positive_only = params.get("asp_residual_component_positive_only")
+    if positive_only is None:
+        # Only Stokes I has no negative sources.
+        positive_only = [name == "I" for name in stokes]
+    positive_only = tuple(np.broadcast_to(positive_only, n_pol).tolist())
 
-    start_deconvolve = time.time()
-    beam_of_noise = primary_beam_of_noise(img_xds, image_data_group_in_name)
-    records, steps = [], []
-    refinement_threshold = params.get("refinement_threshold_per_cycle")
-    positive_only = "asp_residual_component_positive_only"
-    for pol in range(n_pol):
-        own_params = {}
-        if params.get(positive_only) is None:
-            # Only Stokes I has no negative sources.
-            own_params[positive_only] = stokes[pol] == "I"
-        record, found = _clean_plane(
-            functools.partial(
-                _clean,
+    def clean(places, max_iter, threshold):
+        """Clean all Stokes parameters down to one level each."""
+        if regions_xds is not None:
+            results, found = clean_terms_by_regions(
                 deconvolver,
-                psf[0, :, pol],
-                {**params, **own_params},
+                regions_xds,
+                read_region,
+                terms[0],
+                places[0, 0],
+                max_iter[0, 0],
+                threshold[0, 0],
+                {**params, "asp_residual_component_positive_only": positive_only},
+                processing_function_threads,
+                n_planes_at_once=n_planes_at_once,
+                kernels=kernels,
+            )
+            for of_plane, of_step in zip(components, found, strict=True):
+                of_plane.extend(of_step)
+            return _of_one_channel(results)
+        results = []
+        for pol in range(n_pol):
+            result, *found = clean_orthonormal_terms(
+                deconvolver,
+                terms[0, :, pol],
+                psf[:, pol],
+                factor,
+                places[0, 0, pol],
+                int(max_iter[0, 0, pol]),
+                float(threshold[0, 0, pol]),
+                {
+                    **params,
+                    "threshold": float(thresholds[pol]),
+                    "asp_residual_component_positive_only": positive_only[pol],
+                },
                 processing_function_threads,
                 kernels=kernels,
-            ),
+            )
+            components[pol].append(found)
+            results.append(result)
+        return _of_one_channel(results)
+
+    def components_of_plane(_time, _channel, pol):
+        return _sum_of(components[pol])
+
+    def ring_of_plane(_time, _channel, pol):
+        return lambda where, sources: make_ring(
+            beams[pol], cell, width=width_of(where, sources)
+        )
+
+    def merge(max_iter):
+        """Put the components beside a point source to its pixel, in the Stokes parameters
+        that have iterations left. Returns their changes."""
+        changes = []
+        for pol in range(n_pol):
+            n_old = len(old_pixels) if max_iter[0, 0, pol] > 0 else 0
+            changes.append(
+                merge_components(
+                    terms[0, :, pol],
+                    old_pixels[:n_old],
+                    components[pol][0][1][:n_old].T,
+                    mask[0, pol],
+                    beams[pol],
+                    cell,
+                    width_of,
+                )
+            )
+        if regions_xds is not None:
+            subtract_components_by_regions(
+                regions_xds,
+                read_region,
+                terms[0],
+                changes,
+                processing_function_threads,
+                kernels=kernels,
+            )
+        else:
+            for pol, (where, change) in enumerate(changes):
+                subtract_response_of_terms(
+                    terms[0, :, pol],
+                    np.array(np.divmod(where, n_m)),
+                    change,
+                    psf[:, pol],
+                    factor,
+                    processing_function_threads,
+                    kernels=kernels,
+                )
+        for of_plane, change in zip(components, changes, strict=True):
+            of_plane.append(change)
+        return changes
+
+    start_peaks = [
+        [largest_residual(terms[0, :, pol], where) for where in (mask[0, pol], None)]
+        for pol in range(n_pol)
+    ]
+    limits = [params["max_iter_per_cycle_updated"], params["threshold_per_cycle"]]
+    beam_of_noise = primary_beam_of_noise(img_xds, image_data_group_in_name)
+    finite = np.isfinite([peaks[0] for peaks in start_peaks])
+    if not finite.all():
+        limits[0] = np.where(finite, limits[0], 0)
+    refinement_threshold = params.get("refinement_threshold_per_cycle")
+    merged = []
+    start_deconvolve = time.time()
+    if refinement_threshold is None:
+        results = clean(mask[:, None], *limits)
+    else:
+        merged = merge(limits[0])
+        results = model_update_in_levels(
+            clean,
+            # The one channel is an axis before the Stokes parameters, and the terms follow.
+            np.moveaxis(terms, 1, 2)[:, None],
+            components_of_plane,
+            mask[:, None],
+            *limits,
+            refinement_threshold,
+            ring_of_plane,
+        )
+        # They have changed the residual, also where nothing is left to clean.
+        for pol, (where, _) in enumerate(merged):
+            results["n_point_components"][0, 0, pol] += len(where)
+    T_deconvolve = time.time() - start_deconvolve
+
+    steps = [of_plane[1:] for of_plane in components]
+    pixels, step, sky = _add_components(normalization_at, old_pixels, old_sky, steps)
+    for pol, (where, _) in enumerate(merged):
+        # A component that went to another pixel is 0, and not a rounding error.
+        with_component, left = _sum_of(components[pol])
+        is_empty = ~left[:, np.searchsorted(with_component, where)].any(axis=0)
+        sky[np.searchsorted(pixels, where[is_empty]), :, pol] = 0.0
+    l_index, m_index = np.divmod(pixels, n_m)
+    new_sky_xds = make_sky_xds(img_xds, l_index, m_index, sky)
+    new_sky_xds["ORTHONORMAL_STEP"] = (new_sky_xds.SKY.dims, step)
+
+    inside = primary_beam[l_index, m_index] >= params["primary_beam_limit"]
+    flux = sky[inside]
+    start_flux = old_sky[inside[np.searchsorted(pixels, old_pixels)]].sum(axis=0)
+    imaging_dict, diverged = {}, []
+    for pol in range(n_pol):
+        record = _record_of_plane(
             terms[0, :, pol],
-            factor,
             mask[0, pol],
-            (
-                old_pixels,
-                taylor_to_orthonormal_terms(old_factor, apparent_sky[:, :, pol]),
-            ),
-            int(params["max_iter_per_cycle_updated"][0, 0, pol]),
-            float(params["threshold_per_cycle"][0, 0, pol]),
-            None
-            if refinement_threshold is None
-            else float(refinement_threshold[0, 0, pol]),
-            functools.partial(
-                _ring_of, img_xds, taylor_normalization_xds, beams[pol], cell
-            ),
-            params["record_iteration_history"],
+            {name: of_all[0][0][pol] for name, of_all in results.items()},
         )
         record.update(
             imgstats.plane_residual_statistics(
@@ -207,21 +360,20 @@ def update_taylor_sky(
                 params["primary_beam_limit"],
             )
         )
-        records.append(record)
-        steps.append(found)
-    T_deconvolve = time.time() - start_deconvolve
-
-    pixels, step, sky = _add_components(normalization_at, old_pixels, old_sky, steps)
-    l_index, m_index = np.divmod(pixels, n_m)
-    new_sky_xds = make_sky_xds(img_xds, l_index, m_index, sky)
-    new_sky_xds["ORTHONORMAL_STEP"] = (new_sky_xds.SKY.dims, step)
-
-    inside = primary_beam[l_index, m_index] >= params["primary_beam_limit"]
-    flux = sky[inside]
-    start_flux = old_sky[inside[np.searchsorted(pixels, old_pixels)]].sum(axis=0)
-    imaging_dict = {}
-    for pol, record in enumerate(records):
+        if record["model_update_stop_code"] == MODEL_UPDATE_DIVERGENCE:
+            in_windows = ""
+            if regions_xds is not None:
+                in_windows = f" ({record['n_diverged_windows']} windows)"
+            diverged.append(f"{stokes[pol]}{in_windows}")
+        if refinement_threshold is not None:
+            record["refinement_threshold_per_cycle"] = float(
+                refinement_threshold[0, 0, pol]
+            )
         if params["record_iteration_history"]:
+            record |= {
+                name: np.asarray(results[name][0][0][pol], dtype=np.float64)
+                for name in HISTORY_OF_TERMS
+            }
             record["iteration_model_flux"] = start_flux[0, pol] + np.cumsum(
                 record["iteration_component_flux"]
             )
@@ -232,6 +384,10 @@ def update_taylor_sky(
             "stokes": stokes[pol],
             "frequency": float(continuum_frequency_coord(img_xds)[0]),
             "time": img_xds.time.values[0],
+            "threshold_per_cycle": float(limits[1][0, 0, pol]),
+            "masksum": int(np.count_nonzero(mask[0, pol])),
+            "start_peakres": start_peaks[pol][0],
+            "start_peakres_nomask": start_peaks[pol][1],
             "n_component_pixels": int((sky[:, :, pol] != 0).any(axis=1).sum()),
             "start_model_flux": start_flux[:, pol],
             "model_flux": flux[:, :, pol].sum(axis=0),
@@ -240,11 +396,6 @@ def update_taylor_sky(
             **record,
         }
         add_to_imaging_dict(imaging_dict, fields, time=0, pol=pol, chan=0)
-    diverged = [
-        label
-        for label, record in zip(stokes, records, strict=True)
-        if record["model_update_stop_code"] == MODEL_UPDATE_DIVERGENCE
-    ]
     if diverged:
         logger.warning(
             f"The deconvolver {deconvolver!r} diverged in Stokes {', '.join(diverged)}. "
@@ -270,18 +421,17 @@ def _normalization_at(img_xds, taylor_normalization_xds, primary_beam, pixels):
     return factor, primary_beam[l_index, m_index].astype(np.float64)
 
 
-def _ring_of(img_xds, taylor_normalization_xds, beam, cell, pixels, sources):
-    """The ring of the levels for ``sources`` ``[taylor_term, n]``, orthonormal terms, at
-    pixels that are indices into the flat plane. ``beam`` is the clean beam, that of a source
-    without a spectrum at the centre of the image."""
+def _width_of(img_xds, taylor_normalization_xds, pixels, sources):
+    """How many times as wide as the clean beam, that of a source without a spectrum at the
+    centre of the image, are point sources with the orthonormal terms ``sources``
+    ``[taylor_term, n]`` at pixels that are indices into the flat plane."""
     l_index, m_index = np.divmod(pixels, img_xds.sizes["m"])
-    width = point_source_width(
+    return point_source_width(
         taylor_normalization_xds,
         img_xds.l.values[l_index],
         img_xds.m.values[m_index],
         sources.T,
     )
-    return make_ring(beam, cell, width=width)
 
 
 def _add_components(normalization_at, old_pixels, old_sky, steps):
@@ -295,7 +445,8 @@ def _add_components(normalization_at, old_pixels, old_sky, steps):
         The sky model before: pixels as indices into the flat plane, in ascending order,
         and their Taylor terms ``[pixel, taylor_term, polarization]``.
     steps : list
-        For each Stokes parameter the ``steps`` of :func:`_clean_plane`.
+        For each Stokes parameter the pixels and the orthonormal terms ``[n, taylor_term]``
+        of the components of each step.
 
     Returns
     -------
@@ -338,208 +489,66 @@ def _factor_of_the_center(psf_at_center, n_terms):
         ) from error
 
 
-def _clean_plane(
-    clean,
-    terms,
-    factor,
-    mask,
-    known,
-    max_iter,
-    threshold_per_cycle,
-    refinement_threshold_per_cycle,
-    ring_of,
-    record_iteration_history,
-):
-    """Clean one Stokes parameter in the steps of its levels, in place.
-
-    The rules are those of
-    :func:`~astroviper.processing_functions.imaging.model_update.model_update_levels.model_update_in_levels`.
-    A search that diverges or does nothing ends the model update. A step at the known point
-    sources that diverges ends only itself: it sees nothing but these few pixels, and two
-    components side by side are enough to raise their RMS. It gets at most half of the
-    iterations that are left, so that some remain for the search. A plane with a value in the
-    mask that is not finite gets no iterations.
+def _sum_of(components):
+    """The components of several steps in one list.
 
     Parameters
     ----------
-    clean : callable
-        :func:`_clean` with the arguments that do not depend on the step.
-    terms : numpy.ndarray
-        The orthonormal terms of the residual ``[taylor_term, l, m]``.
-    factor : numpy.ndarray
-        ``[taylor_term, taylor_term]``, turns them into the moments that ``clean`` takes.
-    mask : numpy.ndarray
-        ``[l, m]`` bool.
-    known : tuple
-        This Stokes parameter in the sky model: pixels as indices into the flat plane, and
-        the orthonormal terms ``[pixel, taylor_term]`` of their components.
-    max_iter : int
-        The iterations of all steps together.
-    threshold_per_cycle : float
-    refinement_threshold_per_cycle : float or None
-        ``None`` for one level.
-    ring_of : callable
-        :func:`_ring_of` of the pixels and of the sources there.
-    record_iteration_history : bool
+    components : list of tuple
+        For each step the pixels, as indices into the flat plane, and the terms of what it
+        has added there ``[n, taylor_term]``.
 
     Returns
     -------
-    record : dict
-        Fields of the imaging_dict.
-    steps : list of tuple
-        For each step the pixels with a new component and what it has added there, as
-        ``known``.
+    pixels : numpy.ndarray, [n]
+        In ascending order.
+    terms : numpy.ndarray, [taylor_term, n]
     """
-    record = {
-        "threshold_per_cycle": threshold_per_cycle,
-        "masksum": int(np.count_nonzero(mask)),
-        "start_peakres": largest_residual(terms, mask),
-        "start_peakres_nomask": largest_residual(terms, None),
+    pixels = np.unique(np.concatenate([where for where, _ in components]))
+    terms = np.zeros((components[0][1].shape[1], len(pixels)))
+    for where, of_step in components:
+        terms[:, np.searchsorted(pixels, where)] += of_step.T
+    return pixels, terms
+
+
+def _of_one_channel(results):
+    """The results of the Stokes parameters as those of a cube with one time and one
+    channel: arrays, and lists for the history of the iterations, if there is one."""
+    cube = {
+        name: np.array([[[of_plane.get(name, 0) for of_plane in results]]])
+        for name in ("iterations_performed", "stop_code", *COMPONENT_COUNT_FIELDS)
+        if any(name in of_plane for of_plane in results)
     }
-    if not np.isfinite(record["start_peakres"]):
-        max_iter = 0
-    # During a step ``model`` has its new components as moments. Between two steps it has all
-    # components of the sky model in the terms of the residual, which the levels read.
-    residual, model = (np.empty(terms.shape, terms.dtype) for _ in range(2))
-    if refinement_threshold_per_cycle is not None:
-        record["refinement_threshold_per_cycle"] = refinement_threshold_per_cycle
-        _put_components(model, [known])
-        to_clean = model_update_levels(
-            terms,
-            model,
-            mask,
-            threshold_per_cycle,
-            refinement_threshold_per_cycle,
-            ring_of,
-        )
-    elif record["start_peakres"] > threshold_per_cycle:
-        to_clean = [(None, threshold_per_cycle)]
-    else:
-        to_clean = []
-    code = MODEL_UPDATE_THRESHOLD_PER_CYCLE if max_iter else MODEL_UPDATE_CONTINUE
-    n_left = max_iter
-    steps, results = [], []
-    for pixels, threshold in to_clean if max_iter else ():
-        is_search = pixels is None
-        places, n_iter = mask, n_left
-        if not is_search:
-            places, n_iter = np.zeros_like(mask), (n_left + 1) // 2
-            places.flat[pixels] = True
-        residual[:] = terms
-        orthonormal_to_moments(factor, residual)
-        model[:] = 0.0
-        result = clean(residual, model, places, n_iter, threshold)
-        code = int(result["stop_code"])
-        if code == MODEL_UPDATE_DIVERGENCE:
-            # Once more, up to its best iteration.
-            size = size_of_terms(terms)
-            rms_before = np.sqrt(np.mean(np.square(size[places], dtype=np.float64)))
-            n_best = np.nanargmin([rms_before, *result["iteration_residual_rms"]])
-            residual[:] = terms
-            orthonormal_to_moments(factor, residual)
-            model[:] = 0.0
-            result = clean(residual, model, places, int(n_best), threshold)
-        results.append(result)
-        n_left -= int(result["iterations_performed"])
-        if not is_search:
-            code = MODEL_UPDATE_THRESHOLD_PER_CYCLE
-            if n_left == 0:
-                code = MODEL_UPDATE_MAX_ITER_PER_CYCLE
-        moments_to_orthonormal(factor, residual)
-        terms[:] = residual
-        where = np.flatnonzero((model != 0).any(axis=0))
-        found = model.reshape(len(model), -1)[:, where].astype(np.float64)
-        steps.append((where, np.einsum("qp,qt->pt", found, factor)))
-        if n_left == 0 or (
-            is_search
-            and (code == MODEL_UPDATE_DIVERGENCE or not result["iterations_performed"])
-        ):
-            break
-        _put_components(model, [known, *steps])
-
-    record.update(
-        iter_done=max_iter - n_left,
-        # Every component of Hogbom is a point.
-        n_point_components=max_iter - n_left,
-        n_scale_components=0,
-        peakres=largest_residual(terms, mask),
-        peakres_nomask=largest_residual(terms, None),
-        peakres_taylor_terms=largest_terms(terms, mask),
-        stop_code=StopCode(imaging=IMAGING_CONTINUE, model_update=code),
-        model_update_stop_code=code,
-        stop_description=MODEL_UPDATE_STOP_DESCRIPTIONS[code],
-    )
-    for name in COMPONENT_COUNT_FIELDS:
-        if any(name in result for result in results):
-            record[name] = sum(int(result[name]) for result in results)
-    if record_iteration_history:
-        for name in ITERATION_HISTORY_FIELDS:
-            if name != "iteration_model_flux":
-                record[name] = np.concatenate(
-                    [np.zeros(0), *(result[name] for result in results)]
-                )
-    return record, steps
+    for name in HISTORY_OF_TERMS:
+        if name in results[0]:
+            cube[name] = [[[of_plane[name] for of_plane in results]]]
+    return cube
 
 
-def _put_components(model, components):
-    """Make ``model`` ``[taylor_term, l, m]`` the image of some components, in place: a list
-    of pixels, as indices into the flat plane, with their terms ``[pixel, taylor_term]``."""
-    model[:] = 0.0
-    for pixels, terms in components:
-        model.reshape(len(model), -1)[:, pixels] += terms.T
+def _record_of_plane(terms, mask, results):
+    """What the imaging_dict tells of a Stokes parameter after its model update.
 
-
-def _clean(
-    deconvolver,
-    psf,
-    deconvolve_params,
-    processing_function_threads,
-    residual,
-    model,
-    places,
-    max_iter,
-    threshold,
-    *,
-    kernels: str | dict | None = None,
-):
-    """Clean ``residual`` into ``model``, both ``[taylor_term, l, m]``, in place.
-
-    Returns the results of the deconvolver for this plane, with the history of its
-    iterations. ``kernels`` is that of :func:`update_taylor_sky`.
+    Parameters
+    ----------
+    terms : numpy.ndarray
+        The orthonormal terms of the residual ``[taylor_term, l, m]``.
+    mask : numpy.ndarray
+        ``[l, m]`` bool.
+    results : dict
+        Those of all steps together.
     """
-    params = {**deconvolve_params, "record_iteration_history": True}
-    if DECONVOLVERS[deconvolver].model_basis == "taylor_terms":
-        return DECONVOLVERS[deconvolver].clean_plane(
-            residual,
-            psf,
-            model,
-            places,
-            max_iter,
-            threshold,
-            params,
-            processing_function_threads,
-            all_terms=True,
-            kernels=kernels,
-        )
-    # One Taylor term is a plane of a cube.
-    results = DECONVOLVERS[deconvolver].deconvolve(
-        residual[None, None],
-        psf[None, None],
-        model[None, None],
-        {
-            **params,
-            "max_iter_per_cycle_updated": max_iter,
-            "threshold_per_cycle": threshold,
+    code = int(results["stop_code"])
+    return {
+        "iter_done": int(results["iterations_performed"]),
+        **{
+            name: int(results[name])
+            for name in COMPONENT_COUNT_FIELDS
+            if name in results
         },
-        processing_function_threads,
-        places[None, None, None],
-        kernels=kernels,
-        input_checked=True,
-    )
-    names = (
-        "iterations_performed",
-        "stop_code",
-        *COMPONENT_COUNT_FIELDS,
-        *ITERATION_HISTORY_FIELDS,
-    )
-    return {name: results[name][0][0][0] for name in names if name in results}
+        "peakres": largest_residual(terms, mask),
+        "peakres_nomask": largest_residual(terms, None),
+        "peakres_taylor_terms": largest_terms(terms, mask),
+        "stop_code": StopCode(imaging=IMAGING_CONTINUE, model_update=code),
+        "model_update_stop_code": code,
+        "stop_description": MODEL_UPDATE_STOP_DESCRIPTIONS[code],
+    }

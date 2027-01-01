@@ -7,6 +7,7 @@ import xarray as xr
 
 from astroviper.processing_functions.imaging.normalization import weight_matrix
 from astroviper.processing_functions.imaging.normalization.taylor_normalization import (
+    count_orthonormal_terms,
     count_taylor_terms,
     limit_terms_at_beam_ends,
     make_taylor_normalization,
@@ -479,6 +480,10 @@ def test_a_term_is_left_out_where_its_beam_is_rounding_noise():
     factor, n_terms = taylor_factor(three, l, m)
     np.testing.assert_array_equal(n_terms, expected)
     assert np.bincount(n_terms)[1:].min() > 10
+    axes = {"l": three.l_raster.values, "m": three.m_raster.values}
+    img_xds = xr.Dataset(coords=axes)
+    counted = count_orthonormal_terms(three, img_xds, processing_function_threads=3)
+    np.testing.assert_array_equal(counted.ravel(), n_terms)
     noise = taylor_term_noise(three, l, m)
     for n, fewer in normalizations.items():
         there = n_terms == n

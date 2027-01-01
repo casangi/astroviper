@@ -9,13 +9,17 @@ the rest, and it looks for new sources in small steps:
   the peak. One search from the peak down to this level finds several sources at once, and
   the sidelobes of those that it has cleaned halfway move the peak of the faintest one.
 - More flux at a pixel that has a component does no harm, if the source is a point at the
-  centre of this pixel and no neighbour has a component. So a model update can take away most
-  of what is left of a known source.
+  centre of this pixel. So a model update can take away most of what is left of a known
+  source. If a pixel beside it has a component, too, both are cleaned, and the wrong one loses
+  its flux. When only the larger one was cleaned the other one stayed, and the largest error
+  in 60 crowded images became 1.7 times as large.
 - In extended emission the pixels with a component are places like all others. If they alone
   are cleaned deeper, the sky model gets the flux of the pixels between them.
 - A source between the centres of the pixels needs components at several of them. If they
   alone are cleaned deeper, they get more and more flux of both signs.
 """
+
+import functools
 
 import numpy as np
 
@@ -50,20 +54,20 @@ _LARGEST_OFFSET = 0.4
 
 
 def pixels_to_widths(beam, cell):
-    """The matrix from pixels to widths of the clean beam.
+    """What a step in the image is in widths of the clean beam.
 
     Parameters
     ----------
-    beam, cell
-        As for :func:`make_ring`.
+    beam, cell : array_like, [3] and [2]
+        See :func:`make_ring`.
 
     Returns
     -------
     numpy.ndarray, [2, 2]
-        Its product with a distance along ``l`` and ``m`` in pixels is this distance along
-        the major and the minor axis of the beam, in units of its widths there.
+        Makes a step along the major and the minor axis, in units of these, from one along
+        ``l`` and ``m`` in pixels.
     """
-    major, minor, position_angle = (float(value) for value in beam)
+    major, minor, position_angle = beam
     # The position angle goes from m towards l.
     sine, cosine = np.sin(position_angle), np.cos(position_angle)
     return np.array([[sine, cosine], [cosine, -sine]]) * cell / [[major], [minor]]
@@ -148,8 +152,10 @@ def point_source_pixels(residual, model, mask, threshold, ring):
     residual : numpy.ndarray, [term, l, m]
         One image plane, or the Taylor terms of one. For several terms all products are sums
         over them.
-    model : numpy.ndarray, with the shape of ``residual``
-        The flux of the components in the sky model, in the terms and units of ``residual``.
+    model : numpy.ndarray or tuple
+        The flux of the components in the sky model, in the terms and units of ``residual``:
+        an image with the shape of ``residual``, or the pixels that have one, as ascending
+        indices into the flat plane, and their flux ``[term, n]``.
     mask : numpy.ndarray or None, [l, m]
         Clean mask; ``None`` for the whole plane.
     threshold : float
@@ -165,33 +171,41 @@ def point_source_pixels(residual, model, mask, threshold, ring):
         Indices into the flat plane; none if no such pixel is above ``threshold``. If one is,
         those below it are there, too, because the sidelobes of its flux change them.
     """
-    n_term, n_l, n_m = residual.shape
-    n_row = max(1, SCAN_BLOCK_ELEMENTS // n_m)
     found, is_above = [np.zeros(0, dtype=np.intp)], False
     ring_of = ring if callable(ring) else lambda pixels, sources: ring
-    n_step = len(ring_of(found[0], np.zeros((n_term, 0)))[0])
+    n_step = len(ring_of(found[0], np.zeros((len(residual), 0)))[0])
     n_at_a_time = max(1, SCAN_BLOCK_ELEMENTS // max(1, n_step))
-    for first in range(0, n_l if n_step else 0, n_row):
-        rows = slice(first, first + n_row)
-        has_component = np.logical_or.reduce(model[:, rows])
-        if mask is not None:
-            has_component &= mask[rows] != 0
-        pixels = first * n_m + np.flatnonzero(has_component)
+    for pixels, components in _components(model, mask) if n_step else ():
         for start in range(0, len(pixels), n_at_a_time):
-            here, squared = _point_sources(
-                residual, model, pixels[start : start + n_at_a_time], ring
+            some = slice(start, start + n_at_a_time)
+            here, squared = find_point_sources(
+                residual, components[:, some], pixels[some], ring_of
             )
             is_above |= bool(np.any(squared > threshold**2))
             found.append(here)
     return np.concatenate(found) if is_above else found[0]
 
 
-def _point_sources(residual, model, pixels, ring):
-    """Those of the ``pixels`` where the residual looks like a point source at the centre of
-    the pixel (:func:`point_source_pixels`), and the square of the residual there."""
-    pixels, squared, offset = look_for_point_sources(residual, model, pixels, ring)
-    is_at_centre = np.abs(offset).sum(axis=0) <= _LARGEST_OFFSET
-    return pixels[is_at_centre], squared[is_at_centre]
+def _components(model, mask):
+    """The pixels in the mask that have a component, as indices into the flat plane, and
+    their flux ``[term, n]``; those of an image for some rows at a time."""
+    if isinstance(model, tuple):
+        pixels, components = model
+        has_component = np.logical_or.reduce(components)
+        if mask is not None:
+            has_component &= mask[np.divmod(pixels, mask.shape[1])] != 0
+        yield pixels[has_component], components[:, has_component]
+        return
+    n_term, n_l, n_m = model.shape
+    n_row = max(1, SCAN_BLOCK_ELEMENTS // n_m)
+    for first in range(0, n_l, n_row):
+        rows = slice(first, first + n_row)
+        has_component = np.logical_or.reduce(model[:, rows])
+        if mask is not None:
+            has_component &= mask[rows] != 0
+        pixels = np.flatnonzero(has_component)
+        components = model[:, rows].reshape(n_term, -1)[:, pixels]
+        yield first * n_m + pixels, components
 
 
 def smallest_fall(ring):
@@ -206,14 +220,16 @@ def smallest_fall(ring):
     return _SMALLEST_MEASURE * (1.0 - ring[1])
 
 
-def look_for_point_sources(residual, model, pixels, ring):
+def look_for_point_sources(residual, components, pixels, ring):
     """Where the residual looks like a point source, and where this source lies.
 
     Parameters
     ----------
-    residual, model, ring
+    residual, ring
         As for :func:`point_source_pixels`, which has the measure and the smallest value of
         a point source.
+    components : numpy.ndarray
+        The model at each pixel, shape (term, pixel).
     pixels : numpy.ndarray of int, [n]
         Indices into the flat plane.
 
@@ -225,11 +241,12 @@ def look_for_point_sources(residual, model, pixels, ring):
         The square of the residual there.
     offset : numpy.ndarray, [2, n_found]
         Distance of the source from the centre of the pixel along ``l`` and ``m``, in pixels.
-        Infinite if the component and the residual together have no flux.
+        Infinite at a blank pixel. A component cancelled exactly by its
+        residual has zero offset so the next step can remove it.
     """
     ring_of = ring if callable(ring) else lambda pixels, sources: ring
     n_term, n_l, n_m = residual.shape
-    residual, model = residual.reshape(n_term, -1), model.reshape(n_term, -1)
+    residual = residual.reshape(n_term, -1)
 
     value = residual[:, pixels].astype(float)
     of_sources = ring_of(pixels, value)
@@ -246,8 +263,20 @@ def look_for_point_sources(residual, model, pixels, ring):
     fall = squared - np.einsum("tn,tn->n", value, around)
     is_point = fall >= smallest_fall(of_sources) * squared
 
-    pixels, l, m, squared = (of_all[is_point] for of_all in (pixels, l, m, squared))
-    flux = value[:, is_point] + model[:, pixels]
+    pixels, squared = pixels[is_point], squared[is_point]
+    flux = value[:, is_point] + components[:, is_point]
+    offset = _source_offsets(residual, (n_l, n_m), flux, pixels, ring)
+    # A negative residual can cancel a spurious component exactly.
+    # It then needs cleaning at that pixel, with no position to fit.
+    cancelled = ~flux.any(axis=0) & components[:, is_point].any(axis=0)
+    offset[:, cancelled] = 0
+    return pixels, squared, offset
+
+
+def _source_offsets(residual, shape, flux, pixels, ring):
+    """Offsets of components from their pixels in the two image directions."""
+    n_l, n_m = shape
+    l, m = np.divmod(pixels, n_m)
     difference = np.zeros((2, *flux.shape))
     for axis, (place, size, step) in enumerate(((l, n_l, n_m), (m, n_m, 1))):
         # At the edge of the image nothing tells the slope across it.
@@ -267,7 +296,56 @@ def look_for_point_sources(residual, model, pixels, ring):
     offset = np.divide(
         moment, flux_squared, out=np.full_like(moment, np.inf), where=flux_squared > 0.0
     )
-    return pixels, squared, offset
+    return offset
+
+
+def find_point_sources(residual, components, pixels, ring_of):
+    """Those of some pixels where the residual looks like a point source at the centre of the
+    pixel, by the measure and the distance of :func:`point_source_pixels`.
+
+    Parameters
+    ----------
+    residual : numpy.ndarray, [term, l, m]
+    components : numpy.ndarray, [term, n]
+        The flux in the sky model at each of the pixels.
+    pixels : numpy.ndarray of int, [n]
+        Indices into the flat plane.
+    ring_of : callable
+        The ``ring`` of :func:`point_source_pixels`, as a callable.
+
+    Returns
+    -------
+    pixels : numpy.ndarray of int
+    squared : numpy.ndarray
+        The square of the residual at each of them.
+    """
+    pixels, squared, offset = look_for_point_sources(
+        residual, components, pixels, ring_of
+    )
+    near = np.abs(offset).sum(axis=0) <= _LARGEST_OFFSET
+    return pixels[near], squared[near]
+
+
+def is_at_centre(residual, flux, pixels, ring_of):
+    """Whether sources are at the centre of their pixels, from the slope of the residual.
+
+    Parameters
+    ----------
+    residual : numpy.ndarray, [term, l, m]
+    flux : numpy.ndarray, [term, n]
+        That of each source: its component and the residual at the pixel together.
+    pixels, ring_of
+        See :func:`find_point_sources`.
+
+    Returns
+    -------
+    numpy.ndarray of bool, [n]
+    """
+    n_term, n_l, n_m = residual.shape
+    offset = _source_offsets(
+        residual.reshape(n_term, -1), (n_l, n_m), flux, pixels, ring_of
+    )
+    return np.abs(offset).sum(axis=0) <= _LARGEST_OFFSET
 
 
 def model_update_levels(
@@ -287,8 +365,10 @@ def model_update_levels(
     ----------
     residual : numpy.ndarray, [term, l, m]
         One image plane, or the Taylor terms of one. Read for each step anew.
-    model : numpy.ndarray, with the shape of ``residual``
-        The flux of the components in the sky model. Read for each step anew.
+    model : numpy.ndarray or callable
+        The flux of the components in the sky model, as an image with the shape of
+        ``residual`` that is read for each step anew, or a function without arguments that
+        gives the pixels and the flux of :func:`point_source_pixels` for each step.
     mask : numpy.ndarray or None, [l, m]
         Clean mask; ``None`` for the whole plane.
     threshold_per_cycle : float
@@ -312,7 +392,11 @@ def model_update_levels(
     level = np.inf
     while True:
         pixels = point_source_pixels(
-            residual, model, mask, refinement_threshold_per_cycle, ring
+            residual,
+            model() if callable(model) else model,
+            mask,
+            refinement_threshold_per_cycle,
+            ring,
         )
         if len(pixels):
             yield pixels, refinement_threshold_per_cycle
@@ -359,10 +443,9 @@ def model_update_in_levels(
     max_iter_per_cycle_updated,
     threshold_per_cycle,
     refinement_threshold_per_cycle,
-    beams,
-    cell,
+    ring_of_plane,
 ):
-    """Run one model update of an image cube in the steps of :func:`model_update_levels`.
+    """Run one model update in the steps of :func:`model_update_levels`.
 
     All planes take their steps together, so a deconvolver can clean several at the same
     time. A plane ends when it has no step left, when its iterations are spent, or when a
@@ -378,11 +461,14 @@ def model_update_in_levels(
         ``clean(mask_cube, max_iter_per_cycle_updated, threshold_per_cycle)`` runs the
         deconvolver once for all planes, in place, and returns its results. A plane with 0
         iterations stays as it is.
-    residual_cube : numpy.ndarray, [time, frequency, polarization, l, m]
-        Changed in place by ``clean``.
-    model_cube : numpy.ndarray, with the shape of ``residual_cube``
-        Changed in place by ``clean``.
-    mask_cube : numpy.ndarray or None, with the shape of ``residual_cube``
+    residual_cube : numpy.ndarray, [time, frequency, polarization, term, l, m]
+        Image planes, each with one term, or the Taylor terms of a continuum image. Changed
+        in place by ``clean``.
+    model_cube : numpy.ndarray or callable
+        The sky model, changed by ``clean``: with the shape of ``residual_cube``, or a
+        function ``(time, frequency, polarization)`` that gives the components of a plane as
+        :func:`point_source_pixels` takes them.
+    mask_cube : numpy.ndarray or None, [time, frequency, polarization, l, m]
         Clean mask; ``None`` for none.
     max_iter_per_cycle_updated : numpy.ndarray of int, [time, frequency, polarization]
         Iterations of each plane, for all of its steps together.
@@ -390,10 +476,9 @@ def model_update_in_levels(
         Level down to which each plane looks for new sources.
     refinement_threshold_per_cycle : numpy.ndarray, [time, frequency, polarization]
         Level of the point sources that are known.
-    beams : numpy.ndarray, [time, frequency, polarization or 1, 3]
-        ``[major, minor, pa]`` of the clean beam of each plane, in radians.
-    cell : array_like, [2]
-        Step of ``l`` and ``m`` from one pixel to the next in radians, with its sign.
+    ring_of_plane : callable
+        ``ring_of_plane(time, frequency, polarization)`` gives the ``ring`` that
+        :func:`point_source_pixels` takes.
 
     Returns
     -------
@@ -409,20 +494,20 @@ def model_update_in_levels(
     n_left = np.array(max_iter_per_cycle_updated)
     steps = {}
     for plane in np.ndindex(planes):
-        time, channel, polarization = plane
         if n_left[plane] <= 0:
             steps[plane] = iter(())
             continue
-        ring = make_ring(beams[time, channel, polarization % beams.shape[2]], cell)
         steps[plane] = model_update_levels(
-            residual_cube[plane][None],
-            model_cube[plane][None],
+            residual_cube[plane],
+            functools.partial(model_cube, *plane)
+            if callable(model_cube)
+            else model_cube[plane],
             None if mask_cube is None else mask_cube[plane],
             float(threshold_per_cycle[plane]),
             float(refinement_threshold_per_cycle[plane]),
-            ring,
+            ring_of_plane(*plane),
         )
-    places = np.zeros(residual_cube.shape, dtype=bool)
+    places = np.zeros((*planes, *residual_cube.shape[-2:]), dtype=bool)
     total = {}
     while steps:
         n_iter = np.zeros_like(n_left)
@@ -487,7 +572,7 @@ def _add_results(total, results, was_cleaned):
         total["stop_code"][was_cleaned] = results["stop_code"][was_cleaned]
         for name in ("iterations_performed", *COMPONENT_COUNT_FIELDS):
             if name in results:
-                total[name] += np.asarray(results[name])
+                total[name] = total.get(name, 0) + np.asarray(results[name])
         for name in ITERATION_HISTORY_FIELDS:
             if name in results:
                 for time, channel, polarization in np.argwhere(was_cleaned):

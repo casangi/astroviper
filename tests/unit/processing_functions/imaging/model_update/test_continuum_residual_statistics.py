@@ -10,9 +10,11 @@ from astroviper.processing_functions.imaging.model_update.continuum_residual_sta
 from astroviper.processing_functions.imaging.utils.imaging_dict import Key
 
 
-def test_the_size_of_all_terms():
+@pytest.mark.parametrize("with_regions", [False, True])
+def test_the_size_of_all_terms(with_regions):
     """The peaks are those of the root of the sum of the squares, inside the mask and in the
-    whole plane. The largest value of each term can be at another place."""
+    whole plane. The largest value of each term can be at another place. The sidelobe is that
+    of the regions, if the image has some."""
     rng = np.random.default_rng(1)
     residual = rng.uniform(-0.1, 0.1, (1, 3, 2, 8, 9)).astype(np.float32)
     residual[0, :, 0, 2, 3] = [3.0, -4.0, 12.0]
@@ -33,6 +35,9 @@ def test_the_size_of_all_terms():
         },
         attrs={"data_groups": {"residual": group}},
     )
+    if with_regions:
+        group["max_sidelobe_all_regions"] = "SIDELOBE_OF_REGIONS"
+        img_xds["SIDELOBE_OF_REGIONS"] = 2.0 * img_xds.SIDELOBE
     before = img_xds.copy(deep=True)
     statistics = build_continuum_residual_imaging_dict(
         img_xds, "residual", {"gain": 0.1}, all_terms=True
@@ -49,7 +54,7 @@ def test_the_size_of_all_terms():
     assert fields["peakres"] == [
         pytest.approx(size[1].max(where=mask[0, 1], initial=0))
     ]
-    assert fields["max_psf_sidelobe"] == 0.2
+    assert fields["max_psf_sidelobe"] == (0.4 if with_regions else 0.2)
     xr.testing.assert_identical(img_xds, before)
 
 

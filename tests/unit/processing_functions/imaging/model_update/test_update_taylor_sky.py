@@ -134,6 +134,22 @@ def image(n_terms=3, psf=None, sources=SOURCES, dtype=np.float64, cell=CELL):
     return img_xds, normalization, factor
 
 
+def in_regions(psf, factor):
+    """The arguments of a model update for six regions that all have the functions of the
+    image."""
+    n_l, n_m = SHAPE[0] // 3, SHAPE[1] // 2
+    squares = [
+        (i, i + n_l, j, j + n_m) for i, j in np.ndindex(SHAPE) if i % n_l + j % n_m == 0
+    ]
+    regions_xds = xr.Dataset(
+        {
+            "SQUARE_PIXELS": (("square", "l_m_limit"), squares),
+            "REGION_OF_SQUARE": (("frequency", "square"), [range(len(squares))]),
+        }
+    )
+    return {"regions_xds": regions_xds, "read_region": lambda region: (psf, factor)}
+
+
 def limits(threshold, refinement_threshold=None, max_iter=100000, **params):
     """The parameters of a model update, the same limits for all Stokes parameters."""
     planes = np.ones((1, 1, 4))
@@ -156,15 +172,30 @@ def largest(terms, polarization, where=Ellipsis):
 
 @pytest.mark.parametrize("dtype, rounding", [(np.float64, 1e-12), (np.float32, 1e-6)])
 @pytest.mark.parametrize(
-    "deconvolver, n_terms", [("mtmfs", 3), ("mtmfs", 1), ("hogbom", 1)]
+    "deconvolver, n_terms, with_regions",
+    [
+        ("mtmfs", 3, False),
+        ("mtmfs", 3, True),
+        ("mtmfs", 1, False),
+        ("hogbom", 1, False),
+        ("hogbom", 1, True),
+    ],
 )
-def test_components_of_a_model_update(deconvolver, n_terms, dtype, rounding):
+def test_components_of_a_model_update(
+    deconvolver, n_terms, with_regions, dtype, rounding
+):
     """What the clean takes out of the residual is the response to what it adds to the model.
-    With one set of point spread functions it finds the components, wherever they are."""
+    With one set of point spread functions it finds the components, wherever they are, in the
+    whole image and in regions."""
     img_xds, normalization, factor = image(n_terms, dtype=dtype)
     before = img_xds.SKY_RESIDUAL_ORTHONORMAL.values[0].copy()
+    level, regions = 1e-5, {}
+    if with_regions:
+        # At the edge of a window the lobe of a source beside it is cut. That needs components
+        # that only a higher level avoids.
+        level, regions = 0.004, in_regions(functions(2 * n_terms - 1), factor)
     sky_xds, imaging_dict, timing = update_taylor_sky(
-        img_xds, None, normalization, deconvolver, limits(1e-5)
+        img_xds, None, normalization, deconvolver, limits(level), **regions
     )
     after = img_xds.SKY_RESIDUAL_ORTHONORMAL.values[0]
     assert after.dtype == dtype
@@ -187,7 +218,7 @@ def test_components_of_a_model_update(deconvolver, n_terms, dtype, rounding):
         )
     components = {pixel: np.array(terms)[:, :n_terms] for pixel, terms in SOURCES}
     expected = np.einsum("poq,qt->pto", [components[pixel] for pixel in where], factor)
-    np.testing.assert_allclose(step[:, :, [I, Q]], expected, atol=3e-5)
+    np.testing.assert_allclose(step[:, :, [I, Q]], expected, atol=3 * level)
     assert not step[:, :, [U, V]].any()
 
     # The sky has the terms that belong to the weights and the beam at each place.
@@ -218,6 +249,8 @@ def test_components_of_a_model_update(deconvolver, n_terms, dtype, rounding):
         record["model_flux_negative"][0], np.minimum(flux, 0).sum(axis=0)
     )
     assert not np.any(record["start_model_flux"][0])
+    assert record["n_point_components"] == record["iter_done"]
+    assert ("n_diverged_windows" in record) == with_regions
     assert imaging_dict[Key(0, V, 0)]["n_component_pixels"] == [0]
 
 
@@ -264,6 +297,83 @@ def test_two_levels_and_the_model_of_before():
         record["start_model_flux"][0], first_xds.SKY.values[:, :, I].sum(axis=0)
     )
     assert record["n_component_pixels"] == [3]
+
+
+@pytest.mark.parametrize("with_regions", [False, True])
+def test_components_beside_a_source_go_to_its_pixel(with_regions):
+    """The sky model has three quarters of a source at two pixels beside it, in other regions.
+    In I all of the flux goes to the right pixel, which then is a known source, and the
+    residual changes by the response to it. No search follows. Q has no iterations left, and
+    nothing changes. Nor does anything with one level."""
+    source, beside = (15, 19), {(16, 20): 0.4, (15, 20): 0.35}
+    of_source = np.array([[1.0, -0.2, 0.05], [0.0, 0.06, -0.03]])
+    sources = [(source, of_source)]
+    sources += [(pixel, -part * of_source) for pixel, part in beside.items()]
+    img_xds, normalization, factor = image(sources=sources)
+    before = img_xds.SKY_RESIDUAL_ORTHONORMAL.values[0].copy()
+    # The components in the terms of the sky at their pixels.
+    l_index, m_index = np.transpose(list(beside))
+    at_pixels, _ = taylor_factor(
+        normalization, img_xds.l.values[l_index], img_xds.m.values[m_index]
+    )
+    sky = np.zeros((2, 3, 4))
+    for number, part in enumerate(beside.values()):
+        terms = part * of_source @ factor
+        sky[number][:, [I, Q]] = np.linalg.solve(at_pixels[number].T, terms.T)
+    sky /= np.linspace(0.0, 1.0, SHAPE[0])[l_index, None, None]
+    order = np.argsort(l_index)
+    old_xds = make_sky_xds(img_xds, l_index[order], m_index[order], sky[order])
+    regions = in_regions(functions(5), factor) if with_regions else {}
+    params = limits(9.0, 1e-4)
+    params["max_iter_per_cycle_updated"][0, 0, Q] = 0
+    sky_xds, imaging_dict, _ = update_taylor_sky(
+        img_xds, old_xds, normalization, "mtmfs", params, **regions
+    )
+    where = list(zip(sky_xds.L_INDEX.values, sky_xds.M_INDEX.values, strict=True))
+    assert where == sorted([source, *beside])
+    is_source = np.array([pixel == source for pixel in where])
+    assert not sky_xds.SKY.values[~is_source, :, I].any()
+    np.testing.assert_array_equal(
+        sky_xds.SKY.values[~is_source][:, :, Q], old_xds.SKY.values[:, :, Q]
+    )
+    assert not sky_xds.SKY.values[is_source, :, Q].any()
+    step = sky_xds.ORTHONORMAL_STEP.values
+    np.testing.assert_allclose(
+        step[is_source, :, I], of_source[None, I] @ factor, atol=3e-4
+    )
+    model = np.zeros((3, *SHAPE))
+    for pixel, terms in zip(where, step[:, :, I], strict=True):
+        model[(slice(None), *pixel)] = np.linalg.solve(factor.T, terms)
+    response = np.linalg.solve(factor, convolve(functions(5), model).reshape(3, -1))
+    after = img_xds.SKY_RESIDUAL_ORTHONORMAL.values[0]
+    np.testing.assert_allclose(
+        after[:, I] + response.reshape(3, *SHAPE), before[:, I], atol=1e-12
+    )
+    np.testing.assert_array_equal(after[:, Q], before[:, Q])
+    # Those that moved are no iterations.
+    for pol, n_pixel, n_moved in ((I, 1, 3), (Q, 2, 0)):
+        record = imaging_dict[Key(0, pol, 0)]
+        assert record["n_component_pixels"] == [n_pixel]
+        assert record["n_point_components"] == [record["iter_done"][0] + n_moved]
+
+    img_xds.SKY_RESIDUAL_ORTHONORMAL.values[0] = before
+    same_xds, _, _ = update_taylor_sky(
+        img_xds, old_xds, normalization, "mtmfs", limits(9.0), **regions
+    )
+    np.testing.assert_array_equal(same_xds.SKY, old_xds.SKY)
+
+
+def test_an_empty_pixel_leaves_the_sky_model():
+    """A component that a model update has moved leaves one. The other pixel has flux in Q."""
+    img_xds, normalization, _ = image()
+    sky = np.zeros((2, 3, 4))
+    sky[1, 2, Q] = 0.1
+    old_xds = make_sky_xds(img_xds, np.array([5, 14]), np.array([7, 11]), sky)
+    sky_xds, _, _ = update_taylor_sky(
+        img_xds, old_xds, normalization, "mtmfs", limits(9.0)
+    )
+    np.testing.assert_array_equal(sky_xds.SKY, sky[1:])
+    assert (sky_xds.L_INDEX.item(), sky_xds.M_INDEX.item()) == (14, 11)
 
 
 def test_extended_emission_has_one_level():
@@ -420,7 +530,8 @@ def test_one_term_takes_the_steps_of_an_image_cube(monkeypatch):
     steps, hogbom_clean = [], deconvolve.hogbom_clean
 
     def note_the_steps(**call):
-        """An image cube cleans its four planes together, a continuum image one by one."""
+        """An image cube hands over its four planes together, a continuum image one after
+        the other in each step."""
         results = hogbom_clean(**call)
         n_iter = results["iterations_performed"]
         max_iter, level = (
@@ -435,8 +546,9 @@ def test_one_term_takes_the_steps_of_an_image_cube(monkeypatch):
 
     monkeypatch.setattr(deconvolve, "hogbom_clean", note_the_steps)
     expected = deconvolve.deconvolve(cube_xds, "hogbom", params)
-    of_cube = sorted(steps, key=lambda step: step[0])
-    assert [polarization for polarization, _ in of_cube] == 5 * [I] + 3 * [U] + [V]
+    of_cube = steps.copy()
+    planes = sorted(polarization for polarization, _ in of_cube)
+    assert planes == 5 * [I] + 3 * [U] + [V]
     steps.clear()
     _, found, _ = update_taylor_sky(img_xds, known_xds, normalization, "hogbom", params)
     assert [step for _, step in steps] == [step for _, step in of_cube]
@@ -499,10 +611,11 @@ def test_nothing_to_clean():
     np.testing.assert_array_equal(record["model_flux"][0], np.zeros(3))
 
 
+@pytest.mark.parametrize("with_regions", [False, True])
 @pytest.mark.parametrize("n_sources", [1, 0])
-def test_a_clean_that_diverges(monkeypatch, n_sources):
+def test_a_clean_that_diverges(monkeypatch, n_sources, with_regions):
     """The model keeps the components up to the smallest residual, and a warning names the
-    plane."""
+    plane. In regions it diverges in those with a part of the noise."""
     messages = []
     monkeypatch.setattr(logger, "warning", messages.append)
     img_xds, normalization, factor = image(
@@ -513,12 +626,18 @@ def test_a_clean_that_diverges(monkeypatch, n_sources):
     rng = np.random.default_rng(4)
     noise = rng.uniform(0.1, 0.12, SHAPE) * (-1.0) ** np.indices(SHAPE).sum(axis=0)
     residual[0, I, row:] = noise[row:]
+    regions = in_regions(functions_of_a_cross(), factor) if with_regions else {}
     sky_xds, imaging_dict, _ = update_taylor_sky(
-        img_xds, None, normalization, "mtmfs", limits(0.01, 0.001)
+        img_xds, None, normalization, "mtmfs", limits(0.01, 0.001), **regions
     )
     assert imaging_dict[Key(0, I, 0)]["model_update_stop_code"] == [4]
     assert imaging_dict[Key(0, U, 0)]["model_update_stop_code"] == [2]
-    assert len(messages) == 1 and "diverged in Stokes I." in messages[0]
+    in_windows = ""
+    if with_regions:
+        (n_windows,) = imaging_dict[Key(0, I, 0)]["n_diverged_windows"]
+        assert n_windows >= 4
+        in_windows = f" ({n_windows} windows)"
+    assert len(messages) == 1 and f"diverged in Stokes I{in_windows}." in messages[0]
     np.testing.assert_allclose(residual[0, I, row:], noise[row:], atol=1e-12)
     pixels = np.transpose([sky_xds.L_INDEX, sky_xds.M_INDEX]).tolist()
     assert pixels == [list(pixel) for pixel, _ in SOURCES[:n_sources]]

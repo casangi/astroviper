@@ -88,9 +88,11 @@ def model_update_cube_single_field(
         threads that are left go to the FFTs of these planes. With ``asp=gpu`` in
         ``kernels`` it is also the largest number of planes on the device.
         ``hogbom`` has no such arrays, and fewer planes at once only take longer.
-        ``hogbom_many_threads`` cleans all planes together, and ``mtmfs`` and a
-        mosaic with the PSFs of its regions (``psf_region_size``) one after the
-        other; they do not use it.
+        ``hogbom_many_threads`` cleans all planes together, and a mosaic with the
+        PSFs of its regions (``psf_region_size``) one after the other; they do not
+        use it. In a continuum image with regions these are the Stokes planes that
+        are cleaned at the same time in one region; without regions ``mtmfs`` cleans
+        them one after the other.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -337,9 +339,11 @@ def model_update_continuum_single_field(
         threads that are left go to the FFTs of these planes. With ``asp=gpu`` in
         ``kernels`` it is also the largest number of planes on the device.
         ``hogbom`` has no such arrays, and fewer planes at once only take longer.
-        ``hogbom_many_threads`` cleans all planes together, and ``mtmfs`` and a
-        mosaic with the PSFs of its regions (``psf_region_size``) one after the
-        other; they do not use it.
+        ``hogbom_many_threads`` cleans all planes together, and a mosaic with the
+        PSFs of its regions (``psf_region_size``) one after the other; they do not
+        use it. In a continuum image with regions these are the Stokes planes that
+        are cleaned at the same time in one region; without regions ``mtmfs`` cleans
+        them one after the other.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates

@@ -292,6 +292,8 @@ def subtract_convolution(
             transform, overwrite_x=True, fft_backend=fft_backend, **options
         )
         image[here] -= response[part]
+        # Not beside the arrays of the next plane.
+        del transform, response
 
 
 def part_in_image(first, shape, image_shape):

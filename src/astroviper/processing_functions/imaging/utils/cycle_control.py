@@ -1367,14 +1367,17 @@ def _was_cleaned(cycle_control_state, fields, has_changed):
     ``polarization_threshold_fraction`` of 0 every iteration counts. With
     a fraction above 0 a plane is often at or below its ``threshold_per_cycle``
     when a model update starts, and Asp reports one iteration, without a
-    component, for such a plane; then only subtracted components count.
+    component, for such a plane.
     """
     if int(_latest(fields, "n_fitted_point_sources", 0)) > 0:
         return True
     if not has_changed:
         return False
-    if cycle_control_state["polarization_threshold_fraction"] == 0:
-        return int(_latest(fields, "iter_done", 0)) > 0
+    if (
+        cycle_control_state["polarization_threshold_fraction"] == 0
+        and int(_latest(fields, "iter_done", 0)) > 0
+    ):
+        return True
     return any(
         int(_latest(fields, field, 0)) > 0
         for field in (
@@ -2247,7 +2250,8 @@ def record_model_update(
     (``refinement_fraction``). If the peak of the plane got smaller all the same,
     from ``start_peakres`` to ``peakres``, its run of diverged model updates ends.
 
-    A model update without an iteration makes no progress in a plane. With a
+    A model update without an iteration makes no progress in a plane, unless it
+    moved components of the sky model to other pixels. With a
     ``polarization_threshold_fraction`` above 0 this is a model update that
     subtracted no component from the plane: the one iteration Asp reports for a
     plane that starts below its ``threshold_per_cycle`` does not count. Nor does

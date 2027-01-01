@@ -266,6 +266,36 @@ def test_every_call_of_a_kernel_gets_the_limit_of_the_planes(
     assert len(limits) >= 2 and set(limits) == {3}
 
 
+@pytest.mark.parametrize("deconvolver", ["hogbom", "asp"])
+def test_the_planes_at_once_do_not_change_a_cube(deconvolver):
+    """The same bits for four planes in four regions, with one or with four at once."""
+    img_xds, psf = _image()
+    squares = [(i, i + 12, j, j + 15) for i in (0, 12) for j in (0, 15)]
+    psfs = [psf, psf**2, psf**3, psf]
+    of_two = img_xds.SKY_RESIDUAL.values
+    found = []
+    for n_planes_at_once in (1, 4):
+        residual = np.concatenate([of_two, -0.7 * of_two], axis=2)
+        model = np.zeros_like(residual)
+        planes = residual.shape[:3]
+        results = model_update_by_regions(
+            deconvolver,
+            _region_psfs(psfs, squares),
+            residual,
+            model,
+            np.ones(residual.shape, bool),
+            np.full(planes, 300),
+            np.full(planes, 0.1),
+            {"gain": 0.2},
+            4,
+            n_planes_at_once=n_planes_at_once,
+        )
+        assert (model != 0).any(axis=(3, 4)).all()
+        found.append({**results, "residual": residual, "model": model})
+    for name, values in found[0].items():
+        assert np.array_equal(values, found[1][name]), name
+
+
 @pytest.mark.parametrize(
     "with_regions, keep_residual, positive_only",
     [
@@ -462,13 +492,13 @@ def test_the_regions_that_a_psf_reaches_are_searched_again(
     monkeypatch.setattr(
         by_regions, "_SMALLEST_N_PIXEL_FOR_THREADS", n_pixel_for_threads
     )
-    threads, plane_abs_max = [], by_regions.plane_abs_max
+    threads, largest_residual = [], by_regions.largest_residual
 
     def search(*of_square):
         threads.append(threading.get_ident())
-        return plane_abs_max(*of_square)
+        return largest_residual(*of_square)
 
-    monkeypatch.setattr(by_regions, "plane_abs_max", search)
+    monkeypatch.setattr(by_regions, "largest_residual", search)
     squares = [(i, i + 4, j, j + 4) for i in range(0, 20, 4) for j in range(0, 24, 4)]
     psf = np.zeros((11, 11))
     psf[5, 5], psf[0, 5], psf[5, 10] = 1.0, -0.2, -0.2

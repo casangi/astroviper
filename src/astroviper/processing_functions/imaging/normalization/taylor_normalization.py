@@ -781,6 +781,46 @@ def taylor_term_noise(taylor_normalization_xds, l, m):  # noqa: E741
     )
 
 
+def count_orthonormal_terms(
+    taylor_normalization_xds, img_xds, processing_function_threads=1
+):
+    """How many orthonormal terms the residual has at each pixel.
+
+    The others are left out there (see the module docstring). They are 0 in the residual, so a
+    clean does not find them.
+
+    Parameters
+    ----------
+    taylor_normalization_xds : xarray.Dataset
+        From :func:`make_taylor_normalization`.
+    img_xds : xarray.Dataset
+        The image, inside the raster. Only its axes ``l`` and ``m`` count.
+    processing_function_threads : int, optional
+        Number of threads, each of which makes another block of rows. A count
+        below 1 runs one thread.
+
+    Returns
+    -------
+    numpy.ndarray, [n_l, n_m] uint8
+        ``n_terms`` of :func:`taylor_factor`.
+    """
+    n_terms = np.empty((img_xds.sizes["l"], img_xds.sizes["m"]), dtype=np.uint8)
+    values = _at_rows(
+        taylor_normalization_xds,
+        ("TAYLOR_MOMENTS", "PRIMARY_BEAM"),
+        img_xds.l.values,
+        img_xds.m.values,
+    )
+
+    def count(rows):
+        _, n_terms[rows] = _factor_at(
+            taylor_normalization_xds, functools.partial(values, rows)
+        )
+
+    for_row_blocks(count, n_terms.shape, processing_function_threads)
+    return n_terms
+
+
 def count_taylor_terms(
     taylor_normalization_xds,
     img_xds,

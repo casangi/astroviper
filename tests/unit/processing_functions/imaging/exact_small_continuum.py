@@ -19,6 +19,17 @@ from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 from astroviper.processing_functions.imaging.imaging_conclude.restore_taylor_sky import (
     restore_taylor_sky,
 )
+from astroviper.processing_functions.imaging.imaging_setup.fit_point_spread_function_continuum import (
+    point_spread_function_gaussian_fit_continuum,
+)
+from astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions import (
+    make_regions,
+)
+from astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions import (
+    install_taylor_regions,
+    largest_side_lobe_of_terms,
+    make_taylor_region_functions,
+)
 from astroviper.processing_functions.imaging.model_update_continuum_wide_field import (
     model_update_continuum_wide_field,
 )
@@ -187,19 +198,21 @@ def prepare(
     single_precision_image=False,
     primary_beam_limit=0.05,
     gridder="direct_fourier_transform",
+    psf_region_size=None,
     **options,
 ):
     """The setup of all image channels, and the products of the whole band.
 
     Returns the image with its products that do not change, and what
-    :func:`update_residual` takes.
+    :func:`update_residual` takes. With ``psf_region_size`` each region of the image has its
+    own point spread functions.
     """
     if beam_models is None:
         beam_models = [
             field.beam_dataset(model, basis, np.inf) for model in field.BEAM_MODELS
         ]
     tasks = np.array_split(np.arange(len(params["frequency_coords"])), n_tasks)
-    sums, channels = [], []
+    sums, channels, region_weights = [], [], {}
     for task in tasks:
         sums_xds = None
         for image_channel in task:
@@ -212,7 +225,10 @@ def prepare(
                 beam_models,
                 beam_params,
                 taylor_setup_sums_xds=sums_xds,
-                cycle_control_params={"primary_beam_limit": primary_beam_limit},
+                cycle_control_params={
+                    "primary_beam_limit": primary_beam_limit,
+                    "psf_region_size": psf_region_size,
+                },
                 processing_set_data_group_name="base",
                 single_precision_image=single_precision_image,
                 gridder=gridder,
@@ -220,6 +236,8 @@ def prepare(
             )
             sums_xds = products["taylor_setup_sums_xds"]
             channels.append((ps_xdt, products["antenna_responses"]))
+            for name, of_data in (products["region_weights"] or {}).items():
+                region_weights[image_channel, name] = of_data
         sums.append(sums_xds)
     img_xds = add_up(sums, IMAGER.additive_variables(gridder, True, False, {}))
     taylor_normalization_xds = make_taylor_normalization(img_xds)
@@ -231,6 +249,14 @@ def prepare(
         "gridder": gridder,
     }
     IMAGER.combine(img_xds, config, {}, initialize_static_products=True)
+    if psf_region_size is not None:
+        config["setup_products"] |= make_functions_of_regions(
+            img_xds,
+            taylor_normalization_xds,
+            region_weights,
+            psf_region_size,
+            primary_beam_limit,
+        )
     return img_xds, {
         "config": config,
         "channels": channels,
@@ -242,6 +268,36 @@ def prepare(
             **options,
         },
     }
+
+
+def make_functions_of_regions(
+    img_xds,
+    taylor_normalization_xds,
+    region_weights,
+    psf_region_size,
+    primary_beam_limit,
+):
+    """The regions of an image and their functions, as a model update takes them. Also fits
+    the clean beam."""
+    point_spread_function_gaussian_fit_continuum(img_xds)
+    regions_xds = make_regions(
+        img_xds, psf_region_size, primary_beam_limit, taylor_normalization_xds
+    )
+    functions = [
+        make_taylor_region_functions(
+            region_weights, regions_xds, region, taylor_normalization_xds, img_xds
+        )
+        for region in range(regions_xds.sizes["region"])
+    ]
+    cell = [np.diff(img_xds[axis].values[:2]).item() for axis in ("l", "m")]
+    install_taylor_regions(
+        img_xds,
+        regions_xds,
+        psf_region_size,
+        [len(factor) for _, factor in functions],
+        [largest_side_lobe_of_terms(*of_region, cell) for of_region in functions],
+    )
+    return {"regions_xds": regions_xds, "read_region": functions.__getitem__}
 
 
 def add_up(sums, names):

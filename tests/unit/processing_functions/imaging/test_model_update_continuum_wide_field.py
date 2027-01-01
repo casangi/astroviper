@@ -12,6 +12,9 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging import imager_continuum_mvc_wide_field
+from astroviper.processing_functions.imaging.imaging_setup import (
+    make_region_point_spread_functions,
+)
 from astroviper.processing_functions.imaging.imaging_setup.fit_point_spread_function_continuum import (
     point_spread_function_gaussian_fit_continuum,
 )
@@ -44,28 +47,34 @@ SOURCES = (
 N_TERMS = 3
 
 
-@pytest.fixture(scope="module")
-def observed():
+def observe_and_prepare(sources, n_terms=N_TERMS, psf_region_size=None, n_time=6):
     """The image of the sources after the setup and the fit of the beam."""
     ms_xdt = continuum.observe(
         continuum.WIDE_BAND,
-        SOURCES,
+        sources,
         models=continuum.SCALING_BEAM_MODELS,
-        n_time=6,
+        n_time=n_time,
         **continuum.WIDE_FIELD,
     )
     img_xds, prepared = continuum.prepare(
         [ms_xdt],
         continuum.image_params(
-            N_TERMS, np.array(continuum.WIDE_BAND), **continuum.WIDE_FIELD
+            n_terms, np.array(continuum.WIDE_BAND), **continuum.WIDE_FIELD
         ),
         beam_models=[
             field.beam_dataset(model, "circular", np.inf)
             for model in continuum.SCALING_BEAM_MODELS
         ],
+        psf_region_size=psf_region_size,
     )
-    point_spread_function_gaussian_fit_continuum(img_xds)
+    if psf_region_size is None:
+        point_spread_function_gaussian_fit_continuum(img_xds)
     return img_xds, prepared
+
+
+@pytest.fixture(scope="module")
+def observed():
+    return observe_and_prepare(SOURCES)
 
 
 @pytest.fixture
@@ -74,11 +83,11 @@ def prepared(observed):
     return img_xds.copy(deep=True), prepared
 
 
-def boxes():
+def boxes(sources=SOURCES):
     """7 x 7 pixels about each source."""
     mask = np.zeros(continuum.WIDE_FIELD["image_size"], dtype=bool)
-    for (i_l, i_m), _ in SOURCES:
-        mask[i_l - 3 : i_l + 4, i_m - 3 : i_m + 4] = True
+    for (i_l, i_m), _ in sources:
+        mask[max(i_l - 3, 0) : i_l + 4, max(i_m - 3, 0) : i_m + 4] = True
     return mask
 
 
@@ -86,9 +95,9 @@ def test_five_sources(prepared):
     """In twelve model updates the residual of all terms and Stokes parameters falls below
     1e-6 of the brightest source, with one component pixel for each source.
 
-    In nine other skies of five sources the residual ended at 2e-9 to 7e-8. This depends on
+    In nine other skies of five sources the residual ended at 5e-9 to 1e-7. This depends on
     the places of the sources, because the model update has the point spread functions of the
-    centre only: with 20 sources it ended at 3e-6 to 4e-5."""
+    centre only: with 20 sources it ended at 1e-6 to 8e-6."""
     img_xds, prepared = prepared
     sky_xds, result = continuum.clean(img_xds, prepared, clean_mask=boxes())
     assert result["stopdesc"] == "Reached max_cycles"
@@ -127,6 +136,85 @@ def test_five_sources(prepared):
     np.testing.assert_allclose(
         first_level, first_level[0] * np.array([1, 0.5, 0.5, 0.5])
     )
+
+
+def ten_sources(can_have_a_source, n_terms, apart, seed):
+    """10 sources of 0.02 to 1 Jy, two clean beams apart in pixels. I is a power law, and Q,
+    U and V are at most 5 per cent of it."""
+    rng = np.random.default_rng(seed)
+    places, pixels = np.argwhere(can_have_a_source), []
+    while len(pixels) < 10:
+        pixel = places[rng.integers(len(places))]
+        if all(np.hypot(*(pixel - other)) >= apart for other in pixels):
+            pixels.append(pixel)
+    flux = 0.02 * 50 ** rng.uniform(0.0, 1.0, 10)
+    flux[0] = 1.0
+    sources = []
+    for pixel, of_source in zip(pixels, flux, strict=True):
+        alpha = rng.uniform(-1.0, 0.5)
+        of_i = np.array([1.0, alpha, alpha * (alpha - 1.0) / 2.0])[:n_terms]
+        others = 0.05 * rng.uniform(-1.0, 1.0, (3, n_terms))
+        sources.append(
+            (tuple(pixel.tolist()), of_source * np.column_stack([of_i, *others]))
+        )
+    return sources
+
+
+@pytest.mark.parametrize(
+    "case, n_terms, with_boxes, n_updates",
+    [
+        ("whole functions", 3, True, 12),
+        ("windows", 2, False, 13),
+        ("fine pixels", 2, True, 12),
+    ],
+)
+def test_ten_sources_in_regions(
+    observed, monkeypatch, case, n_terms, with_boxes, n_updates
+):
+    """With point spread functions of their own in each region, the residual of many sources
+    falls below 1e-6, too, and each source has one component pixel. With those of the centre
+    the first of these skies ends at 2e-6.
+
+    A larger image has the functions in windows. With fine pixels the clean beam is 8 x 6
+    pixels wide, and the side lobes of two integrations move the peaks of the sources to the
+    pixels beside them. If the components stay there the residual ends at 6e-4, with 106 pixels.
+    """
+    # All pixels of the smaller field with fine pixels are above this part of the primary beam.
+    can_have_a_source = observed[0].PRIMARY_BEAM.values[0, 0, 0] >= 0.055
+    apart, seed, n_time = 6.8, 1, 4
+    if case == "windows":
+        monkeypatch.setattr(
+            make_region_point_spread_functions, "_WHOLE_FUNCTIONS_BYTES", 0
+        )
+    elif case == "fine pixels":
+        monkeypatch.setitem(continuum.WIDE_FIELD, "cell", 0.2 * field.ARCMIN)
+        can_have_a_source[:], apart, seed, n_time = True, 13.5, 8, 2
+    sources = ten_sources(can_have_a_source, n_terms, apart, seed)
+    # Half of the width of the beams at the highest frequency: 8 x 7 squares, or 4 x 4.
+    img_xds, prepared = observe_and_prepare(
+        sources, n_terms, 5.3 * field.ARCMIN, n_time=n_time
+    )
+    primary_beam = img_xds.PRIMARY_BEAM.values[0, 0, 0]
+    sky_xds, result = continuum.clean(
+        img_xds,
+        prepared,
+        {"max_cycles": n_updates},
+        clean_mask=boxes(sources) if with_boxes else None,
+        auto_mask_params=None if with_boxes else {},
+    )
+    assert result["stopdesc"] == "Reached max_cycles"
+    brightest = continuum.brightest_source(primary_beam, sources)
+    residual = np.abs(img_xds.SKY_RESIDUAL.values[0][..., primary_beam > 0.1])
+    assert residual.max() < 1e-6 * brightest
+    sky_xds = sky_xds.isel(pixel=sky_xds.SKY.any(("taylor_term", "polarization")))
+    pixels = list(zip(sky_xds.L_INDEX.values, sky_xds.M_INDEX.values, strict=True))
+    assert pixels == sorted(pixel for pixel, _ in sources)
+    errors = continuum.errors_of_terms(img_xds, prepared, sky_xds, sources)
+    assert (errors.max(axis=1) < np.array([1e-6, 1e-5, 3e-5])[:n_terms]).all()
+    record = result["imaging_dict"][Key(0, 0, 0)]
+    assert record["n_diverged_windows"] == n_updates * [0]
+    side_lobes = img_xds.attrs["taylor_terms"]["regions"]["max_sidelobe"]
+    assert record["max_psf_sidelobe"] == pytest.approx(max(side_lobes))
 
 
 def residual_of(img_xds, prepared, sky_xds=None):
@@ -291,11 +379,27 @@ def test_the_automatic_mask_of_planes_without_a_model(prepared, monkeypatch):
             ValueError,
             "refinement_fraction.*1.5",
         ),
+        (
+            {
+                "cycle_control_params": {
+                    **continuum.CYCLE_CONTROLS,
+                    "record_iteration_history": True,
+                },
+                "setup_products": {"regions_xds": xr.Dataset()},
+            },
+            ValueError,
+            "record_iteration_history = True works with one PSF for the whole image",
+        ),
     ],
 )
 def test_refused_arguments(options, error, message):
     """Before anything is read."""
     img_xds = xr.Dataset(coords={"taylor_term": range(3)})
-    arguments = {"cycle_control_params": continuum.CYCLE_CONTROLS, **options}
+    arguments = {
+        "setup_products": None,
+        "sky_xds": None,
+        "cycle_control_params": continuum.CYCLE_CONTROLS,
+        **options,
+    }
     with pytest.raises(error, match=message):
-        model_update_continuum_wide_field(img_xds, None, None, **arguments)
+        model_update_continuum_wide_field(img_xds, **arguments)

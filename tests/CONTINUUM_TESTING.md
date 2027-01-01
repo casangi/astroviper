@@ -79,14 +79,38 @@ Paths below are relative to `tests/`.
 - `unit/processing_functions/imaging/model_update/test_update_taylor_sky.py`: one model
   update of the imager with beam models. The residual that it leaves is that of before
   without its components through the point spread functions, and the sky model has these
-  components as Taylor terms of the true sky.
+  components as Taylor terms of the true sky. Components beside a source go to its pixel.
+- `unit/processing_functions/imaging/model_update/test_merge_components.py`: which components
+  belong to one point source and which stay, on sources that are drawn by hand.
+- `unit/processing_functions/imaging/imaging_setup/test_taylor_region_functions.py`: the
+  point spread functions of a region against the image of a source at its place and 2 arcmin
+  beside it, from exact visibilities, for one field and for several pointings. Those of a
+  small image are whole.
+- `unit/processing_functions/imaging/model_update/test_clean_terms_by_regions.py`: the turns
+  of the regions. A source gets the functions of its own region, also beside a border. All
+  Stokes planes have one order and one read of a region in each turn, and any number of
+  planes at once gives the same bits. A clean in windows finds what one of the whole image
+  finds.
 - `unit/processing_functions/imaging/test_model_update_continuum_wide_field.py`: whole
   imaging cycles for five sources from the centre down to 0.08 of the primary beam, with
-  spectra of three terms in I, Q, U and V. The residual ends below 1e-6 of the brightest
-  source, with one component pixel for each source and the restored terms of the known
-  sky. Five sources at nine other sets of places end at 2e-9 to 7e-8. Not every sky gets
-  there with the point spread functions of the centre alone: ten skies with 20 sources end
-  at 3e-6 to 4e-5.
+  spectra of three terms in I, Q, U and V, and for ten sources in regions with point spread
+  functions of their own: whole ones, ones that end at a window, and with pixels half as wide,
+  where the first components of some sources are beside them. The residual ends below 1e-6 of
+  the brightest source, with one component pixel for each source and the restored terms of the
+  known sky.
+
+  These skies stand for others that were measured once. About 90 had 3.4 pixels in the clean
+  beam: 2 to 20 sources, one to four terms, both Taylor variables and both kinds of feeds,
+  cleaned with MT-MFS or Hogbom. With the point spread functions of the regions all of them
+  ended below 1e-7 of the brightest source, after 16 updates with boxes about the sources and
+  after 20 with the automatic mask. Two of them, both with four terms, had components in one
+  or two pixels beside a source, together at most 3e-5 of the brightest source in one term.
+  With the functions of the centre alone 19 of 20 skies with 20 sources ended at 1e-8 to 8e-7,
+  and one at 4e-5 with 30 component pixels too many. Another 60 with 20 sources had 4.6 to
+  14.5 pixels in the major axis of the clean beam, ten of them from two integrations of the
+  VLA. All but one ended below 2e-7, two of them (automatic mask) with one and six component
+  pixels too many. The other one ended at 2e-4: two of its sources are only one clean beam
+  apart.
 
 The component comparisons are within each algorithm configuration. They do
 **not** require MFS and MVC, local and global weighting, or native and CASA

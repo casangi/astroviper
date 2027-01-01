@@ -111,6 +111,73 @@ def test_the_second_level_of_a_model_update(deconvolver, n_terms):
             check(continuum_mode=mode, beam_models=None, **controls)
 
 
+STAGE = {"imager": "continuum_mvc_wide_field"}
+ONE_PSF = {"clean_box": (1, 5, 2, 9), "record_iteration_history": True}
+
+
+@pytest.mark.parametrize(
+    "config, controls",
+    [
+        (CONFIG, {"psf_region_size": 1e-3}),
+        (CONFIG, {"psf_region_size": None, **ONE_PSF}),
+        (CONFIG, {"clean_box": (-1, -1, -1, -1), "record_iteration_history": False}),
+        # A stage gets the size that is used, or none.
+        (STAGE, {"psf_region_size": 1e-3}),
+        (STAGE, ONE_PSF),
+    ],
+)
+def test_what_works_with_and_without_regions(config, controls):
+    config = {**config, "deconvolver": "mtmfs", "cycle_control_params": controls}
+    config["image_params"] = {**IMAGE, "n_taylor_terms": 2}
+    check_model_update(config, mode=CONTINUUM_SINGLE_FIELD)
+
+
+@pytest.mark.parametrize("name", ONE_PSF)
+@pytest.mark.parametrize(
+    "config, controls",
+    [
+        # The regions are the default of an application with beam models.
+        (CONFIG, {}),
+        (STAGE, {"psf_region_size": 1e-3}),
+        ({**STAGE, "setup_products": {"regions_xds": object()}}, {}),
+    ],
+)
+def test_what_needs_one_psf_for_the_whole_image(config, controls, name):
+    config = {**config, "deconvolver": "mtmfs"}
+    config["cycle_control_params"] = {**controls, name: ONE_PSF[name]}
+    config["image_params"] = {**IMAGE, "n_taylor_terms": 2}
+    with pytest.raises(ValueError, match=f"{name} = .*set psf_region_size=None"):
+        check_model_update(config, mode=CONTINUUM_SINGLE_FIELD)
+
+
+@pytest.mark.parametrize("name", ["regions_xds", "read_region"])
+def test_regions_need_both_products(name):
+    config = {**STAGE, "deconvolver": "mtmfs", "cycle_control_params": {}}
+    config["image_params"] = {**IMAGE, "n_taylor_terms": 2}
+    products = {"regions_xds": object(), "read_region": object()}
+    config["setup_products"] = products
+    check_model_update(config, mode=CONTINUUM_SINGLE_FIELD)
+    config["setup_products"] = {**products, name: None}
+    with pytest.raises(KeyError, match=f"setup_products must contain '{name}'"):
+        check_model_update(config, mode=CONTINUUM_SINGLE_FIELD)
+
+
+@pytest.mark.parametrize(
+    "size, config, message",
+    [
+        (0.0, STAGE, "above 0 and at most pi rad, got 0.0"),
+        (0.9 * field.CELL, STAGE, "at least one pixel of the image"),
+        (1e-3, WITHOUT, "= 0.001 rad is only .* a continuum image with beam_models"),
+    ],
+)
+def test_regions_that_are_refused(size, config, message):
+    config = {"continuum_mode": "mvc", **config}
+    config["cycle_control_params"] = {"psf_region_size": size}
+    config["image_params"] = {**IV, "cell_size": [-field.CELL, field.CELL]}
+    with pytest.raises(ValueError, match=f"psf_region_size .*{message}"):
+        check_model_update(config, mode=CONTINUUM_SINGLE_FIELD)
+
+
 def test_model_visibilities_are_not_written():
     with pytest.raises(ValueError, match="write_visibility_model_to_ps"):
         check_driver_workflow(
@@ -155,6 +222,7 @@ def _setup(ms_xdt, image_frequency, **options):
         ((3.0e9,), 50.0, {}, "w_projection"),
         ((3.0e9,), 1.0, {"imager": "continuum_mvc_single_field"}, "cannot be used with beam_models"),
         ((3.0e9,), 1.0, {"imager": "cube_single_field"}, "imager must be one of"),
+        ((3.0e9,), 1.0, {"cycle_control_params": {"psf_region_size": 1e-9}}, "psf_region_size must be at least one pixel"),
     ],
 )  # fmt: skip
 def test_data_that_are_refused(observed, image_frequency, factor, options, message):

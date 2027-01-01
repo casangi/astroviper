@@ -170,10 +170,25 @@ CHAIN = {
     ): KEYWORD,
     (
         f"{IM}/model_update/model_update_by_regions.py",
-        "model_update_by_regions.clean",
-    ): CLOSURE,
-    (f"{IM}/model_update/model_update_by_regions.py", "_clean_plane"): KEYWORD,
+        "clean_terms_by_regions",
+    ): KEYWORD,
+    (
+        f"{IM}/model_update/model_update_by_regions.py",
+        "subtract_components_by_regions",
+    ): KEYWORD,
+    (
+        f"{IM}/model_update/model_update_by_regions.py",
+        "_clean_square_of_pixels",
+    ): KEYWORD,
+    (
+        f"{IM}/model_update/model_update_by_regions.py",
+        "_clean_square_of_terms",
+    ): KEYWORD,
+    (f"{IM}/model_update/model_update_by_regions.py", "_clean_window"): KEYWORD,
+    (f"{IM}/model_update/model_update_by_regions.py", "_clean_window.run"): CLOSURE,
+    (f"{IM}/model_update/model_update_by_regions.py", "_run_on_pixels"): KEYWORD,
     (f"{IM}/model_update/subtract_response.py", "subtract_response"): KEYWORD,
+    (f"{IM}/model_update/subtract_response.py", "subtract_response_of_terms"): KEYWORD,
     (f"{IM}/normalization/normalize_image.py", "ifft_norm_img_xds"): KEYWORD,
     (f"{IM}/normalization/normalize_image.py", "fft_norm_img_xds"): KEYWORD,
     (f"{IM}/normalization/weight_matrix.py", "make_weight_sums"): KEYWORD,
@@ -246,7 +261,18 @@ CHAIN = {
         "model_update_continuum_wide_field",
     ): KEYWORD,
     (f"{IM}/model_update/update_taylor_sky.py", "update_taylor_sky"): KEYWORD,
-    (f"{IM}/model_update/update_taylor_sky.py", "_clean"): KEYWORD,
+    (f"{IM}/model_update/update_taylor_sky.py", "update_taylor_sky.clean"): CLOSURE,
+    (f"{IM}/model_update/update_taylor_sky.py", "update_taylor_sky.merge"): CLOSURE,
+    (
+        f"{IM}/model_update/clean_orthonormal_terms.py",
+        "clean_orthonormal_terms",
+    ): KEYWORD,
+    (
+        f"{IM}/model_update/clean_orthonormal_terms.py",
+        "clean_orthonormal_terms.run",
+    ): CLOSURE,
+    (f"{IM}/model_update/clean_orthonormal_terms.py", "_run"): KEYWORD,
+    (f"{IM}/model_update/clean_orthonormal_terms.py", "clean_one_plane"): KEYWORD,
     (f"{VP}/point_source_visibilities.py", "add_point_source_visibilities"): KEYWORD,
     (f"{VP}/calculate_visibilities_cpp.py", "calculate_visibilities_cpp"): KEYWORD,
     # the deconvolvers (hogbom, asp): the interfaces and their implementations
@@ -265,6 +291,10 @@ CHAIN = {
     (
         f"{IM}/model_update/model_update_by_regions_bytes.py",
         "model_update_by_regions_bytes",
+    ): KEYWORD,
+    (
+        f"{IM}/model_update/model_update_by_regions_bytes.py",
+        "clean_terms_by_regions_bytes",
     ): KEYWORD,
     (f"{DC}/mtmfs/deconvolver_mtmfs.py", "DeconvolverMtmfs.clean_plane"): KEYWORD,
     # the imagers: the interfaces of the families and their implementations
@@ -504,6 +534,10 @@ CHAIN = {
         f"{IM}/imaging_setup/make_region_point_spread_functions.py",
         "_image_of_source",
     ): KEYWORD,
+    (
+        f"{IM}/imaging_setup/taylor_region_functions.py",
+        "make_taylor_region_functions",
+    ): KEYWORD,
     (f"{IM}/residual_update/make_residual_image.py", "make_residual_image"): KEYWORD,
     (
         f"{IM}/residual_update/make_undeconvolved_image.py",
@@ -693,9 +727,12 @@ DOCUMENTED_BY = {
         ":meth:`LayeredGridder.degrid_measurement_sets`",
         (f"{GR}/gridder_base.py", "LayeredGridder.degrid_measurement_sets"),
     ),
-    (f"{IM}/model_update/update_taylor_sky.py", "_clean"): (
-        ":func:`update_taylor_sky`",
-        (f"{IM}/model_update/update_taylor_sky.py", "update_taylor_sky"),
+    (f"{IM}/model_update/clean_orthonormal_terms.py", "_run"): (
+        ":func:`clean_orthonormal_terms`",
+        (
+            f"{IM}/model_update/clean_orthonormal_terms.py",
+            "clean_orthonormal_terms",
+        ),
     ),
     # it takes the place of a method that the other continuum imagers inherit
     (
@@ -862,6 +899,14 @@ ROOTS = {
     (
         f"{IM}/model_update_continuum_wide_field.py",
         "model_update_continuum_wide_field",
+    ),
+    (
+        f"{IM}/model_update/model_update_by_regions_bytes.py",
+        "clean_terms_by_regions_bytes",
+    ),
+    (
+        f"{IM}/imaging_setup/taylor_region_functions.py",
+        "make_taylor_region_functions",
     ),
 }
 

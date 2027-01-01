@@ -76,6 +76,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         beam_models=None,
         beam_params=None,
         taylor_setup_sums_xds=None,
+        psf_region_size=None,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_setup`: the channel PSFs and the channel primary beams."""
         refuse_beam_model_products(
@@ -83,6 +84,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             beam_models=beam_models,
             beam_params=beam_params,
             taylor_setup_sums_xds=taylor_setup_sums_xds,
+            psf_region_size=psf_region_size,
         )
         if not input_checked:
             from astroviper.processing_functions.imaging.config_check import (

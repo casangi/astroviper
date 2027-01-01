@@ -86,6 +86,7 @@ class ImagerContinuum(Imager):
         beam_models=None,
         beam_params=None,
         taylor_setup_sums_xds=None,
+        psf_region_size=None,
     ):
         """Prepare the static products of one continuum partition.
 
@@ -371,6 +372,10 @@ class ImagerContinuum(Imager):
             (:mod:`~astroviper.processing_functions.imaging.imaging_setup.taylor_setup_sums`).
             Changed in place: the image channel of the call is added. ``None`` (default):
             new sums are made.
+        psf_region_size : float or None, optional
+            For an imager with beam models: the largest side of the regions of the image
+            that have point spread functions of their own, in rad. The point spread
+            function of the image then has only order 0. ``None`` (default) for no regions.
 
         Returns
         -------
@@ -379,8 +384,10 @@ class ImagerContinuum(Imager):
         setup_products : dict
             What the later stages take from the setup beside ``img_xds``. It is
             empty without ``beam_models``; else ``"antenna_responses"`` from
-            :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_antenna_responses`
-            and ``"taylor_setup_sums_xds"``.
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_antenna_responses`,
+            ``"taylor_setup_sums_xds"`` and ``"region_weights"`` from
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions.make_region_weights`,
+            ``None`` without regions.
         """
 
     @staticmethod
@@ -712,6 +719,14 @@ class ImagerContinuum(Imager):
             ``"taylor_normalization_xds"`` is for the whole band. It is from
             :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`,
             which makes it of the sums of all setups.
+            ``"regions_xds"`` and ``"read_region"``, which only the model update reads, are for an
+            image with regions (``psf_region_size``): the regions, from
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions.make_regions`,
+            and a function ``read_region(region)`` that returns what
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions.make_taylor_region_functions`
+            makes for a region. The model update asks for one region after the other, for some of
+            them more than once. Without these two entries the whole image has the point spread
+            functions of its centre.
 
         Returns
         -------

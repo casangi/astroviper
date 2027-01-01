@@ -2542,6 +2542,19 @@ class TestNoProgressStop(unittest.TestCase):
             self.assertEqual(controller["stop_code_imaging"][0, 0, 1], IMAGING_CONTINUE)
         self.assertEqual(controller["zero_iter_model_updates"][0, 0, 1], 0)
 
+    def test_components_without_an_iteration_are_progress(self):
+        """A model update of Taylor terms can move components, and find nothing to clean
+        then."""
+        record = self._model_update(iter_done=(0, 0))
+        for fields, n_components in zip(record.values(), (3, 0), strict=True):
+            fields["n_point_components"] = [n_components]
+        for fraction in (0.0, 0.1):
+            controller = self._controller(polarization_threshold_fraction=fraction)
+            for _ in range(2):
+                record_model_update(controller, record)
+            count = controller["zero_iter_model_updates"][0, 0]
+            self.assertEqual(count.tolist(), [0, 2])
+
     def test_checks_without_a_model_update_do_not_count(self):
         from astroviper.processing_functions.imaging.utils.cycle_control import (
             IMAGING_CONTINUE,
