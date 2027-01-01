@@ -83,6 +83,7 @@ CHAIN = {
         f"{DA}/imaging/image_continuum_single_field.py",
         "image_continuum_single_field",
     ): KEYWORD,
+    (f"{DA}/imaging/image_continuum_single_field.py", "run_continuum_imaging"): KEYWORD,
     (
         f"{DA}/imaging/image_continuum_single_field.py",
         "compute_continuum_graph",
@@ -695,6 +696,13 @@ DOCUMENTED_BY = {
     (f"{NT}/imaging/image_cube_single_field.py", "run_cube_imaging_task"): (
         ":func:`image_cube_single_field`",
         (f"{NT}/imaging/image_cube_single_field.py", "image_cube_single_field"),
+    ),
+    (f"{DA}/imaging/image_continuum_single_field.py", "run_continuum_imaging"): (
+        ":func:`image_continuum_single_field`",
+        (
+            f"{DA}/imaging/image_continuum_single_field.py",
+            "image_continuum_single_field",
+        ),
     ),
     (f"{NT}/imaging/image_cube_single_field.py", "_prepare_wide_field"): (
         ":func:`image_cube_single_field`",
@@ -1978,6 +1986,13 @@ def test_the_walk_sees_every_edge(tree):
         ((module.rel, qual), chain[target])
         for module, qual, node, target in tree.references()
         if target in chain and (module.rel, qual) in CHAIN
+        # A driver reads the signature of the public application for
+        # the report. Only calls and forwarded functions form edges.
+        if not (
+            isinstance(parent := module.parents[node], ast.Call)
+            and parent.func is not node
+            and ast.unparse(parent.func).rpartition(".")[2] in INSPECTING
+        )
     }
     cube = f"{IM}/image_cube_single_field.py", "image_cube_single_field"
     deconvolve = f"{IM}/model_update/deconvolve.py"

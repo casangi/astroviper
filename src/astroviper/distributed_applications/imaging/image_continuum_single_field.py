@@ -3521,9 +3521,150 @@ def image_continuum_single_field(
             and Stokes plane, from
             :func:`~astroviper.processing_functions.imaging.weight_statistics.calculate_weight_statistics_single_field`.
     """
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import imager_name
+
+    return run_continuum_imaging(
+        imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode),
+        ps_store=ps_store,
+        image_store=image_store,
+        image_params=image_params,
+        imaging_weights_params=imaging_weights_params,
+        cycle_control_params=cycle_control_params,
+        gridder=gridder,
+        deconvolver=deconvolver,
+        primary_beam_limit=primary_beam_limit,
+        continuum_mode=continuum_mode,
+        mvc_model_update_approximation=mvc_model_update_approximation,
+        instrument_polarization_basis=instrument_polarization_basis,
+        scan_intents=scan_intents,
+        field_name=field_name,
+        clean_mask=clean_mask,
+        auto_mask_params=auto_mask_params,
+        image_data_variables_keep=image_data_variables_keep,
+        compressor=compressor,
+        processing_set_data_group_name=processing_set_data_group_name,
+        single_precision_image=single_precision_image,
+        thread_info=thread_info,
+        processing_function_threads=processing_function_threads,
+        n_mapping_parallelism=n_mapping_parallelism,
+        overwrite=overwrite,
+        memory_mode=memory_mode,
+        weight_memory_mode=weight_memory_mode,
+        visibility_memory_mode=visibility_memory_mode,
+        wideband_primary_beam_memory_mode=wideband_primary_beam_memory_mode,
+        cache_directory=cache_directory,
+        write_visibility_model_to_ps=write_visibility_model_to_ps,
+        write_imaging_weights_to_ps=write_imaging_weights_to_ps,
+        clear_cache=clear_cache,
+        vizualize_graph=vizualize_graph,
+        disk_chunk_sizes=disk_chunk_sizes,
+        fft_backend=fft_backend,
+        restore=restore,
+        restoration_output=restoration_output,
+        restoring_beam=restoring_beam,
+        gridding_kernel_params=gridding_kernel_params,
+        io_engine=io_engine,
+        output_image_format=output_image_format,
+        compute_backend=compute_backend,
+        mpi_cluster_setup=mpi_cluster_setup,
+        reduce_mode=reduce_mode,
+        reduce_n_batch=reduce_n_batch,
+        image_sharding=image_sharding,
+        image_chunking=image_chunking,
+        task_time_kill_switch_seconds=task_time_kill_switch_seconds,
+        monitor_resources_seconds=monitor_resources_seconds,
+        cycle_acceleration=cycle_acceleration,
+        momentum_coefficient=momentum_coefficient,
+        report=report,
+        report_known_sky_image=report_known_sky_image,
+        kernels=kernels,
+        input_checked=input_checked,
+    )
+
+
+def run_continuum_imaging(
+    imager,
+    ps_store,
+    image_store,
+    image_params,
+    imaging_weights_params,
+    cycle_control_params,
+    gridder,
+    deconvolver,
+    primary_beam_limit,
+    continuum_mode,
+    mvc_model_update_approximation,
+    instrument_polarization_basis,
+    scan_intents,
+    field_name,
+    clean_mask,
+    auto_mask_params,
+    image_data_variables_keep,
+    compressor,
+    processing_set_data_group_name,
+    single_precision_image,
+    thread_info,
+    processing_function_threads,
+    n_mapping_parallelism,
+    overwrite,
+    memory_mode,
+    weight_memory_mode,
+    visibility_memory_mode,
+    wideband_primary_beam_memory_mode,
+    cache_directory,
+    write_visibility_model_to_ps,
+    write_imaging_weights_to_ps,
+    clear_cache,
+    vizualize_graph,
+    disk_chunk_sizes,
+    fft_backend,
+    restore,
+    restoration_output,
+    restoring_beam,
+    gridding_kernel_params,
+    io_engine,
+    output_image_format,
+    compute_backend,
+    mpi_cluster_setup,
+    reduce_mode,
+    reduce_n_batch,
+    image_sharding,
+    image_chunking,
+    task_time_kill_switch_seconds,
+    monitor_resources_seconds,
+    cycle_acceleration,
+    momentum_coefficient,
+    report,
+    report_known_sky_image,
+    *,
+    kernels: str | dict | None = None,
+    input_checked,
+):
+    """Run an application that makes a continuum image, with one imager.
+
+    The body of :func:`image_continuum_single_field`, which hands over all its arguments.
+
+    Parameters
+    ----------
+    imager : str
+        Registry name of the imager (a key of
+        :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`), whose
+        image has Taylor terms.
+
+    The other parameters are those of :func:`image_continuum_single_field`.
+
+    Returns
+    -------
+    dict
+        As for :func:`image_continuum_single_field`.
+    """
     # The call as made, for the report: a copy, which the caller's later changes do not
     # reach and which shares no default list of this function.
     call_parameters = copy.deepcopy(read_only_mappings_as_dicts(dict(locals())))
+    del call_parameters["imager"]
     from astroviper.utils.data_partitioning import resolve_processing_function_threads
 
     processing_function_threads = resolve_processing_function_threads(

@@ -182,6 +182,8 @@ There are two levels: the tasks of the graph, and the threads of one task.
   application, of its node task, of its processing function and of its block in a
   parameters file. The bodies write these names out where they choose between them:
   `tests/unit/kernels/test_kernels_threading.py` follows the names.
+- `run_continuum_imaging(imager, ...)` is the body of a continuum application in the same way.
+  The public function chooses the registry name of the imager from its parameters.
 - `image_cube_single_field` also takes a Measurement Set v2. XRADIO's
   `xradio_msv2` engine reads it. Run such an input with processes, not threads:
   python-casacore holds the GIL.
