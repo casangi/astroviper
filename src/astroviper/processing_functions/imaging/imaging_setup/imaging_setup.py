@@ -723,9 +723,9 @@ def imaging_setup_single_field(
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
         Times must be finite and nonempty; validation preserves the supplied values.
         ``direction_reference``, the frame of ``phase_direction`` and of the image, is
-        ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
-        with ``beam_models`` takes that of the phase centre of the data by default, and
-        its node task needs it.
+        ``"fk5"`` (default) or ``"icrs"``. With ``beam_models`` the applications
+        ``image_cube_single_field`` and ``image_continuum_single_field`` take that of the
+        phase centre of the data by default, and their node tasks need it.
         Distributed single-field imagers require exactly one image time plane and
         an explicit ``fft_padding``. Designed kernels, including the default,
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
@@ -1009,9 +1009,7 @@ def imaging_setup_single_field(
         channel without a sample on the grid is refused.
         ``primary_beam_params`` must be ``None``. All gridders, weightings,
         deconvolvers and masks and the other options work as without beam models, also
-        ``report`` and ``find_continuum_first_round`` of the application. Of the imaging
-        applications only ``image_cube_single_field`` and ``image_cube_mosaic`` take beam
-        models.
+        ``report`` and ``find_continuum_first_round`` of the application.
         A warning tells of channels without a valid sample, and of a strong source where
         ``PRIMARY_BEAM`` is below ``primary_beam_limit``: it is not cleaned, and its
         sidelobes stay in the whole image.

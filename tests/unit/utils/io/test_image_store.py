@@ -619,3 +619,51 @@ class TestWriteResultChunk:
         engine = kwargs.pop("io_engine")
         with pytest.raises(ValueError, match=match):
             write_result_chunk(engine, "unused", [], {}, None, **kwargs)
+
+
+@pytest.mark.parametrize("io_engine", ["chunk", "xradio"])
+def test_planes_of_a_continuum_image(tmp_path, io_engine):
+    """An image that is written plane after plane, in any order, is the whole one. What no
+    call has written is not a number."""
+    import numpy as np
+    import xarray as xr
+    import zarr
+    from numcodecs import Blosc
+
+    from astroviper.utils.io.image_store import write_image_planes
+
+    store = str(tmp_path / "image.zarr")
+    stokes = list("IQUV")
+    zarr.open_group(store, mode="w")
+    sky = np.random.default_rng(1).normal(size=(1, 2, 4, 5, 3)).astype(np.float32)
+    beam = np.broadcast_to(np.linspace(0.0, 1.0, 15).reshape(1, 1, 5, 3), (1, 4, 5, 3))
+    dims = ("time", "taylor_term", "polarization", "l", "m")
+    img_xds = xr.Dataset(
+        {
+            "SKY_RESIDUAL": (dims, sky, {"units": "Jy/beam", "largest": 1.5}),
+            "MASK": (dims, sky > 0, {"type": "mask"}),
+            "PRIMARY_BEAM": (("time", *dims[2:]), beam),
+        },
+        coords={"polarization": stokes},
+    )
+    for planes in (slice(1, 3), slice(0, 1)):
+        write_image_planes(
+            store,
+            img_xds.isel(polarization=planes),
+            ["SKY_RESIDUAL", "MASK"],
+            stokes,
+            Blosc(cname="lz4", clevel=5),
+            io_engine,
+        )
+    write_image_planes(store, img_xds, ["PRIMARY_BEAM"], stokes, io_engine=io_engine)
+
+    with xr.open_zarr(store) as found:
+        np.testing.assert_array_equal(found.SKY_RESIDUAL[:, :, :3], sky[:, :, :3])
+        assert np.isnan(found.SKY_RESIDUAL[:, :, 3]).all()
+        assert found.SKY_RESIDUAL.attrs == {"units": "Jy/beam", "largest": 1.5}
+        assert found.SKY_RESIDUAL.dtype == np.float32
+        assert found.MASK.dtype == bool
+        np.testing.assert_array_equal(found.MASK[:, :, :3], sky[:, :, :3] > 0)
+        assert not found.MASK[:, :, 3].any()
+        np.testing.assert_array_equal(found.PRIMARY_BEAM, beam)
+        assert found.SKY_RESIDUAL.encoding["chunks"] == (1, 1, 1, 5, 3)

@@ -193,7 +193,8 @@ the data:
   than `'frequency'` only with beam models. What has no use with them must have its
   default: the model update approximation and the memory modes of MVC, the cache, the
   acceleration, the keys of the round primary beam in `image_params`. A gridder that
-  applies a beam is refused.
+  applies a beam is refused, and so is every `visibility_prediction_params` other than
+  `{"predict": "dft"}`: the sky model is predicted with the direct sum.
 - `check_wide_field_data` compares the data with the image, before anything
   changes. It needs one phase centre, at the centre of the image to 0.01 cell. A
   gridder with `applies_w_term = False` is refused if it leaves out more than 0.16
@@ -208,7 +209,12 @@ the data:
   `measurement_equation` of the image, which tells how the image was made.
 - `check_image_channel_width` refuses an image channel of a continuum image whose data
   cover more than 6.5 % of its frequency: the matrices of the weights have the beams of
-  one frequency for each image channel.
+  one frequency for each image channel. The application makes these image channels itself
+  (`make_frequency_groups`). `check_spectral_sampling` counts them, not the channels of the
+  data: those with data before the first write, and those with weights after the setup. Then
+  a `restoring_beam` that does not contain the clean beam is refused, too, because this beam
+  is not known before. The other checks come before the first write, also the one of the
+  memory (`continuum_task_memory.py` of the application).
 
 `check_wide_field_params` and `check_wide_field_data` call
 `resolve_visibility_prediction_params`, which has the defaults of the prediction of the

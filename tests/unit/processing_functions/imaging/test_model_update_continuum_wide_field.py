@@ -36,6 +36,9 @@ from astroviper.processing_functions.imaging.residual_update import (
     chi_squared,
     take_model_step,
 )
+from astroviper.processing_functions.imaging.utils.clean_mask import (
+    install_clean_mask,
+)
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_DIVERGENCE,
     IMAGING_MAX_CYCLES,
@@ -642,6 +645,37 @@ def test_the_automatic_mask_of_planes_without_a_model(prepared, monkeypatch):
         assert mask[
             polarization, sky_xds.L_INDEX[has_flux], sky_xds.M_INDEX[has_flux]
         ].all()
+
+
+def test_a_plane_with_an_empty_mask(prepared):
+    """No model update takes the emission of Stokes I out of the residual of Q, U and V then.
+    So these are not cleaned below its level, which is above all they have."""
+    img_xds, prepared = prepared
+    setup_products = prepared["config"]["setup_products"]
+    normalization = setup_products["taylor_normalization_xds"]
+    continuum.add_residual(img_xds, prepared)
+    install_clean_mask(img_xds, boxes())
+    img_xds.MASK.values[:, :, 0] = False
+    turn_taylor_residual(img_xds, normalization, True)
+    result = model_update_continuum_wide_field(
+        img_xds,
+        setup_products,
+        None,
+        {**continuum.CYCLE_CONTROLS, "primary_beam_limit": 0.05},
+        model_history=None,
+        **NO_FILES,
+    )
+    assert result["outcome"] == "converged"
+    assert result["sky_xds"] is None
+    size = size_of_terms(img_xds.SKY_RESIDUAL_ORTHONORMAL.values[0, :, 0])
+    support = img_xds.PRIMARY_BEAM.values[0, 0, 0] >= 0.05
+    statistics = result["residual_statistics"]
+    peak = statistics[Key(0, 0, 0)]["peakres_empty_mask"]
+    assert peak == size[support].max()
+    for polarization in range(1, 4):
+        fields = statistics[Key(0, polarization, 0)]
+        assert "peakres_empty_mask" not in fields
+        assert 0 < fields["peakres"][-1] < 0.25 * peak
 
 
 @pytest.mark.parametrize(

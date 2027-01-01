@@ -126,6 +126,7 @@ def _target_files():
         "node_tasks/imaging/image_cube_single_field.py",
         "node_tasks/imaging/image_cube_mosaic.py",
         "node_tasks/imaging/image_continuum_single_field.py",
+        "node_tasks/imaging/image_continuum_wide_field.py",
         "utils/io/measurement_set_v2_input.py",
         "processing_functions/image_analysis/common_beam.py",
         "processing_functions/image_analysis/primary_beam_annulus_statistics.py",

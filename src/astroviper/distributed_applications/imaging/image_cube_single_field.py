@@ -246,9 +246,9 @@ def image_cube_single_field(
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
         Times must be finite and nonempty; validation preserves the supplied values.
         ``direction_reference``, the frame of ``phase_direction`` and of the image, is
-        ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
-        with ``beam_models`` takes that of the phase centre of the data by default, and
-        its node task needs it.
+        ``"fk5"`` (default) or ``"icrs"``. With ``beam_models`` the applications
+        ``image_cube_single_field`` and ``image_continuum_single_field`` take that of the
+        phase centre of the data by default, and their node tasks need it.
         Distributed single-field imagers require exactly one image time plane and
         an explicit ``fft_padding``. Designed kernels, including the default,
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
@@ -1007,7 +1007,9 @@ def image_cube_single_field(
         cycles going. Continuum imaging makes the mask from Taylor term zero
         and applies it to every term. With ``beam_models`` it makes a mask of
         each term in Q, U and V, whose mean over the band can be 0, and takes
-        them together. *Differs from CASA*: the clean beam and
+        them together. In I a source whose mean over the band is 0 is never in
+        the mask: give a ``clean_mask`` for it.
+        *Differs from CASA*: the clean beam and
         the largest PSF sidelobe are those of each plane, not of the whole
         cube; a plane stops updating on its own, from its own
         ``threshold_per_cycle``, not with its channel or the peak of the cube;
@@ -1335,9 +1337,7 @@ def image_cube_single_field(
         channel without a sample on the grid is refused.
         ``primary_beam_params`` must be ``None``. All gridders, weightings,
         deconvolvers and masks and the other options work as without beam models, also
-        ``report`` and ``find_continuum_first_round`` of the application. Of the imaging
-        applications only ``image_cube_single_field`` and ``image_cube_mosaic`` take beam
-        models.
+        ``report`` and ``find_continuum_first_round`` of the application.
         A warning tells of channels without a valid sample, and of a strong source where
         ``PRIMARY_BEAM`` is below ``primary_beam_limit``: it is not cleaned, and its
         sidelobes stay in the whole image.
@@ -1559,7 +1559,8 @@ def image_cube_single_field(
         correlations of the data, ``[I + V, Q + iU, Q - iU, I - V]`` for circular feeds and
         ``[I + Q, U + iV, U - iV, I - Q]`` for linear ones. ``stokes`` takes its place
         with the Stokes parameters, ``[I, Q, U, V]``. Their axis of the frequency is that
-        of the image channels, or has length 1; an axis of the time must have length 1.
+        of the image channels, for a continuum image that of the ``frequency_coords`` given
+        to the application, or has length 1; an axis of the time must have length 1.
         :func:`~astroviper.processing_functions.simulation.sky_components.sky_components_from_point_source_list`
         makes them of the listed point sources of an image with the same channels.
         ``None`` (default): nothing is subtracted.

@@ -279,14 +279,15 @@ def test_a_continuum_image_gets_its_best_sky_model_back(
         return_to_best(n)
     return_to_best(6, np.array([[codes]]))
 
+    warning = chi_squared.warning_of_best_taylor_sky(history)
     if returned is None:
-        assert come_back == [] and warnings == []
+        assert come_back == [] and warnings == [] and warning is None
         return
     best, after, stop_code = returned
     ((n, found),) = come_back
     assert n == (after if stop_code == 5 else 6)
     assert found is None if best == 0 else found.attrs["update"] == best
-    (warning,) = warnings
+    assert warnings == [warning]
     assert f"with the sky model of {best} model updates" in warning
     state = make_cycle_control_state(threshold=0.1)
     ensure_planes(state, 1, 1, 2)

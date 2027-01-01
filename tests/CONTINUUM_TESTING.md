@@ -145,6 +145,25 @@ Paths below are relative to `tests/`.
   `.../test_chi_squared.py`: these two rules on numbers made by hand, for a cube and for
   Taylor terms. The residual comes from a random matrix, so the best part of each change is
   known.
+- `unit/node_tasks/imaging/test_image_continuum_wide_field.py`: the nodes of the graphs of this
+  imager. The sums of a residual update do not depend on the tasks. With the direct Fourier
+  transform they do not depend on the data blocks either, to 1e-6 in single and 1e-12 in
+  double precision. `anti_alias` divides the grid of each block by a sum of its kernel, so
+  the blocks differ by a part of the error of this kernel. An array that moves, with
+  visibilities that are averages over 10 MHz and 30 s, against the exact interferometer.
+- `unit/distributed_applications/imaging/test_image_continuum_single_field_beam_models.py`: the
+  application for five sources, two beam models and dishes of two sizes, against the
+  processing functions called one after the other, and what is in the image and in the
+  returned dictionary.
+- `unit/distributed_applications/imaging/test_continuum_wide_field_cycles.py`: the graphs for
+  one source of known flux density: each outcome of a model update, the caches, which are gone
+  also after an error in the middle of a run, known sources, weights of the whole band, FITS
+  files, and calls that are refused before anything is written.
+- `unit/distributed_applications/imaging/test_continuum_task_memory.py`: the estimates of the
+  memory of each stage, against peaks that were measured once in a process like that of a Dask
+  worker, for images with 1024 to 4096 pixels, two and three Taylor terms, three gridders, with
+  and without regions. An estimate is never below the peak and at most 1.3 times above it. The
+  numbers of tasks, blocks and planes that follow from them, and a worker that is too small.
 
 The component comparisons are within each algorithm configuration. They do
 **not** require MFS and MVC, local and global weighting, or native and CASA
@@ -269,7 +288,9 @@ Run from the repository root using an environment containing this checkout:
 python -m pytest tests/unit/processing_functions/imaging/test_continuum*.py \
   tests/unit/processing_functions/imaging/imaging_setup/imaging_weighting/test_continuum_weight_density_products.py \
   tests/unit/node_tasks/imaging/test_continuum*.py \
+  tests/unit/node_tasks/imaging/test_image_continuum*.py \
   tests/unit/distributed_applications/imaging/test_continuum*.py \
+  tests/unit/distributed_applications/imaging/test_image_continuum*.py \
   tests/unit/utils/test_continuum_cache.py \
   tests/component/test_continuum_configurations.py -q
 

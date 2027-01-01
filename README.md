@@ -73,7 +73,7 @@ pre-commit install          # installs ruff + nbstripout git hooks
 |---|---|---|
 | `image_cube_single_field` | one phase centre | a cube; with `beam_models`, in full polarization with the beam, the pointing and the parallactic angle of each antenna |
 | `image_cube_mosaic` | many phase centres in one image, also an observation that scans | a cube with the beams of the antennas (`beam_models`) and the same noise everywhere |
-| `image_continuum_single_field` | one phase centre | one image of all channels, also with Taylor terms |
+| `image_continuum_single_field` | one phase centre | one image of all channels, also with Taylor terms; with `beam_models`, in full polarization with the beams of the antennas in each channel |
 
 All three are in `astroviper.distributed_applications.imaging`. An application images all fields and epochs that its
 processing set holds. To image a part of them, select it before.

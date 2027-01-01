@@ -73,8 +73,7 @@ def preflight_imaging_inputs(processing_set, config, *, mode):
         frequencies = np.asarray(source.frequency.values)
         image_channels = map_to_nearest_coordinate(frequencies, requested_frequencies)
         indices = np.flatnonzero(image_channels >= 0)
-        if mode.imaging_kind == "cube":
-            output_channels.extend(image_channels[indices].tolist())
+        output_channels.extend(image_channels[indices].tolist())
         if not indices.size:
             continue
         data_groups[ms_name] = source.attrs["data_groups"][group_name]
@@ -127,6 +126,10 @@ def preflight_imaging_inputs(processing_set, config, *, mode):
     # --- Equal-weight continuum approximation ---
     # The rank diagnostic is float64 regardless of requested image precision.
     if mode.imaging_kind == "continuum":
+        if config.get("beam_models") is not None:
+            # The Taylor terms are fitted to the image channels, not to the data channels.
+            frequencies = requested_frequencies[np.unique(output_channels)]
+            unit_weights = np.ones(frequencies.size, dtype=np.float64)
         return check_spectral_sampling(
             frequencies,
             unit_weights,
@@ -196,8 +199,8 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
     measurement_equation : dict
         The attribute of this name of the image, from
         :func:`~astroviper.processing_functions.imaging.config_check.wide_field.check_wide_field_data`,
-        and for a mosaic with regions ``psf_region_size``, their size (rad) for all tasks,
-        from
+        and for an image with regions, a mosaic or a continuum image, ``psf_region_size``,
+        their size (rad) for all tasks, from
         :func:`~astroviper.processing_functions.imaging.config_check.mosaic.psf_region_size`.
     phase_centers : xarray.Dataset or None
         For a mosaic, from
@@ -382,7 +385,7 @@ def preflight_wide_field_inputs(processing_set, img_xds, config, *, mode):
         reaches_image=reaches_image,
         mode=mode,
     )
-    if is_mosaic:
+    if is_mosaic or mode.imaging_kind == "continuum":
         size = psf_region_size(
             {ms_name: ps_xdt[ms_name] for ms_name in largest_w},
             img_xds,

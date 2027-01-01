@@ -4440,6 +4440,14 @@ def test_the_peak_of_a_plane_with_an_empty_mask():
         assert record[Key(time=0, pol=0, chan=0)]["peakres_empty_mask"] == peak
         assert "peakres_empty_mask" not in record[Key(time=0, pol=1, chan=0)]
 
+    # The peak of a continuum image with Taylor terms is that of their size.
+    terms = np.concatenate([residual, 0.75 * residual[:, :, ::-1]], axis=1)
+    img_xds["terms"] = (("time", "taylor_term", *dims[2:]), terms)
+    data_group["sky"] = "terms"
+    for limit, peak in ((0.32, 2.5), (0.2, 10.0)):
+        record_peaks_without_mask(record, img_xds, "residual", limit)
+        assert record[Key(time=0, pol=0, chan=0)]["peakres_empty_mask"] == peak
+
 
 def test_plot_convergence_history_of_two_cycles():
     """The plot of a plane is built from a two-cycle imaging_dict, without a

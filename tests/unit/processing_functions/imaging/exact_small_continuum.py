@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import numpy as np
 import xarray as xr
+import zarr
 
 from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 from astroviper.processing_functions.imaging.imaging_conclude.restore_taylor_sky import (
@@ -127,25 +128,91 @@ def observe(frequency, sources=SOURCES, basis="circular", name="frequency", **op
     the imager. ``options`` are those of :func:`.exact_small_field.observe`.
     """
     geometry = {name: options[name] for name in WIDE_FIELD if name in options}
-    axis_m = field.angle_of_axis_m(
-        options.get("center", field.CENTER),
-        pixels=tuple(pixel for pixel, _ in sources),
-        **geometry,
+    sources_at = sources_of_channel(
+        sources, options.get("center", field.CENTER), name, **geometry
     )
-
-    def at(x):
-        for pixel, terms in sources:
-            i, q, u, v = np.polynomial.polynomial.polyval(x, np.array(terms))
-            linear = (q + 1j * u) * np.exp(2j * axis_m[pixel])
-            yield pixel, (i, linear.real, linear.imag, v)
-
     ms_xdt = field.observe(basis, frequency=tuple(frequency), sources=(), **options)
-    for channel, x in enumerate(taylor_variable(frequency, name)):
+    for channel, nu in enumerate(frequency):
         of_channel = field.observe(
-            basis, frequency=(frequency[channel],), sources=tuple(at(x)), **options
+            basis, frequency=(nu,), sources=sources_at(nu), **options
         )
         ms_xdt.VISIBILITY.values[:, :, channel] = of_channel.VISIBILITY.values[:, :, 0]
     return ms_xdt
+
+
+def sources_of_channel(sources, center, name="frequency", **geometry):
+    """A function that gives the sources, with Q and U relative to north, at a frequency.
+    ``geometry`` has the size of the image and of its pixels."""
+    axis_m = field.angle_of_axis_m(
+        center, pixels=tuple(pixel for pixel, _ in sources), **geometry
+    )
+
+    def at(frequency):
+        x, found = taylor_variable(frequency, name), []
+        for pixel, terms in sources:
+            i, q, u, v = np.polynomial.polynomial.polyval(x, np.array(terms))
+            linear = (q + 1j * u) * np.exp(2j * axis_m[pixel])
+            found.append((pixel, (i, linear.real, linear.imag, v)))
+        return tuple(found)
+
+    return at
+
+
+def write_wide_field(
+    folder,
+    sources,
+    measurement_sets=(("first", WIDE_BAND, 6),),
+    n_taylor_terms=2,
+    models=SCALING_BEAM_MODELS,
+    name="frequency",
+    effects=None,
+):
+    """Write :data:`WIDE_FIELD` as the VLA sees it, and its beam models.
+
+    ``measurement_sets`` has the name, the frequencies in equal steps and the number of
+    integrations of each one. Antennas with an odd number on their arm have the second beam
+    model and another dish diameter. ``name`` is the variable of the Taylor terms, and
+    ``effects`` are those of :func:`.exact_small_field.write_measurement_set`. Returns the
+    arguments of ``image_continuum_single_field``.
+    """
+    ps_store = str(folder / "wide_field.ps.zarr")
+    names = ["N01", "N02", "N03", "N04", "W01", "W02", "W03", "E02", "E03"]
+    beam_model_map = {name: int(name[1:]) % 2 for name in names}
+    for ms_name, frequency, n_time in measurement_sets:
+        field.write_measurement_set(
+            ps_store,
+            ms_name,
+            beam_model_map,
+            np.asarray(frequency),
+            n_time,
+            models=models,
+            sources_at=sources_of_channel(
+                sources, field.VLA_CENTER, name, **WIDE_FIELD
+            ),
+            effects=effects,
+            **WIDE_FIELD,
+        )
+    zarr.consolidate_metadata(ps_store)
+    frequency = np.unique(np.concatenate([nu for _, nu, _ in measurement_sets]))
+    return {
+        "ps_store": ps_store,
+        "beam_models": field.write_beam_models(folder, models, valid_radius=np.inf),
+        "beam_model_map": beam_model_map,
+        "image_params": image_params(
+            n_taylor_terms,
+            frequency,
+            field.VLA_CENTER,
+            taylor_variable=name,
+            **WIDE_FIELD,
+        ),
+        "imaging_weights_params": {"weighting": "natural"},
+        "cycle_control_params": CYCLE_CONTROLS,
+        "deconvolver": "mtmfs",
+        "instrument_polarization_basis": "circular",
+        "processing_set_data_group_name": "base",
+        "restore": True,
+        "restoration_output": "both",
+    }
 
 
 def image_params(

@@ -465,6 +465,19 @@ def image_params(
     }
 
 
+def write_beam_models(folder, models, **options):
+    """Write beam models for circular receptors, and return their paths. ``options`` are those
+    of :func:`beam_dataset`."""
+    paths = []
+    for number, model in enumerate(models):
+        path = str(folder / f"dish_{number}.arm.zarr")
+        beam_dataset(model, "circular", **options).to_zarr(
+            path, group="model", consolidated=False
+        )
+        paths.append(f"{path}/model")
+    return paths
+
+
 def application_arguments(
     folder,
     ps_store,
@@ -476,11 +489,7 @@ def application_arguments(
     """Write the beam models, and return the arguments that image a stored field without its
     first source."""
     zarr.consolidate_metadata(ps_store)
-    beam_models = []
-    for number, model in enumerate(models):
-        path = str(folder / f"dish_{number}.arm.zarr")
-        beam_dataset(model, "circular").to_zarr(path, group="model", consolidated=False)
-        beam_models.append(f"{path}/model")
+    beam_models = write_beam_models(folder, models)
     pixel, stokes = sources[0]
     flux = TO_CORRELATIONS["circular"] @ stokes
     return {
@@ -517,10 +526,17 @@ def write_measurement_set(
     sources=SOURCES,
     image_size=IMAGE_SIZE,
     models=BEAM_MODELS,
+    cell=CELL,
+    sources_at=None,
+    effects=None,
 ):
     """One Measurement Set v4 of a stored field. ``beam_model_map`` has the names of its
     antennas, and ``phase_center`` ``[n_time, 2]`` (rad) is that of each time. All antennas
-    point ``pointing_offset`` ``[n_time, 2]`` (rad on the sky) beside it."""
+    point ``pointing_offset`` ``[n_time, 2]`` (rad on the sky) beside it. ``sources_at``, a
+    function of the frequency, takes the place of ``sources``, whose flux densities are those
+    of the two image channels. ``effects``, the options ``channel_width`` and
+    ``integration_time`` of :func:`exact_interferometer.mueller_terms`, are those of an array
+    with the velocity of the VLA. Without them it is at rest."""
     antenna_xds = read_telescope_layout("vla.d", polarization_type=["R", "L"])
     antenna_xds = antenna_xds.sel(antenna_name=list(beam_model_map))
     n_antenna = len(beam_model_map)
@@ -574,8 +590,16 @@ def write_measurement_set(
     antenna1, antenna2 = baseline_antennas(ms_xdt)
     uvw = uvw[:, antenna1] - uvw[:, antenna2]
     zenith = calculate_observation_geometry(ms_xdt, "base", "icrs")["zenith_direction"]
+    of_moving_array = {}
+    if effects is not None:
+        times = ms_xdt.time.values
+        of_moving_array = {
+            **effects,
+            "velocity": velocity_of_the_vla(times),
+            "pole": pole_of_date(times[0]),
+        }
 
-    def visibilities(sources):
+    def visibilities(sources, frequency=frequency):
         return exact.mueller_terms(
             uvw,
             antenna1,
@@ -584,7 +608,10 @@ def write_measurement_set(
             True,
             np.array([TO_CORRELATIONS["circular"] @ stokes for _, stokes in sources]),
             np.array(
-                [source_ra_dec(VLA_CENTER, pixel, image_size) for pixel, _ in sources]
+                [
+                    source_ra_dec(VLA_CENTER, pixel, image_size, cell)
+                    for pixel, _ in sources
+                ]
             ),
             phase_center,
             pointing,
@@ -592,11 +619,17 @@ def write_measurement_set(
             receptor_angle,
             models,
             numbers,
+            **of_moving_array,
         ).sum(axis=-1)
 
-    image_channel = np.abs(frequency[:, None] - STORED_FREQUENCY).argmin(axis=1)
-    visibility = SPECTRUM[image_channel][:, None] * visibilities(sources[:1])
-    visibility += visibilities(sources[1:])
+    if sources_at is None:
+        image_channel = np.abs(frequency[:, None] - STORED_FREQUENCY).argmin(axis=1)
+        visibility = SPECTRUM[image_channel][:, None] * visibilities(sources[:1])
+        visibility += visibilities(sources[1:])
+    else:
+        visibility = np.concatenate(
+            [visibilities(sources_at(nu), np.array([nu])) for nu in frequency], axis=2
+        )
     flag = np.zeros(visibility.shape, bool)
     flag[1, 2, 0, 1] = True
     visibility[1, 2, 0] = 100.0
@@ -605,6 +638,14 @@ def write_measurement_set(
     group["UVW"][:] = uvw
     group["WEIGHT"][:] = rng.uniform(1.0, 2.0, visibility.shape)
     group["FLAG"][:] = flag
+    if effects is not None:
+        for axis, name in (
+            ("frequency", "channel_width"),
+            ("time", "integration_time"),
+        ):
+            width = {"attrs": {}, "data": effects[name], "dims": []}
+            group[axis].attrs[name] = width
+        group["frequency"].attrs["observer"] = "TOPO"
 
 
 def source_ra_dec(center, pixel, image_size=IMAGE_SIZE, cell=CELL):

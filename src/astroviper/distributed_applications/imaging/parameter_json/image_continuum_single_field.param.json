@@ -9,7 +9,11 @@
             "allow_unknown": true,
             "schema": {
                 "n_taylor_terms": { "required": true },
-                "reference_frequency": {}
+                "reference_frequency": {},
+                "taylor_variable": {
+                    "type": ["str"],
+                    "allowed": ["frequency", "log_frequency"]
+                }
             }
         },
         "imaging_weights_params": { "required": true, "type": ["dict"] },
@@ -22,7 +26,7 @@
             "type": ["str"],
             "allowed": ["hogbom", "asp", "mtmfs"]
         },
-        "primary_beam_limit": {"type": "float"},
+        "primary_beam_limit": { "type": "float", "nullable": true },
         "continuum_mode": {
             "type": ["str"],
             "allowed": ["mfs", "mvc"]
@@ -96,6 +100,32 @@
             "allowed": ["none", "conjugate_gradient", "nesterov_momentum"]
         },
         "momentum_coefficient": { "type": ["int", "float"] },
+        "beam_models": { "type": ["list"], "nullable": true },
+        "beam_model_map": { "type": ["list", "ndarray", "dict"], "nullable": true },
+        "beam_params": { "type": ["dict"], "nullable": true },
+        "visibility_prediction_params": { "type": ["dict"], "nullable": true },
+        "pointing": {
+            "type": ["str"],
+            "allowed": ["pointing_table", "phase_center"]
+        },
+        "parallactic_angle_site": {
+            "type": ["str"],
+            "allowed": ["antenna", "array"],
+            "nullable": true
+        },
+        "data_effects": {
+            "type": ["list"],
+            "struct type": ["str"],
+            "allowed": [
+                "aberration",
+                "channel_width",
+                "hanning_smoothing",
+                "integration_time",
+                "beam_motion"
+            ],
+            "nullable": true
+        },
+        "sky_components": { "type": ["list"], "nullable": true },
         "report": { "type": ["str"], "nullable": true, "allowed": ["html", "pdf", "notebook"] },
         "report_known_sky_image": { "type": ["str"], "nullable": true }
     },

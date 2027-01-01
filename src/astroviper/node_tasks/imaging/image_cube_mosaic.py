@@ -699,7 +699,9 @@ def image_cube_mosaic(
         cycles going. Continuum imaging makes the mask from Taylor term zero
         and applies it to every term. With ``beam_models`` it makes a mask of
         each term in Q, U and V, whose mean over the band can be 0, and takes
-        them together. *Differs from CASA*: the clean beam and
+        them together. In I a source whose mean over the band is 0 is never in
+        the mask: give a ``clean_mask`` for it.
+        *Differs from CASA*: the clean beam and
         the largest PSF sidelobe are those of each plane, not of the whole
         cube; a plane stops updating on its own, from its own
         ``threshold_per_cycle``, not with its channel or the peak of the cube;
@@ -1153,7 +1155,8 @@ def image_cube_mosaic(
         correlations of the data, ``[I + V, Q + iU, Q - iU, I - V]`` for circular feeds and
         ``[I + Q, U + iV, U - iV, I - Q]`` for linear ones. ``stokes`` takes its place
         with the Stokes parameters, ``[I, Q, U, V]``. Their axis of the frequency is that
-        of the image channels, or has length 1; an axis of the time must have length 1.
+        of the image channels, for a continuum image that of the ``frequency_coords`` given
+        to the application, or has length 1; an axis of the time must have length 1.
         :func:`~astroviper.processing_functions.simulation.sky_components.sky_components_from_point_source_list`
         makes them of the listed point sources of an image with the same channels.
         ``None`` (default): nothing is subtracted.
