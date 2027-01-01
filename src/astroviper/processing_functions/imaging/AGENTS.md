@@ -321,6 +321,16 @@ and adds them to sums:
   antennas gives another round beam, and another grid other errors of the interpolation. The
   images have this beam already, so the sums over the channels are without it
   (`applies_beam` of `make_taylor_setup_sums`).
+- The round beams of all image channels end where that of the lowest frequency has its first
+  minimum (`lowest_frequency` of `make_round_beam`). At the edge of the image only the low
+  channels have a source in their main beam, but the data of the high ones have it in their
+  sidelobes. With beams that end at their own first minima the images say nothing about the
+  high channels there: the terms of the source take values that fit the low ones only, and
+  the wrong visibilities of the high ones disturb the other sources. With three terms the
+  cycles then diverge for sources at a primary beam below 0.08. The Jones matrices of the
+  tables with `mueller_selection` reach far enough. Which integrations a channel uses is
+  still decided by the first minimum at its own frequency: data that are left out disturb
+  nothing.
 - `CHI_SQUARED`, `CHI_SQUARED_IMAGING` and `N_VALID` count the samples that the gridder
   uses, of all correlations, for each image channel. For the right sky model and right
   weights the first one is twice the number.
@@ -406,6 +416,9 @@ and adds them to sums:
   `restore_continuum_image` refuses these images.
 - The imagers without beam models refuse the products of those with them
   (`refuse_beam_model_products`), and take any other argument as before.
+- `ImagerContinuumMvcMosaic` has the same stages for several pointings: see the next section.
+  The functions of a continuum image take the mode from the imager
+  (`config_check/common.py::continuum_imaging_mode`).
 
 ## Several pointings in one image
 
@@ -435,6 +448,19 @@ FFTs and the factor of the layer.
   setup first makes the data group `tangent_plane`, from the group of the user, and its
   residual updates grid this group. So the data group of the user keeps its variables.
   Its setup also makes the PSFs of the regions, and its model updates clean with them.
+- `ImagerContinuumMvcMosaic` makes a continuum image of all pointings, with one
+  `PRIMARY_BEAM` for the whole band. Its setup and its residual updates also make the data
+  group first, with the same function (`add_mosaic_data_group`), and then run those of one
+  field. The parts of the data that a graph gives to its tasks can lack a Measurement Set,
+  and then a beam. So the setup, which has all data of an image channel, finds the radius of
+  the beams that decides which integrations reach the image (`LARGEST_POINTING_DISTANCE` in
+  the tables of the gridder), and every residual update takes it (`beam_radius` of
+  `find_times_that_reach_image`). A part of which nothing reaches the image is left out.
+- The PSFs of the regions of a continuum mosaic come from the weights, as those of one
+  field. A gridder with a beam multiplies the image of each pointing by its beam at the
+  pixels. With one phase centre the normalization takes this factor out again. With several
+  it stays in the side lobes: `make_taylor_region_functions` gets the round beams of all
+  image channels for it (`join_round_beams`).
 - The prediction needs the baselines about the phase centre of each time. The group
   `tangent_plane` has them under the role `uvw_phase_center`.
 - The prediction holds the direction of each pixel from each phase centre, except in
@@ -598,8 +624,8 @@ FFTs and the factor of the layer.
   it calls. Pass it only with parameters that did not change.
 - `input_checked` is for the configuration only. Checks of data, shapes and
   results always run.
-- The mode of a continuum mosaic has its place in the checks and raises
-  `NotImplementedError`.
+- A mosaic needs `beam_models`, for a cube and for a continuum image. Its rules are in
+  `config_check/mosaic.py`.
 
 ## Names in the loop
 

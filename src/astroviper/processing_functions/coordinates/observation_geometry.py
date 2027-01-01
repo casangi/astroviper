@@ -553,9 +553,9 @@ def drop_times_outside_image(
             continue
         geometry_xdt = ps_xdt[ms_name]["observation_geometry_xds"]
         if "REACHES_IMAGE" not in geometry_xdt:
-            geometry_xdt["REACHES_IMAGE"] = reaches.drop_vars(
-                "beam_radius", errors="ignore"
-            )
+            # Mosaic setup needs the full observation's beam radius
+            # even when a task reads only some of its integrations.
+            geometry_xdt["REACHES_IMAGE"] = reaches
         if times.size < reaches.sizes["time"]:
             move_into_tree(ps_xdt, ms_name, ps_xdt[ms_name].isel(time=times))
     return n_dropped

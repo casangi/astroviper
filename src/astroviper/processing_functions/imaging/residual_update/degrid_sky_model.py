@@ -13,7 +13,9 @@ Each time the error is measured, the degridder against the direct sum, for a sma
 the data:
 
 - a few times, spread over the observation, with baselines that hold each antenna, so that
-  one antenna with a wrong pointing counts as it does in all data;
+  one antenna with a wrong pointing counts as it does in all data. If none of them points at
+  the place that has most of the flux of a mosaic, the error is too large, for a radio galaxy
+  ten times: it is relative to the little that these times see;
 - the channel of the data that is farthest from the frequency of its table;
 - the same flux on a lattice of at most 256 x 256 pixels. The degridder has nearly the same
   relative error for it, because its error depends on where the flux is in the beams, and

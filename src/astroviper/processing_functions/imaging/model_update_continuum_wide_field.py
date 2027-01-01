@@ -73,6 +73,10 @@ def model_update_continuum_wide_field(
         in the second return value of the setup of all data of the image channel. A part of these
         data needs the same tables, and its Measurement Sets need
         :func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_tangent_plane_geometry`.
+        In a mosaic they need, before it,
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_mosaic_data_group`
+        for the integrations that ``LARGEST_POINTING_DISTANCE`` of the tables tells
+        (:func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`).
         ``"taylor_normalization_xds"`` is for the whole band. It is from
         :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`,
         which makes it of the sums of all setups.
@@ -624,7 +628,9 @@ def model_update_continuum_wide_field(
     imager : str, optional
         Registry name of an imager with beam models (a key of
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
-        whose methods run the stage: ``"continuum_mvc_wide_field"``.
+        whose methods run the stage: ``"continuum_mvc_wide_field"`` (default), or
+        ``"continuum_mvc_mosaic"`` for several pointings in one image, which needs a
+        gridder that applies a beam and natural weights.
     image_data_group_in_name : str, optional
         Key in the image's ``data_groups`` whose ``"sky"`` (and, optionally,
         ``"mask"``) roles name the input data variables.  Datasets without
@@ -1002,9 +1008,9 @@ def _check(
 ):
     """The checks of the configuration."""
     from astroviper.processing_functions import fft
-    from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
-        check_model_update,
+    from astroviper.processing_functions.imaging.config_check import check_model_update
+    from astroviper.processing_functions.imaging.config_check.common import (
+        continuum_imaging_mode,
     )
     from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
@@ -1024,4 +1030,6 @@ def _check(
     }
     if auto_mask_params is not None:
         config["auto_mask_params"] = auto_mask_params
-    check_model_update(config, mode=CONTINUUM_SINGLE_FIELD, require_complete=True)
+    check_model_update(
+        config, mode=continuum_imaging_mode(imager), require_complete=True
+    )

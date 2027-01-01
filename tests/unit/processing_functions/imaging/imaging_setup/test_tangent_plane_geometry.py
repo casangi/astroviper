@@ -8,8 +8,11 @@ from astroviper.processing_functions.coordinates.coordinate_transforms import (
     tangent_plane_uvw,
 )
 from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
+    add_mosaic_data_group,
     add_tangent_plane_data_group,
     add_tangent_plane_geometry,
+    has_several_phase_centers,
+    is_on_tangent_plane,
 )
 from tests.unit.processing_functions.imaging.mosaic_test_data import (
     make_image,
@@ -122,6 +125,37 @@ def test_the_data_group_of_the_tangent_plane():
         assert ms_xdt.UVW_TANGENT_PLANE.dims == ms_xdt.UVW.dims
     # At the tangent point nothing changes.
     np.testing.assert_allclose(ps_xdt["b"].UVW_TANGENT_PLANE, uvw["b"], rtol=1e-12)
+
+
+def test_the_data_group_of_a_mosaic():
+    """Integrations that do not reach an image channel have no weight in its data channels,
+    also in the group that the new one is made from."""
+    tangent_point = np.array([1.0, 0.7])
+    ps_xdt = {
+        name: make_mosaic(
+            "linear", tangent_point, lm, n_time=1, frequency=frequency
+        ).ms_xdt
+        for name, lm, frequency in (
+            ("a", [[0.01, -0.02], [-0.02, 0.01]], (1.0e9, 1.1e9, 1.2e9)),
+            ("b", [[0.01, -0.02]], (1.2e9,)),
+        )
+    }
+    assert has_several_phase_centers(ps_xdt)
+    assert not has_several_phase_centers({"b": ps_xdt["b"]})
+    weight = {name: ms_xdt.WEIGHT.copy(deep=True) for name, ms_xdt in ps_xdt.items()}
+    img_xds = make_image(tangent_point, 6, 8, 1e-3, (1.05e9, 1.2e9))
+    reaches_image = {
+        "a": xr.DataArray([[True, False], [False, True]]),
+        "b": xr.DataArray([[False, True]]),
+    }
+    add_mosaic_data_group(ps_xdt, img_xds, reaches_image)
+    assert is_on_tangent_plane(ps_xdt, "tangent_plane")
+    assert not is_on_tangent_plane(ps_xdt, "corrected")
+    is_used = np.array([[True, True, False], [False, False, True]])[:, None, :, None]
+    np.testing.assert_array_equal(
+        ps_xdt["a"].WEIGHT, np.where(is_used, weight["a"], np.nan)
+    )
+    np.testing.assert_array_equal(ps_xdt["b"].WEIGHT, weight["b"])
 
 
 def _without_direction(image):

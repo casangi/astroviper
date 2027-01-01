@@ -3,10 +3,9 @@
 from astroviper.processing_functions.imaging.imager_cube_single_field import (
     ImagerCubeSingleField,
 )
-
-# The data group for the one image of all pointings: the setup makes it from the data
-# group of the user, and the residual updates grid it.
-_DATA_GROUP = "tangent_plane"
+from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
+    MOSAIC_DATA_GROUP,
+)
 
 
 class ImagerCubeMosaic(ImagerCubeSingleField):
@@ -25,7 +24,7 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
 
     name = "cube_mosaic"
     field_layout = "mosaic"
-    gridded_data_group_name = _DATA_GROUP
+    gridded_data_group_name = MOSAIC_DATA_GROUP
 
     @staticmethod
     def imaging_setup(
@@ -85,7 +84,6 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
         import time
 
         import numpy as np
-        import xarray as xr
 
         from astroviper.processing_functions.imaging.config_check.mosaic import (
             find_times_that_reach_image,
@@ -99,34 +97,21 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
             region_margin,
         )
         from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
-            add_tangent_plane_data_group,
+            add_mosaic_data_group,
+            has_several_phase_centers,
         )
         from astroviper.processing_functions.imaging.utils.cycle_control import (
             complete_cycle_control_params,
         )
-        from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-            get_frequency_map,
-        )
         from astroviper.utils.data_group_tools import set_data_group_roles_xds
 
         start = time.time()
-        add_tangent_plane_data_group(
-            ps_xdt,
-            img_xds,
-            ms_data_group_in_name=processing_set_data_group_name,
-            ms_data_group_out_name=_DATA_GROUP,
-        )
         reaches_image = find_times_that_reach_image(
             ps_xdt, img_xds, beam_models, beam_params, processing_function_threads
         )
-        for ms_name, reaches in reaches_image.items():
-            if not reaches.all():
-                ms_xdt = ps_xdt[ms_name]
-                weight = ms_xdt[ms_xdt.attrs["data_groups"][_DATA_GROUP]["weight"]]
-                is_used = reaches.values[:, get_frequency_map(img_xds, ms_xdt)]
-                ms_xdt[weight.name] = weight.where(
-                    xr.DataArray(is_used, dims=("time", "frequency"))
-                )
+        add_mosaic_data_group(
+            ps_xdt, img_xds, reaches_image, processing_set_data_group_name
+        )
         T_tangent_plane = time.time() - start
 
         controls = complete_cycle_control_params(
@@ -143,18 +128,12 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
         )
         margin = 0.0 if region_size is None else region_margin(img_xds, region_size)
 
-        phase_center = np.concatenate(
-            [
-                ms_xdt["observation_geometry_xds"].PHASE_CENTER_RA_DEC.values
-                for ms_xdt in ps_xdt.values()
-            ]
-        )
         timing_df, wide_field_products = imaging_setup_single_field(
             ps_xdt,
             img_xds,
             image_params,
             imaging_weights_params,
-            processing_set_data_group_name=_DATA_GROUP,
+            processing_set_data_group_name=MOSAIC_DATA_GROUP,
             single_precision_image=single_precision_image,
             processing_function_threads=processing_function_threads,
             fft_backend=fft_backend,
@@ -168,7 +147,7 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
             gridder=gridder,
             beam_models=beam_models,
             beam_params=beam_params,
-            psf_beam_overlap=len(np.unique(phase_center, axis=0)) > 1,
+            psf_beam_overlap=has_several_phase_centers(ps_xdt),
             margin=margin,
         )
         timing_df["T_wide_field_products"] += T_tangent_plane
@@ -183,7 +162,7 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
                 wide_field_products,
                 region_size,
                 controls["primary_beam_limit"],
-                _DATA_GROUP,
+                MOSAIC_DATA_GROUP,
                 processing_function_threads=processing_function_threads,
                 fft_backend=fft_backend,
                 complex_dtype=np.complex64 if single_precision_image else np.complex128,
@@ -288,7 +267,7 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
             img_xds,
             image_params,
             model_exists,
-            processing_set_data_group_name=_DATA_GROUP,
+            processing_set_data_group_name=MOSAIC_DATA_GROUP,
             instrument_polarization_basis=instrument_polarization_basis,
             single_precision_image=single_precision_image,
             processing_function_threads=processing_function_threads,

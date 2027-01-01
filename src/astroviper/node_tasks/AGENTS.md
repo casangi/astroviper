@@ -69,7 +69,7 @@ The imager with `beam_models` does not have these parameters. Its nodes
 | Cache | Written by | Read by |
 | --- | --- | --- |
 | `imaging_weights` | Setup, but not natural weights, which each task makes again | Residual update |
-| `gridder_tables` | Setup, for a gridder with a beam: one set for each image channel, so that all blocks and tasks use the same tables and the same uv grid | Residual update |
+| `gridder_tables` | Setup, for a gridder with a beam: one set for each image channel, so that all blocks and tasks use the same tables and the same uv grid | Residual update; for a mosaic also PSFs of the regions, which need the round beams |
 | `region_weights` | Setup | PSFs of the regions |
 | `region_functions` | PSFs of the regions | Model update |
 | `clean_mask` | The application (the mask of the user), model update (the automatic one) | Model update |

@@ -39,6 +39,7 @@ def make_round_beam(
     processing_function_threads: int = 1,
     *,
     antenna_weight: np.ndarray | None = None,
+    lowest_frequency: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """The mean power beam of the antennas, made round and cut at its first minimum.
 
@@ -55,6 +56,12 @@ def make_round_beam(
     image has the square of this beam, which the normalization interpolates with splines.
     Behind an end with a slope, which the beam polynomials have at their first zero, the
     splines would swing far below zero.
+
+    An image with Taylor terms needs more (``lowest_frequency``). At its edge only the low
+    frequencies have a source in their main beam. The data of the high ones have it in their
+    sidelobes: a beam that ends before would leave the errors of the sky model there out of
+    the image of this place. The terms of the source could then take any value that fits the
+    low frequencies, and the wrong visibilities at the high ones disturb all other sources.
 
     Parameters
     ----------
@@ -73,6 +80,13 @@ def make_round_beam(
         The part of each antenna in the mean at each frequency, not negative and with a
         sum above 0. An antenna without any weight does not count at all. All are equal by
         default.
+    lowest_frequency : float, optional, Hz
+        The lowest frequency of an image with Taylor terms. The beams of all its frequencies
+        then end near the first minimum at this one: at ``r_end``, the radius of their own
+        first minimum times ``frequency / lowest_frequency``, if the models go on until
+        there. A beam that gets longer keeps its sidelobes, times
+        ``(1 - (r / r_end)**4)**2``. ``None`` (default): each beam ends at its own first
+        minimum.
 
     Returns
     -------
@@ -85,9 +99,19 @@ def make_round_beam(
     Raises
     ------
     ValueError
-        If a model needs the elevation, or if the beam does not fall from its centre.
+        If a model needs the elevation, if the beam does not fall from its centre, or if
+        ``lowest_frequency`` is above one of ``frequency``.
     """
     frequency = np.atleast_1d(np.asarray(frequency, dtype=np.float64))
+    if lowest_frequency is None:
+        longest_wavelength = SPEED_OF_LIGHT / frequency.min()
+    elif 0.0 < lowest_frequency <= frequency.min():
+        longest_wavelength = SPEED_OF_LIGHT / lowest_frequency
+    else:
+        raise ValueError(
+            "lowest_frequency must be above 0 and at most the lowest frequency of the "
+            f"beam, {frequency.min()} Hz, got {lowest_frequency!r}."
+        )
     beam_model_map = np.asarray(beam_model_map)
     if antenna_weight is None:
         antenna_weight = np.ones((frequency.size, beam_model_map.size))
@@ -106,7 +130,7 @@ def make_round_beam(
     diameter = [aperture_diameters(model)[0] for model in models]
     wavelength = SPEED_OF_LIGHT / frequency
     step = wavelength.min() / max(diameter) / _STEPS_PER_RESOLUTION
-    n_radius = int(_SEARCH_RADIUS * wavelength.max() / min(diameter) / step) + 1
+    n_radius = int(_SEARCH_RADIUS * longest_wavelength / min(diameter) / step) + 1
     radius = step * np.arange(n_radius)
     angle = 2.0 * np.pi * np.arange(_N_POSITION_ANGLE) / _N_POSITION_ANGLE
     lm = np.stack([np.outer(radius, f(angle)) for f in (np.cos, np.sin)], axis=-1)
@@ -138,6 +162,16 @@ def make_round_beam(
     minimum = np.take_along_axis(power, end[:, None], axis=1)
     power_beam = (power - minimum) / (1.0 - minimum)
     power_beam *= 1.0 - (radius / radius[end][:, None]) ** 4
+    if lowest_frequency is not None:
+        # The models that go on farthest have an end, too.
+        farthest = np.where(model_weight > 0, max_rad_1ghz, 0.0).max(axis=0)
+        farthest = np.floor(farthest / (frequency / 1e9) / step)
+        common_end = np.round(end * frequency / lowest_frequency)
+        common_end = np.minimum(common_end, farthest).clip(max=n_radius - 1).astype(int)
+        for i in np.flatnonzero(common_end > end):
+            cut = np.maximum(1.0 - (radius / radius[common_end[i]]) ** 4, 0.0)
+            power_beam[i] = power[i] * cut**2
+            end[i] = common_end[i]
     power_beam[np.arange(n_radius) >= end[:, None]] = 0.0
     return radius[: end.max() + 1], power_beam[:, : end.max() + 1]
 

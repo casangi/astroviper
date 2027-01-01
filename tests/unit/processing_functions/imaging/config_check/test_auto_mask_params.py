@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from astroviper.processing_functions.imaging.config_check import (
+    CONTINUUM_MOSAIC,
     CONTINUUM_SINGLE_FIELD,
     CUBE_SINGLE_FIELD,
     check_model_update,
@@ -115,6 +116,7 @@ class TestModelUpdateChecker:
     [
         (CUBE_SINGLE_FIELD, {"beam_models": ["dish"]}),
         (CONTINUUM_SINGLE_FIELD, {"imager": "continuum_mvc_wide_field"}),
+        (CONTINUUM_MOSAIC, {"imager": "continuum_mvc_mosaic"}),
     ],
 )
 def test_a_level_from_the_sidelobe_with_beam_models(mode, config):

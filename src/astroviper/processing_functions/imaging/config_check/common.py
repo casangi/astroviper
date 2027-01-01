@@ -40,6 +40,7 @@ class ImagingMode:
 CUBE_SINGLE_FIELD = ImagingMode("cube", "single_field")
 CUBE_MOSAIC = ImagingMode("cube", "mosaic")
 CONTINUUM_SINGLE_FIELD = ImagingMode("continuum", "single_field")
+CONTINUUM_MOSAIC = ImagingMode("continuum", "mosaic")
 
 
 def require_mapping(name, value):
@@ -223,6 +224,32 @@ def configured_imager(config, *, mode):
         has_beam_models = config.get("beam_models") is not None
         return IMAGERS[imager_name(mode, config["continuum_mode"], has_beam_models)]
     return None
+
+
+def continuum_imaging_mode(imager):
+    """The mode of a continuum imager, for a function that gets its name.
+
+    Parameters
+    ----------
+    imager : str
+        Registry name of the imager.
+
+    Returns
+    -------
+    ImagingMode
+
+    Raises
+    ------
+    ValueError
+        If ``imager`` is not the name of a continuum imager.
+    """
+    from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+        check_imager,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import imaging_mode
+
+    check_imager(imager, imaging_kind="continuum")
+    return imaging_mode(imager)
 
 
 def makes_channel_images(config, *, mode):

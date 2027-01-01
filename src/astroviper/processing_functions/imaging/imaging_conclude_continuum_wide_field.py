@@ -56,6 +56,10 @@ def imaging_conclude_continuum_wide_field(
         in the second return value of the setup of all data of the image channel. A part of these
         data needs the same tables, and its Measurement Sets need
         :func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_tangent_plane_geometry`.
+        In a mosaic they need, before it,
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_mosaic_data_group`
+        for the integrations that ``LARGEST_POINTING_DISTANCE`` of the tables tells
+        (:func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`).
         ``"taylor_normalization_xds"`` is for the whole band. It is from
         :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`,
         which makes it of the sums of all setups.
@@ -81,7 +85,9 @@ def imaging_conclude_continuum_wide_field(
     imager : str, optional
         Registry name of an imager with beam models (a key of
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
-        whose methods run the stage: ``"continuum_mvc_wide_field"``.
+        whose methods run the stage: ``"continuum_mvc_wide_field"`` (default), or
+        ``"continuum_mvc_mosaic"`` for several pointings in one image, which needs a
+        gridder that applies a beam and natural weights.
     primary_beam_limit : float, optional
         ``SKY_RESTORED_FLAT_SKY`` is NaN where the primary beam is smaller.
     restoration_output : {"apparent", "primary_beam_corrected", "both"}, optional
@@ -255,16 +261,15 @@ def imaging_conclude_continuum_wide_field(
 def _check(config):
     """The checks of the arguments, a mapping."""
     from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
         check_driver_workflow,
     )
     from astroviper.processing_functions.imaging.config_check.common import (
         configured_imager,
+        continuum_imaging_mode,
     )
 
-    imager = configured_imager(
-        {"imager": config["imager"]}, mode=CONTINUUM_SINGLE_FIELD
-    )
+    mode = continuum_imaging_mode(config["imager"])
+    imager = configured_imager({"imager": config["imager"]}, mode=mode)
     if not imager.uses_beam_models:
         raise ValueError(
             f"The imager {imager.name!r} has no beam models: its conclusion is "
@@ -288,5 +293,5 @@ def _check(config):
                 ],
             },
         },
-        mode=CONTINUUM_SINGLE_FIELD,
+        mode=mode,
     )

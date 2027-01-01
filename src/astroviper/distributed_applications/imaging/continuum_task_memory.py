@@ -153,8 +153,22 @@ def divide_continuum_work(ps_xdt, img_xds, image_channels, config):
     from astroviper.processing_functions.imaging.imager_registry import imaging_mode
 
     # Dask's threads in the process of the application, or workers of their own.
-    is_one_process = config["compute_resources"]["scheduler"] != "distributed"
-    cluster = _Cluster(config["thread_info"], _process_bytes(config, is_one_process))
+    resources = config["compute_resources"]
+    scheduler = resources["scheduler"]
+    is_one_process = scheduler != "distributed"
+    thread_info = config["thread_info"]
+    if thread_info is None and scheduler in ("synchronous", "threads"):
+        # Dask can use fewer task slots than the number of CPUs, even
+        # when a single task uses several processing threads.
+        slots = 1 if scheduler == "synchronous" else resources.get("n_worker_slots")
+        if slots:
+            size = resources.get("memory_total_bytes")
+            if not size:
+                from astroviper.utils.data_partitioning import get_thread_info
+
+                size = get_thread_info()["workers"][0][1] * _GIB
+            thread_info = {"workers": [(slots, size / _GIB)]}
+    cluster = _Cluster(thread_info, _process_bytes(config, is_one_process))
     selections = [channel["data_selection"] for channel in image_channels]
     n_channel = len(selections)
     requested = (config["n_mapping_parallelism"] or {}).get("frequency")

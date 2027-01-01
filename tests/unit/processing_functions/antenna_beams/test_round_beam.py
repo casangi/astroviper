@@ -56,16 +56,7 @@ def test_the_mean_of_the_antennas(antenna_weight):
     parts = [[1 / 3, 2 / 3]] * 2 if antenna_weight is None else [[2 / 3, 1 / 3], [0, 1]]
 
     def power(r, nu, part):
-        angle = 2 * np.pi * np.arange(40) / 40
-        jones = [
-            [
-                exact.jones_matrix(m, r * np.cos(a), r * np.sin(a), nu, elevation)
-                for a in angle
-            ]
-            for m in models
-        ]
-        of_model = np.sum(np.abs(jones) ** 2, axis=(-2, -1)).mean(axis=1) / 2
-        return of_model @ part
+        return np.dot([_mean_power(m, r, nu, elevation) for m in models], part)
 
     for beam, nu, part in zip(power_beam, frequency, parts, strict=True):
         end = np.flatnonzero(beam)[-1] + 1
@@ -82,6 +73,62 @@ def test_the_mean_of_the_antennas(antenna_weight):
         make_round_beam(packed, [1, 0, 1], frequency)
     # The first model does not need it.
     make_round_beam(packed, [0, 0, 0], frequency)
+
+
+def _mean_power(model, radius, frequency, elevation):
+    """The power beam of an antenna, the mean over 40 position angles."""
+    angle = 2 * np.pi * np.arange(40) / 40
+    jones = [
+        exact.jones_matrix(model, l, m, frequency, elevation)
+        for l, m in zip(radius * np.cos(angle), radius * np.sin(angle), strict=True)
+    ]
+    return np.sum(np.abs(jones) ** 2) / 2 / angle.size
+
+
+@pytest.mark.parametrize("model_end", [0.06, 0.036])
+def test_the_beams_of_an_image_with_taylor_terms_end_at_one_distance(model_end):
+    """Near the end of that of the lowest frequency, but not beyond the end of the model.
+    Until there the others have their sidelobes."""
+    frequency = np.array([1.05e9, 1.2e9, 1.45e9])
+    model = {**aperture_model(1), "max_radius_1ghz": model_end}
+    packed = pack_beam_models([as_dataset(model, CORRELATIONS)], frequency)
+    own_radius, own_beam = make_round_beam(packed, [0], frequency)
+    radius, power_beam = make_round_beam(
+        packed, [0], frequency, lowest_frequency=frequency[0]
+    )
+    n = own_radius.size
+    np.testing.assert_array_equal(radius[:n], own_radius)
+    np.testing.assert_array_equal(power_beam[0, :n], own_beam[0])
+    assert not power_beam[0, n:].any() and radius[-1] < 1.02 * own_radius[-1]
+    for channel in (1, 2):
+        nu = frequency[channel]
+        own_end, end = (
+            np.flatnonzero(beam[channel])[-1] + 1 for beam in (own_beam, power_beam)
+        )
+        # The radius of a beam is proportional to the wavelength.
+        expected_end = min(radius[own_end] * nu / frequency[0], model_end / (nu / 1e9))
+        np.testing.assert_allclose(radius[1] * end, expected_end, atol=radius[1])
+        center = _mean_power(model, 0.0, nu, np.pi / 2)
+        for i in (0, own_end // 2, own_end, (own_end + end) // 2):
+            expected = _mean_power(model, radius[i], nu, np.pi / 2) / center
+            expected *= (1 - (i / end) ** 4) ** 2
+            np.testing.assert_allclose(
+                power_beam[channel, i], expected, rtol=0, atol=1e-6
+            )
+        assert expected > 5e-4
+
+    # This model ends at its first zero, and the beam with it.
+    airy = pack_beam_models([airy_disk_model("vla_nvss", func="casa_airy")], frequency)
+    for longer, own in zip(
+        make_round_beam(airy, [0], frequency, lowest_frequency=frequency[0]),
+        make_round_beam(airy, [0], frequency),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(longer, own)
+    with pytest.raises(
+        ValueError, match="lowest_frequency must be above 0 and at most"
+    ):
+        make_round_beam(packed, [0], frequency, lowest_frequency=1.2e9)
 
 
 def test_a_beam_goes_on_beyond_the_end_of_its_model():

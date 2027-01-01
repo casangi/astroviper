@@ -95,6 +95,7 @@ CHAIN = {
         f"{DA}/imaging/image_continuum_single_field.py",
         "image_continuum_single_field",
     ): KEYWORD,
+    (f"{DA}/imaging/image_continuum_mosaic.py", "image_continuum_mosaic"): KEYWORD,
     (f"{DA}/imaging/image_continuum_single_field.py", "run_continuum_imaging"): KEYWORD,
     (
         f"{DA}/imaging/continuum_wide_field_cycles.py",
@@ -411,6 +412,18 @@ CHAIN = {
     (
         f"{IM}/imager_continuum_mvc_wide_field.py",
         "ImagerContinuumMvcWideField.model_update",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_mosaic.py",
+        "ImagerContinuumMvcMosaic.imaging_setup",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_mosaic.py",
+        "ImagerContinuumMvcMosaic.residual_update",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_mosaic.py",
+        "ImagerContinuumMvcMosaic.model_update",
     ): KEYWORD,
     (
         f"{IM}/imager_continuum_single_field.py",
@@ -807,10 +820,17 @@ DOCUMENTED_BY = {
             "clean_orthonormal_terms",
         ),
     ),
-    # it takes the place of a method that the other continuum imagers inherit
+    # they take the place of a method that the other continuum imagers inherit
     (
         f"{IM}/imager_continuum_mvc_wide_field.py",
         "ImagerContinuumMvcWideField.model_update",
+    ): (
+        "imager_continuum_base.ImagerContinuum.model_update`",
+        (f"{IM}/imager_continuum_base.py", "ImagerContinuum.model_update"),
+    ),
+    (
+        f"{IM}/imager_continuum_mvc_mosaic.py",
+        "ImagerContinuumMvcMosaic.model_update",
     ): (
         "imager_continuum_base.ImagerContinuum.model_update`",
         (f"{IM}/imager_continuum_base.py", "ImagerContinuum.model_update"),
@@ -933,6 +953,7 @@ ROOTS = {
         f"{DA}/imaging/image_continuum_single_field.py",
         "image_continuum_single_field",
     ),
+    (f"{DA}/imaging/image_continuum_mosaic.py", "image_continuum_mosaic"),
     (
         f"{DA}/imaging/image_cube_single_field_delphi.py",
         "image_cube_single_field_delphi",

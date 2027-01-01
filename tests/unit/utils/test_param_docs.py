@@ -38,6 +38,10 @@ def make_something(size, name: str = "a"):
         - ``"a"``, and
         - ``"b"`` : both.
 
+    Notes
+    -----
+    It is made.
+
     Returns
     -------
     None
@@ -50,10 +54,13 @@ def make_something(size, name: str = "a"):
     }
 
 
-@pytest.mark.parametrize("layer", [applications, node_tasks])
-def test_a_mosaic_takes_the_texts_of_one_field(layer):
-    """All those that it has no text of its own for: the functions have the same
-    parameters."""
+@pytest.mark.parametrize(
+    "layer, kind",
+    [(applications, "cube"), (node_tasks, "cube"), (applications, "continuum")],
+)
+def test_a_mosaic_takes_the_texts_of_one_field(layer, kind):
+    """All those that it has no text of its own for."""
+    of_mosaic = getattr(layer, f"image_{kind}_mosaic")
     mosaic, one_field = (
         dict(
             re.findall(
@@ -62,13 +69,13 @@ def test_a_mosaic_takes_the_texts_of_one_field(layer):
                 flags=re.MULTILINE,
             )
         )
-        for function in (layer.image_cube_mosaic, layer.image_cube_single_field)
+        for function in (of_mosaic, getattr(layer, f"image_{kind}_single_field"))
     )
-    parameters = inspect.signature(layer.image_cube_mosaic).parameters
+    parameters = inspect.signature(of_mosaic).parameters
     assert set(parameters) <= set(mosaic)
     registry = _load_registry()
     of_one_field = [
-        name for name in parameters if f"image_cube_mosaic.{name}" not in registry
+        name for name in parameters if f"image_{kind}_mosaic.{name}" not in registry
     ]
     assert of_one_field
     for name in of_one_field:

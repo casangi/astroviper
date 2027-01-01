@@ -85,10 +85,15 @@ def config(n_terms=2, has_regions=True, **options):
 
 
 LARGER_BEAM = {"restoring_beam": [2.4e-4, 2.4e-4, 0.0]}
+MOSAIC = {"imager": "continuum_mvc_mosaic", "gridder": "aw_projection"}
+# 3 x 3 phase centres, 7.6 arcmin apart.
+OF_MOSAIC = np.radians(7.6 / 60) * np.array(
+    [(i, j) for i in (-1, 0, 1) for j in (-1, 0, 1)]
+)
 # The largest resident memory in MB of one task in each of STAGES, above its process, of runs of
-# image_continuum_single_field with few visibilities and the setting of Dask's workers
-# (MALLOC_TRIM_THRESHOLD_). In the residual update the task has the sum of an earlier image
-# channel.
+# image_continuum_single_field or image_continuum_mosaic with few visibilities and the setting of
+# Dask's workers (MALLOC_TRIM_THRESHOLD_). In the residual update the task has the sum of an
+# earlier image channel.
 PEAKS = [
     (1024, "IQUV", {}, (43.9, 54.5, 36.2, 123.2, 116.9, 83.4)),
     (2048, "IQUV", {}, (106.5, 182.9, 97.8, 475.0, 360.4, 326.7)),
@@ -160,6 +165,20 @@ PEAKS = [
         {"gridder": "aw_projection"},
         (229.4, 182.5, 111.5, 315.9, 349.8, 327.1),
     ),
+    (1024, "IQUV", MOSAIC, (59.7, 53.3, 49.7, 83.3, 99.3, 83.8)),
+    (2048, "IQUV", MOSAIC, (229.5, 182.9, 115.7, 328.8, 349.0, 326.7)),
+    (
+        1024,
+        "IQUV",
+        {**MOSAIC, "n_terms": 3},
+        (59.5, 83.9, 66.5, 100.4, 135.6, 117.9),
+    ),
+    (
+        2048,
+        "IQUV",
+        {**MOSAIC, "n_terms": 3},
+        (229.5, 184.0, 168.4, 396.7, 451.3, 462.6),
+    ),
 ]
 
 
@@ -167,8 +186,12 @@ PEAKS = [
 def test_the_estimates_are_upper_limits_near_the_peaks(
     n_pixels, stokes, options, peaks
 ):
-    img_xds = image(n_pixels, stokes)
-    estimates = continuum_stage_bytes(img_xds, config(**options), len(stokes))
+    estimates = continuum_stage_bytes(
+        image(n_pixels, stokes),
+        config(**options),
+        len(stokes),
+        pointing_lm=OF_MOSAIC if "imager" in options else None,
+    )
     for stage, peak in zip(STAGES, peaks, strict=True):
         if peak is None:
             assert stage not in estimates
@@ -178,11 +201,16 @@ def test_the_estimates_are_upper_limits_near_the_peaks(
 
 
 @pytest.mark.parametrize(
-    "n_pixels, of_setup, of_residual_update",
-    [(1024, 69.4, 225.0), (2048, 228.6, 822.2)],
+    "n_pixels, imager, of_setup, of_residual_update",
+    [
+        (1024, {}, 69.4, 225.0),
+        (2048, {}, 228.6, 822.2),
+        (1024, MOSAIC, 104.2, 252.9),
+        (2048, MOSAIC, 228.7, 916.7),
+    ],
 )
 def test_the_estimate_with_tables_of_jones_matrices_is_an_upper_limit(
-    n_pixels, of_setup, of_residual_update
+    n_pixels, imager, of_setup, of_residual_update
 ):
     """The tables are read for each image channel. Those of these runs are smaller than the
     largest that the estimate counts."""
@@ -192,8 +220,11 @@ def test_the_estimate_with_tables_of_jones_matrices_is_an_upper_limit(
         "beam_models": beam_models(FIXED_BEAM_MODELS),
         "gridding_kernel_params": {"mueller_selection": list(range(16))},
     }
+    pointing_lm = OF_MOSAIC if imager else None
     of_round_beam, of_tables = (
-        continuum_stage_bytes(img_xds, config(**of_run), 4)
+        continuum_stage_bytes(
+            img_xds, config(**{**imager, **of_run}), 4, pointing_lm=pointing_lm
+        )
         for of_run in ({"gridder": "aw_projection"}, options)
     )
     assert max(of_round_beam["setup"], of_setup * MB) < of_tables["setup"]
@@ -294,12 +325,18 @@ def divided(workers, ps_xdt, img_xds, n_image_channel=16, **options):
     return division | {"n_data_blocks": n_blocks}, stages
 
 
-def test_three_epochs_of_vlass_fit_into_12_gb():
+@pytest.mark.parametrize("options", [{}, MOSAIC])
+def test_three_epochs_of_vlass_fit_into_12_gb(options, monkeypatch):
     """One task at a time for 7200 x 7200 pixels in I, Q, U and V with two terms, and all data
-    of an image channel in one block."""
+    of an image channel in one block. The phase centres of the mosaic are 30 arcmin apart."""
+    monkeypatch.setattr(
+        continuum_task_memory, "phase_center_lm", lambda *_: 4.0 * OF_MOSAIC
+    )
     epoch = measurement_set(288, 351, 1024)
     ps_xdt = {"first": epoch, "second": epoch, "third": epoch}
-    division, stages = divided([(1, 11.6 * GB)], ps_xdt, image(7200, width=72))
+    division, stages = divided(
+        [(1, 11.6 * GB)], ps_xdt, image(7200, width=72), **options
+    )
     assert division["n_data_blocks"] == 1
     assert (stages.n_tasks == 1).all() and (stages.estimated_bytes < 12 * GB).all()
 
@@ -458,3 +495,41 @@ def test_the_weights_of_the_whole_band(n_pixels, peak):
     assert of_process() + estimates["threads"] <= 1.3 * (PROCESS + peak * MB)
     # 5 copies fewer, each with 8 bytes for a pixel.
     assert estimates["threads"] - estimates["distributed"] == 5 * 8 * n_pixels**2
+
+
+@pytest.mark.parametrize("scheduler, slots", [("synchronous", 1), ("threads", 3)])
+def test_local_tasks_share_only_the_slots_of_the_scheduler(
+    simple_sizes, scheduler, slots
+):
+    """The host may have more CPUs than the scheduler uses for simultaneous tasks."""
+    resources = {
+        "scheduler": scheduler,
+        "n_worker_slots": slots,
+        "memory_total_bytes": 100 * GB,
+    }
+    _, stages = simple_sizes([(1, 0)], thread_info=None, compute_resources=resources)
+    assert stages.tasks_at_a_time.max() == slots
+    assert (
+        stages.loc["conclusion", "estimated_bytes"] == of_process(slots) + GIB // 4 + GB
+    )
+
+
+def test_single_channel_with_synchronous_regions():
+    """One channel of a field has many regional PSFs but only one task at a time."""
+    resources = {
+        "scheduler": "synchronous",
+        "n_worker_slots": 1,
+        "memory_total_bytes": 16 * GB,
+    }
+    _, stages = divided(
+        [(1, 0)],
+        {"first": measurement_set(6, 36, 1)},
+        image(1024),
+        n_image_channel=1,
+        thread_info=None,
+        compute_resources=resources,
+        n_terms=1,
+        deconvolver="hogbom",
+    )
+    assert stages.loc[REGIONS, "n_tasks"] == 1
+    assert (stages.tasks_at_a_time == 1).all()

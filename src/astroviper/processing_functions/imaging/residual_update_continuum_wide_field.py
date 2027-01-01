@@ -44,7 +44,11 @@ def continuum_wide_field_setup(
         ``antenna_xds`` and with ``observation_geometry_xds`` (from
         :func:`~astroviper.processing_functions.coordinates.observation_geometry.add_observation_geometry`).
         Changed in place: the imaging weights are added, and samples that cannot be used
-        lose their weight.
+        lose their weight. Nothing is predicted here, so that data with what
+        :func:`~astroviper.processing_functions.visibility_prediction.data_effects.add_data_effects`
+        adds are refused: call it before the residual updates, and then
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_antenna_responses`
+        for the data with it.
     img_xds : xarray.Dataset
         Empty image of the correlations with one time and the frequency of the image
         channel. Changed in place: the attributes that describe the image are added.
@@ -106,6 +110,9 @@ def continuum_wide_field_setup(
         ``PRIMARY_BEAM`` is the effective primary beam of the whole band, one for all
         Stokes planes and Taylor terms
         (:mod:`~astroviper.processing_functions.imaging.normalization.taylor_normalization`).
+        In a mosaic it is that of all pointings, and each time of the data has its own phase
+        centre
+        (:class:`~astroviper.processing_functions.imaging.imager_continuum_mvc_mosaic.ImagerContinuumMvcMosaic`).
     beam_params : dict, optional
         Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
         of the elements of the 4x4 Mueller matrix of a baseline to apply, the others
@@ -123,7 +130,9 @@ def continuum_wide_field_setup(
     imager : str, optional
         Registry name of an imager with beam models (a key of
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
-        whose methods run the stage: ``"continuum_mvc_wide_field"``.
+        whose methods run the stage: ``"continuum_mvc_wide_field"`` (default), or
+        ``"continuum_mvc_mosaic"`` for several pointings in one image, which needs a
+        gridder that applies a beam and natural weights.
     taylor_setup_sums_xds : xarray.Dataset, optional
         For an imager with beam models: the sums of the setup over other image channels
         of the same task, as the setup returns them
@@ -338,21 +347,25 @@ def continuum_wide_field_setup(
         For parameters or data that do not fit. If ``img_xds`` does not have one frequency
         or an image channel is too wide, before anything is changed.
     """
+    from astroviper.processing_functions.imaging.config_check.common import (
+        continuum_imaging_mode,
+    )
+
+    mode = continuum_imaging_mode(imager)
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
             check_model_update,
             check_residual_update,
         )
 
-        check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
+        check_residual_update(locals(), mode=mode)
         check_model_update(
             {
                 "imager": imager,
                 "image_params": image_params,
                 "cycle_control_params": cycle_control_params or {},
             },
-            mode=CONTINUUM_SINGLE_FIELD,
+            mode=mode,
         )
 
     import pandas as pd
@@ -381,6 +394,7 @@ def continuum_wide_field_setup(
         img_xds,
         {**locals(), "visibility_prediction_params": {"predict": "dft"}},
         log_warnings=log_warnings,
+        mode=mode,
     )
     # A residual update chooses how it predicts.
     del measurement_equation["prediction"]
@@ -497,6 +511,10 @@ def residual_update_continuum_wide_field(
         in the second return value of the setup of all data of the image channel. A part of these
         data needs the same tables, and its Measurement Sets need
         :func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_tangent_plane_geometry`.
+        In a mosaic they need, before it,
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_mosaic_data_group`
+        for the integrations that ``LARGEST_POINTING_DISTANCE`` of the tables tells
+        (:func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`).
         ``"taylor_normalization_xds"`` is for the whole band. It is from
         :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`,
         which makes it of the sums of all setups.
@@ -518,7 +536,9 @@ def residual_update_continuum_wide_field(
     imager : str, optional
         Registry name of an imager with beam models (a key of
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
-        whose methods run the stage: ``"continuum_mvc_wide_field"``.
+        whose methods run the stage: ``"continuum_mvc_wide_field"`` (default), or
+        ``"continuum_mvc_mosaic"`` for several pointings in one image, which needs a
+        gridder that applies a beam and natural weights.
     processing_set_data_group_name : str, optional
         Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
     single_precision_image : bool, optional
@@ -752,11 +772,13 @@ def residual_update_continuum_wide_field(
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
             check_residual_update,
         )
+        from astroviper.processing_functions.imaging.config_check.common import (
+            continuum_imaging_mode,
+        )
 
-        check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
+        check_residual_update(locals(), mode=continuum_imaging_mode(imager))
 
     import time
 

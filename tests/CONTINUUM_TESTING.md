@@ -68,6 +68,14 @@ Paths below are relative to `tests/`.
   visibilities. The brightest pixels, which the direct sum gets, are the same for each part
   of the data. `gridding_convolution_functions/test_aw_term.py` has the frequencies of the
   tables for a beam model that changes its slope between two channels.
+
+  A large sky was measured once: a radio galaxy of 5 arcmin (100,000 pixels), compact sources
+  and a halo of two million faint pixels, for a scan with the beams of the VLA at 3 GHz and
+  the default tolerance of 1e-4. With 10,000, 100,000 and 1,000,000 pixels in the direct sum
+  the visibilities of the whole sky were right to 8e-7, 8e-9 and 3e-9, and those of the pixels
+  in the degridder alone to 3e-5, for baselines of any length. The error that the images record
+  was 3e-4, because none of the five integrations that it is measured with points at the galaxy.
+  With all integrations it was 3e-5, too.
 - `unit/processing_functions/imaging/normalization/test_taylor_normalization.py`:
   the Taylor terms in I, Q, U and V of a source, from sums over the channels,
   against the solution of the equations of all terms and Stokes parameters at
@@ -99,6 +107,10 @@ Paths below are relative to `tests/`.
   Taylor terms of `taylor_terms_of_sky.py` to 1e-3, 6e-3 and 3e-2, where a term counts.
   What three terms cannot describe of a spectrum stays in the residual image, and its
   sidelobes are most of this error: a sky model that has the true terms has the same one.
+  A source with a rotation measure was measured once, 10 per cent polarized, from 2 to 4 GHz
+  with three terms. For 30 and 100 rad/m**2 the residual images of Q and U keep 0.17 and 1.4
+  per cent of the polarized flux. The first term of Stokes I changes at the source by 5e-7
+  and 2e-5 of it, and elsewhere by 5e-6 and 5e-5 where the primary beam is above one half.
   Noise alone gives restored terms with the noise that the normalization says, also after
   the convolution to a larger beam. There a source that is only in the residual keeps its
   terms to 2e-3 and its spectral index to 0.005, for a spiral of nine antennas and for
@@ -116,6 +128,26 @@ Paths below are relative to `tests/`.
   point spread functions of a region against the image of a source at its place and 2 arcmin
   beside it, from exact visibilities, for one field and for several pointings. Those of a
   small image are whole.
+- `unit/processing_functions/imaging/test_imager_continuum_mvc_mosaic.py`: the imager of a
+  mosaic of 3 x 3 phase centres. Five sources with three terms in I, Q, U and V end below
+  1e-7 of the brightest one after twelve updates, for both gridder beams (round, and the
+  Jones matrices) and both variables of the Taylor terms, with one component pixel for each
+  source. One image channel with one term is the image of `image_cube_mosaic`, one phase
+  centre that of the imager of one field, and four Measurement Sets that of one. In a scan
+  the antennas move by a third of the way to the next field in each integration. With all
+  effects of such data in the prediction (`data_effects`) the true sky leaves 5e-5 of the
+  brightest source in the residual, and at least 1.7e-4 without any one of them. A wrong
+  third term of a source at a primary beam of 0.06 leaves its largest residual at the source:
+  the high channels have it only in their sidelobes, and the gridder sees them there.
+
+  Other skies with three terms were measured once with this gridder. With 20 sources: ten in
+  this mosaic, ten in an image that is 1.4 times as wide, with sources out to the edge of the
+  mosaic, and ten in one field, both down to a primary beam of 0.055. And pairs of 3 and 0.1
+  Jy that are 2.5 arcmin apart on two sides of a border between regions. With boxes about the
+  sources all of them ended below 1e-6 after 7 to 14 updates, with one component pixel for
+  each source at that time, and so did those that were repeated with the automatic mask. The
+  clean beam had 3.4 x 2.6 pixels. Two of the skies with 20 sources ended there with 5.4 x
+  4.1 pixels, too.
 - `unit/processing_functions/imaging/model_update/test_clean_terms_by_regions.py`: the turns
   of the regions. A source gets the functions of its own region, also beside a border. All
   Stokes planes have one order and one read of a region in each turn, and any number of
@@ -156,21 +188,34 @@ Paths below are relative to `tests/`.
   imager. The sums of a residual update do not depend on the tasks. With the direct Fourier
   transform they do not depend on the data blocks either, to 1e-6 in single and 1e-12 in
   double precision. `anti_alias` divides the grid of each block by a sum of its kernel, so
-  the blocks differ by a part of the error of this kernel. An array that moves, with
-  visibilities that are averages over 10 MHz and 30 s, against the exact interferometer.
+  the blocks differ by a part of the error of this kernel. The same for the gridders with a
+  beam, for one field and for a mosaic, in which a block can have no data that reach the
+  image. An array that moves, with visibilities that are averages over 10 MHz and 30 s,
+  against the exact interferometer.
 - `unit/distributed_applications/imaging/test_image_continuum_single_field_beam_models.py`: the
   application for five sources, two beam models and dishes of two sizes, against the
   processing functions called one after the other, and what is in the image and in the
   returned dictionary.
+- `unit/distributed_applications/imaging/test_image_continuum_mosaic.py`: the application for
+  3 x 3 phase centres in two Measurement Sets, with other channels and another order of the
+  pointings in the second one, and with integrations 3 degrees away whose visibilities are 100
+  Jy. The residual ends below 1e-6 of the brightest source, and the restored terms are those
+  of the known sky. The images are those of the processing functions called one after the
+  other. The returned dictionary tells which integrations were used. Visibilities of an array
+  that moves, averaged over 10 MHz and 30 s, end below 1e-5. The degridder for the faint
+  pixels of the sky model changes the images by less than a tenth of its tolerance, and beam
+  models whose tables would be too large for it lead to the direct sum and one warning.
 - `unit/distributed_applications/imaging/test_continuum_wide_field_cycles.py`: the graphs for
   one source of known flux density: each outcome of a model update, the caches, which are gone
   also after an error in the middle of a run, known sources, weights of the whole band, FITS
   files, and calls that are refused before anything is written.
 - `unit/distributed_applications/imaging/test_continuum_task_memory.py`: the estimates of the
   memory of each stage, against peaks that were measured once in a process like that of a Dask
-  worker, for images with 1024 to 4096 pixels, two and three Taylor terms, three gridders, with
-  and without regions. An estimate is never below the peak and at most 1.3 times above it. The
-  numbers of tasks, blocks and planes that follow from them, and a worker that is too small.
+  worker, for images with 1024 to 4096 pixels, two and three Taylor terms and four gridders,
+  with and without regions, for one field and for a mosaic. An estimate is never below the
+  peak and at most 1.3 times above it. With tables of Jones matrices, or of the degridder, it
+  is an upper limit. The numbers of tasks, blocks and planes that follow from them, and a
+  worker that is too small.
 
 The component comparisons are within each algorithm configuration. They do
 **not** require MFS and MVC, local and global weighting, or native and CASA

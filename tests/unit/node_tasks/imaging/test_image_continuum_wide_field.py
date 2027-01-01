@@ -11,13 +11,19 @@ from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 from astroviper.utils.io.continuum_cache import replace_cache_group
 from astroviper.utils.io.image_store import write_zarr_image_store
 from tests.unit.processing_functions.imaging import exact_small_continuum as continuum
-from tests.unit.processing_functions.imaging.exact_small_field import beam_dataset
+from tests.unit.processing_functions.imaging import exact_small_field as field
 
 IMAGER = "continuum_mvc_wide_field"
 GRIDDER = "direct_fourier_transform"
 # Two image channels of four data channels.
 DATA_FREQUENCY = np.linspace(2.8e9, 3.1e9, 8)
 IMAGE_FREQUENCY = DATA_FREQUENCY.reshape(2, 4).mean(axis=1)
+# The data channels of each image channel, for one field and for a mosaic.
+FIELD_CHANNELS = ({"first": slice(0, 4)}, {"first": slice(4, 8)})
+MOSAIC_CHANNELS = (
+    {"first": slice(0, 4), "second": slice(0, 2)},
+    {"first": slice(4, 8), "away": slice(0, 4)},
+)
 N_TIME = 4
 IMAGE_SIZE = (40, 32)
 SOURCES = (
@@ -59,18 +65,21 @@ def arguments(tmp_path_factory):
     }
 
 
-def tasks_of(n_tasks, n_data_blocks=1, **selection):
+def tasks_of(n_tasks, n_data_blocks=1, channels=FIELD_CHANNELS, **selection):
     """The image channels of each task."""
     image_channels = [
         {
             "image_channel": number,
             "task_coords": {"frequency": {"data": [frequency]}},
             "data_selection": {
-                "first": {"frequency": slice(4 * number, 4 * number + 4), **selection}
+                name: {"frequency": of_ms, **selection}
+                for name, of_ms in of_all.items()
             },
             "n_data_blocks": n_data_blocks,
         }
-        for number, frequency in enumerate(IMAGE_FREQUENCY)
+        for number, (frequency, of_all) in enumerate(
+            zip(IMAGE_FREQUENCY, channels, strict=True)
+        )
     ]
     return [list(task) for task in np.array_split(image_channels, n_tasks)]
 
@@ -126,7 +135,7 @@ def append_params(arguments, **options):
     }
 
 
-def set_up(arguments, **options):
+def set_up(arguments, channels=FIELD_CHANNELS, **options):
     """The answer of the append node of the setup, for an image store that is empty so far."""
     image_channel = tasks_of(1)[0][0]
     empty_xds = make_task_image(
@@ -135,7 +144,8 @@ def set_up(arguments, **options):
     write_zarr_image_store(empty_xds, arguments["image_store"], overwrite=True)
     replace_cache_group(arguments["image_store"], "gridder_tables")
     return nodes.continuum_wide_field_setup_append_node(
-        setup(arguments, tasks_of(1), **options), append_params(arguments)
+        setup(arguments, tasks_of(1, channels=channels), **options),
+        append_params(arguments),
     )
 
 
@@ -215,7 +225,7 @@ def test_the_blocks_of_a_gridder_with_a_beam(
         if has_jones_matrices
         else None,
         "beam_models": [
-            beam_dataset(model, "circular", np.inf)
+            field.beam_dataset(model, "circular", np.inf)
             for model in continuum.FIXED_BEAM_MODELS
         ],
         "image_store": str(tmp_path / "field.img.zarr"),
@@ -229,6 +239,86 @@ def test_the_blocks_of_a_gridder_with_a_beam(
     for tasks in DIVISIONS.values():
         found = update(arguments, tasks, of_setup, sky_xds)
         assert_same_sums(found, expected, tolerance)
+
+
+@pytest.fixture(scope="module")
+def mosaic(arguments, tmp_path_factory):
+    """The arguments for the pointings of a mosaic. The first Measurement Set has all of
+    them, the second three, and the third looks at a place 3 degrees away."""
+    folder = tmp_path_factory.mktemp("mosaic")
+    away = np.add(field.VLA_CENTER, [0.0, np.radians(3.0)])
+    written = continuum.write_wide_field(
+        folder,
+        continuum.SOURCES[:1],
+        (
+            ("first", DATA_FREQUENCY, 9),
+            ("second", DATA_FREQUENCY[:2], 3),
+            ("away", DATA_FREQUENCY[4:], 2),
+        ),
+        phase_center={
+            "first": continuum.phase_centers(9, field.VLA_CENTER),
+            "second": continuum.phase_centers(9, field.VLA_CENTER)[[4, 0, 5]],
+            "away": np.tile(away, (2, 1)),
+        },
+    )
+    return {
+        **arguments,
+        "imager": "continuum_mvc_mosaic",
+        "gridder": "aw_projection",
+        "input_data_store": written["ps_store"],
+        "image_store": str(folder / "mosaic.img.zarr"),
+    }
+
+
+@pytest.mark.parametrize("single, tolerance", [(True, 1e-6), (False, 1e-12)])
+def test_the_sums_of_a_mosaic_do_not_depend_on_the_tasks(mosaic, single, tolerance):
+    """The second Measurement Set has data for two of the four blocks. The third gives
+    nothing, together with others, and as the only one of a task."""
+    arguments = {**mosaic, "single_precision_image": single}
+
+    def tasks(n_tasks=1, channels=MOSAIC_CHANNELS, **options):
+        return tasks_of(n_tasks, channels=channels, **options)
+
+    of_setup = set_up(arguments, MOSAIC_CHANNELS)
+    assert of_setup["static_xds"].attrs["imager"] == "continuum_mvc_mosaic"
+    expected = setup(arguments, tasks())
+    assert_same_sums(setup(arguments, tasks(2)), expected, tolerance, True)
+    sky_xds = continuum.sky(of_setup["static_xds"], SOURCES)
+    expected = update(arguments, tasks(), of_setup, sky_xds)
+    n_valid = expected["taylor_sums_xds"].N_VALID
+    assert n_valid.min() > 0
+    divisions = {
+        "tasks": tasks(2),
+        "blocks": tasks(n_data_blocks=4),
+        "times": [
+            task for times in (slice(0, 1), slice(1, 9)) for task in tasks(time=times)
+        ],
+        "measurement sets": [
+            [
+                {**image_channel, "data_selection": {name: selection}}
+                for image_channel in tasks()[0]
+                for name, selection in image_channel["data_selection"].items()
+                if name == of_task
+            ]
+            for of_task in ("first", "second", "away")
+        ],
+    }
+    for name, division in divisions.items():
+        found = update(arguments, division, of_setup, sky_xds)
+        assert_same_sums(found, expected, tolerance)
+        n_blocks = found["timing_node_tasks"]["n_data_blocks"].tolist()
+        assert (
+            n_blocks
+            == {
+                "tasks": [1, 1],
+                "blocks": [8],
+                "times": [2, 2],
+                "measurement sets": [2, 1, 1],
+            }[name]
+        )
+    away = update(arguments, divisions["measurement sets"][2:], of_setup, sky_xds)
+    for values in away["taylor_sums_xds"].data_vars.values():
+        assert not values.any()
 
 
 def test_the_effects_of_a_measurement(arguments, tmp_path):

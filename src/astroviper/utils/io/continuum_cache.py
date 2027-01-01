@@ -344,7 +344,7 @@ def write_cache_dataset(image_store, cache_name, name, xds):
     )
 
 
-def read_cache_dataset(image_store, cache_name, name, without=()):
+def read_cache_dataset(image_store, cache_name, name, without=(), only=None):
     """Read what :func:`write_cache_dataset` wrote.
 
     Parameters
@@ -357,6 +357,8 @@ def read_cache_dataset(image_store, cache_name, name, without=()):
         Name of the group.
     without : sequence of str, optional
         Variables that are not read.
+    only : list of str, optional
+        The variables that are read, with their coordinates. ``None`` (default): all.
 
     Returns
     -------
@@ -367,7 +369,8 @@ def read_cache_dataset(image_store, cache_name, name, without=()):
 
     group = f"{CONTINUUM_CACHES[cache_name]['group']}/{name}"
     with xr.open_zarr(image_store, group=group, consolidated=False, chunks=None) as xds:
-        return xds.drop_vars(without, errors="ignore").load()
+        chosen_xds = xds.drop_vars(without, errors="ignore")
+        return (chosen_xds if only is None else chosen_xds[only]).load()
 
 
 def stored_coordinate_indexer(stored_values, selected_values, dimension):

@@ -28,8 +28,10 @@ from astroviper.processing_functions.imaging.imaging_setup.make_region_point_spr
 )
 from astroviper.processing_functions.imaging.imaging_setup.taylor_region_functions import (
     install_taylor_regions,
+    join_round_beams,
     largest_side_lobe_of_terms,
     make_taylor_region_functions,
+    needs_round_beam,
 )
 from astroviper.processing_functions.imaging.imaging_setup.taylor_setup_sums import (
     WEIGHT_SUMS,
@@ -84,6 +86,19 @@ CYCLE_CONTROLS = {
     # Without a threshold it is not the default. These data have no noise.
     "refinement_fraction": 0.1,
 }
+
+
+def phase_centers(n_time, center=field.CENTER, step=19):
+    """Right ascension and declination ``[n_time, 2]`` (rad) of 3 x 3 phase centres of a
+    mosaic in :data:`WIDE_FIELD`, one after the other. ``step`` is their distance in pixels, by
+    default 7.6 arcmin."""
+    middle = [size // 2 for size in WIDE_FIELD["image_size"]]
+    centers = [
+        field.source_ra_dec(center, (middle[0] + i, middle[1] + j), **WIDE_FIELD)
+        for j in (-step, 0, step)
+        for i in (-step, 0, step)
+    ]
+    return np.resize(centers, (n_time, 2))
 
 
 def scaling_beam_model(seed):
@@ -176,6 +191,7 @@ def write_wide_field(
     name="frequency",
     effects=None,
     stretch=1.0,
+    phase_center=None,
 ):
     """Write :data:`WIDE_FIELD` as the VLA sees it, and its beam models.
 
@@ -183,8 +199,9 @@ def write_wide_field(
     integrations of each one. Antennas with an odd number on their arm have the second beam
     model and another dish diameter. ``name`` is the variable of the Taylor terms, and
     ``effects`` and ``stretch`` are those of :func:`.exact_small_field.write_measurement_set`.
-    The pixels are ``stretch`` times as small. Returns the arguments of
-    ``image_continuum_single_field``.
+    The pixels are ``stretch`` times as small. ``phase_center`` has the places ``[n_time, 2]``
+    (rad) of the integrations of a Measurement Set by its name; the others look at the centre
+    of the image. Returns the arguments of ``image_continuum_single_field``.
     """
     ps_store = str(folder / "wide_field.ps.zarr")
     geometry = {**WIDE_FIELD, "cell": WIDE_FIELD["cell"] / stretch}
@@ -197,6 +214,7 @@ def write_wide_field(
             beam_model_map,
             np.asarray(frequency),
             n_time,
+            (phase_center or {}).get(ms_name, field.VLA_CENTER),
             models=models,
             sources_at=sources_of_channel(sources, field.VLA_CENTER, name, **geometry),
             effects=effects,
@@ -281,6 +299,7 @@ def prepare(
     primary_beam_limit=0.05,
     gridder="direct_fourier_transform",
     psf_region_size=None,
+    imager=IMAGER.name,
     **options,
 ):
     """The setup of all image channels, and the products of the whole band.
@@ -308,6 +327,7 @@ def prepare(
                 weighting or {"weighting": "natural"},
                 beam_models,
                 beam_params,
+                imager,
                 taylor_setup_sums_xds=sums_xds,
                 cycle_control_params={
                     "primary_beam_limit": primary_beam_limit,
@@ -336,14 +356,21 @@ def prepare(
         "primary_beam_limit": primary_beam_limit,
         "gridder": gridder,
     }
-    IMAGER.combine(img_xds, config, {}, initialize_static_products=True)
+    IMAGERS[imager].combine(img_xds, config, {}, initialize_static_products=True)
     if psf_region_size is not None:
+        round_beam = None
+        if imager == "continuum_mvc_mosaic" and needs_round_beam(region_weights):
+            round_beam = join_round_beams(
+                [products["gcf_xds"] for _, products in channels],
+                taylor_normalization_xds.image_channel.values,
+            )
         config["setup_products"] |= make_functions_of_regions(
             img_xds,
             taylor_normalization_xds,
             region_weights,
             psf_region_size,
             primary_beam_limit,
+            round_beam,
         )
     return img_xds, {
         "weight_sums_xds": weight_sums_xds,
@@ -352,6 +379,7 @@ def prepare(
         "tasks": tasks,
         "params": params,
         "options": {
+            "imager": imager,
             "single_precision_image": single_precision_image,
             "gridder": gridder,
             **options,
@@ -365,6 +393,7 @@ def make_functions_of_regions(
     region_weights,
     psf_region_size,
     primary_beam_limit,
+    round_beam=None,
 ):
     """The regions of an image and their functions, as a model update takes them. Also fits
     the clean beam."""
@@ -374,7 +403,12 @@ def make_functions_of_regions(
     )
     functions = [
         make_taylor_region_functions(
-            region_weights, regions_xds, region, taylor_normalization_xds, img_xds
+            region_weights,
+            regions_xds,
+            region,
+            taylor_normalization_xds,
+            img_xds,
+            round_beam,
         )
         for region in range(regions_xds.sizes["region"])
     ]

@@ -59,6 +59,7 @@ def gaussian_beam(
     threads,
     *,
     antenna_weight,
+    lowest_frequency=None,
 ):
     """A power beam in place of that of the antennas."""
     width = BEAM_WIDTH[[FREQUENCY.index(of_channel) for of_channel in frequency]]

@@ -35,9 +35,9 @@ _BLOCK_PIXELS = 1 << 20
 def round_beam_radius(
     ps_xdt, beam_models, beam_params, frequency, processing_function_threads=1
 ):
-    """Distance from a pointing at which the beam of the gridder ends.
+    """Distance from a pointing at which the beam of the gridder has its first minimum.
 
-    A pointing that is farther from the image adds nothing to it
+    A pointing that is farther from the image is left out
     (:func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`).
     The beam is wider at low frequencies.
 
@@ -133,6 +133,7 @@ def mean_round_beam(
     ms_data_group_name=None,
     image_channel=None,
     processing_function_threads=1,
+    lowest_frequency=None,
 ):
     """The beam of the gridder: one for the antennas of all Measurement Sets.
 
@@ -155,6 +156,7 @@ def mean_round_beam(
         With a data group: for each Measurement Set and each of its channels the number of
         the channel in ``frequency`` that it belongs to.
     processing_function_threads : int, optional
+    lowest_frequency : float, optional, Hz
         For ``make_round_beam``.
 
     Returns
@@ -190,6 +192,7 @@ def mean_round_beam(
         antennas["elevation"],
         processing_function_threads,
         antenna_weight=antennas["antenna_weight"],
+        lowest_frequency=lowest_frequency,
     )
 
 

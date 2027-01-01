@@ -588,13 +588,18 @@ def _prepare_wide_field(
     *,
     is_mosaic,
     beam_radius=None,
+    components_xds=None,
     kernels: str | dict | None = None,
 ):
     """Open the beam models of the task, give its data the geometry of the observation and
     what the prediction needs for ``data_effects``, and take the known sources out of the
-    data. In a mosaic leave out the integrations whose beams do not reach the image; how far
-    (rad) they reach in each channel tells ``beam_radius``, if the application knows it.
-    ``ps_xdt`` is changed in place. ``kernels`` is that of :func:`image_cube_single_field`.
+    data. In a mosaic leave out the integrations whose beams do not reach the image. ``ps_xdt``
+    is changed in place.
+
+    ``beam_radius`` is that of ``find_times_that_reach_image``. ``components_xds`` has the
+    frequencies of the axis of ``sky_components`` and the reference direction, if the
+    frequencies are not those of ``img_xds``. ``kernels`` is that of
+    :func:`image_cube_single_field`.
 
     Returns the opened beam models and the ``T_*`` times of the steps."""
     import time
@@ -645,7 +650,7 @@ def _prepare_wide_field(
         start = time.time()
         subtract_sky_components(
             ps_xdt,
-            img_xds,
+            img_xds if components_xds is None else components_xds,
             sky_components,
             beam_models,
             beam_params,

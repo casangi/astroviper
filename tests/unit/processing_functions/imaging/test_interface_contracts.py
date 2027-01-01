@@ -685,6 +685,17 @@ NOT_FORWARDED = {
         "install_model": {"model_xds": "as sky_xds"},
     },
 }
+# The imager of a mosaic calls the methods of the one of a single field, or inherits them.
+NOT_FORWARDED["continuum_mvc_mosaic"] = {
+    **NOT_FORWARDED["continuum_mvc_wide_field"],
+    "imaging_setup": {
+        "processing_set_data_group_name": "as ms_data_group_in_name",
+    },
+    "residual_update": {"processing_set_data_group_name": "unused"},
+    "combine": {},
+    "model_update": {},
+    "imaging_conclude": {},
+}
 
 # Distinct values, none a default, for the arguments of these names.
 DISTINCT = {
@@ -737,6 +748,7 @@ UV_GRID = f"{IMAGING}.utils.uv_grid_coverage"
 MFS = f"{IMAGING}.imager_continuum_single_field"
 MVC = f"{IMAGING}.imager_continuum_mvc_single_field"
 WIDE_FIELD = f"{IMAGING}.imager_continuum_mvc_wide_field"
+CONTINUUM_MOSAIC = f"{IMAGING}.imager_continuum_mvc_mosaic"
 TAYLOR_SETUP = f"{IMAGING}.imaging_setup.taylor_setup_sums"
 TAYLOR_REGIONS = f"{IMAGING}.imaging_setup.taylor_region_functions"
 WIDE_FIELD_PRODUCTS = f"{IMAGING}.imaging_setup.wide_field_products"
@@ -1036,7 +1048,7 @@ def _mosaic_imaging_setup(stages, with_regions=True):
         assert ("T_region_psf" in timing_df) == with_regions
         deconvolve_params = {"region_psf_xds": region_psf_xds} if with_regions else {}
         assert setup_products == {"deconvolve_params": deconvolve_params, **products}
-        add_group, _, *of_size, setup = stages.calls[: 5 if with_regions else 3]
+        _, add_group, *of_size, setup = stages.calls[: 5 if with_regions else 3]
         assert add_group["ms_data_group_out_name"] == "tangent_plane"
         assert setup["processing_set_data_group_name"] == "tangent_plane"
         assert setup["psf_beam_overlap"] is True
@@ -1608,6 +1620,80 @@ def _wide_field_fit_primary_beam_taylor(stages):
     return Case(_is(None), {}, {})
 
 
+def _replace_method_of_one_field(stages, method, returns):
+    """The imager of a mosaic calls a recorder in the place of the method of one field."""
+    function = getattr(IMAGERS["continuum_mvc_wide_field"], method)
+    stages.monkeypatch.setattr(
+        importlib.import_module(CONTINUUM_MOSAIC),
+        "ImagerContinuumMvcWideField",
+        SimpleNamespace(**{method: stages.recorder(function, returns)}),
+    )
+
+
+def _continuum_mosaic_imaging_setup(stages):
+    timing_df = pd.DataFrame({"T_wide_field_products": [2.0]})
+    products = {"gcf_xds": xr.Dataset(coords={"frequency": FREQUENCIES[:1]})}
+    reaches_image = {
+        "ms_0": xr.DataArray(
+            [[True], [False]],
+            dims=("time", "image_frequency"),
+            coords={"beam_radius": ("image_frequency", [0.01])},
+        )
+    }
+    stages.replace(MOSAIC_CHECKS, "find_times_that_reach_image", reaches_image)
+    stages.replace(TANGENT_PLANE, "add_mosaic_data_group", None)
+    _replace_method_of_one_field(stages, "imaging_setup", (timing_df, products))
+
+    def check(result):
+        returned_df, setup_products = _tuple(result, 2)
+        assert returned_df is timing_df and timing_df.T_wide_field_products[0] >= 2.0
+        assert setup_products is products
+        distance = products["gcf_xds"].LARGEST_POINTING_DISTANCE
+        assert distance.values.tolist() == [0.01]
+        _, add_group, setup = stages.calls
+        assert add_group["reaches_image"] is reaches_image
+        assert setup["processing_set_data_group_name"] == "tangent_plane"
+        assert setup["input_checked"] is True
+
+    return Case(check, {}, {})
+
+
+def _continuum_mosaic_residual_update(stages):
+    result = _Token("result of one field")
+    _replace_method_of_one_field(stages, "residual_update", result)
+
+    def check(returned):
+        assert returned is result
+        (call,) = stages.calls
+        assert call["processing_set_data_group_name"] == "tangent_plane"
+        assert call["input_checked"] is True
+
+    return Case(check, {}, {})
+
+
+def _continuum_mosaic_combine(stages):
+    _replace_method_of_one_field(stages, "combine", None)
+    img_xds = xr.Dataset()
+
+    def check(result):
+        assert result is None
+        assert img_xds.attrs == {"imager": "continuum_mvc_mosaic"}
+
+    overrides = {"img_xds": img_xds, "initialize_static_products": True}
+    return Case(check, overrides, {})
+
+
+def _of_one_field(method):
+    """A method that returns what that of the imager of one field returns."""
+
+    def build(stages):
+        result = _Token(f"result of {method}")
+        _replace_method_of_one_field(stages, method, result)
+        return Case(_is(result), {}, {})
+
+    return build
+
+
 BUILDERS = {
     ("cube_single_field", "imaging_setup"): _cube_imaging_setup,
     ("cube_single_field", "residual_update"): _cube_residual_update,
@@ -1701,6 +1787,22 @@ BUILDERS.update(
         ("continuum_mvc_wide_field", "install_model"): _changes_in_place(
             TAYLOR_PREDICTION, "install_taylor_sky"
         ),
+    }
+)
+BUILDERS.update(
+    {
+        ("continuum_mvc_mosaic", _method): _build
+        for (_name, _method), _build in BUILDERS.items()
+        if _name == "continuum_mvc_wide_field"
+    }
+)
+BUILDERS.update(
+    {
+        ("continuum_mvc_mosaic", "imaging_setup"): _continuum_mosaic_imaging_setup,
+        ("continuum_mvc_mosaic", "residual_update"): _continuum_mosaic_residual_update,
+        ("continuum_mvc_mosaic", "combine"): _continuum_mosaic_combine,
+        ("continuum_mvc_mosaic", "model_update"): _of_one_field("model_update"),
+        ("continuum_mvc_mosaic", "imaging_conclude"): _of_one_field("imaging_conclude"),
     }
 )
 

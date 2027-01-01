@@ -353,6 +353,9 @@ class ImagerContinuum(Imager):
             ``PRIMARY_BEAM`` is the effective primary beam of the whole band, one for all
             Stokes planes and Taylor terms
             (:mod:`~astroviper.processing_functions.imaging.normalization.taylor_normalization`).
+            In a mosaic it is that of all pointings, and each time of the data has its own phase
+            centre
+            (:class:`~astroviper.processing_functions.imaging.imager_continuum_mvc_mosaic.ImagerContinuumMvcMosaic`).
             ``None`` (default) for an imager without beam models, which refuses them.
         beam_params : dict, optional
             Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
@@ -735,6 +738,10 @@ class ImagerContinuum(Imager):
             in the second return value of the setup of all data of the image channel. A part of these
             data needs the same tables, and its Measurement Sets need
             :func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_tangent_plane_geometry`.
+            In a mosaic they need, before it,
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_mosaic_data_group`
+            for the integrations that ``LARGEST_POINTING_DISTANCE`` of the tables tells
+            (:func:`~astroviper.processing_functions.imaging.config_check.mosaic.find_times_that_reach_image`).
             ``"taylor_normalization_xds"`` is for the whole band. It is from
             :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`,
             which makes it of the sums of all setups.
