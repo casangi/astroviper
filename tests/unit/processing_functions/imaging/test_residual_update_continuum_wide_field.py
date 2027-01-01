@@ -231,33 +231,31 @@ def test_chi_squared_of_the_true_sky_is_that_of_the_noise():
 
 
 @pytest.mark.parametrize("gridder", ["direct_fourier_transform", "aw_projection"])
-def test_an_image_channel_without_data_adds_nothing(gridder):
-    """All samples of the first image channel have a flag."""
+@pytest.mark.parametrize("empty", [0, 1, 2])
+def test_an_image_channel_without_data_adds_nothing(gridder, empty):
+    """A channel with all samples flagged gives the same sums as skipping it."""
     measurement_sets = _measurement_sets()
     for ms_xdt in measurement_sets:
-        ms_xdt.FLAG.values[:, :, ms_xdt.frequency.values < 2.5e9] = True
+        flagged = np.isin(ms_xdt.frequency.values, continuum.GROUPS[empty])
+        ms_xdt.FLAG.values[:, :, flagged] = True
 
-    def make(image_frequency):
-        params = continuum.image_params(2, image_frequency)
-        # The second set has a data channel of the first image channel only.
-        of_channels = [
-            ms_xdt.isel(frequency=ms_xdt.frequency.values > 2.5e9)
-            if len(image_frequency) == 2
-            else ms_xdt
-            for ms_xdt in measurement_sets
-        ]
-        img_xds, prepared = continuum.prepare(of_channels, params, gridder=gridder)
+    def make(skip_channel=None):
+        # Keep the requested band. Its low end sets the radius of the round
+        # beams and its high end the raster of the weight matrix.
+        params = continuum.image_params(2, continuum.IMAGE_FREQUENCY)
+        img_xds, prepared = continuum.prepare(
+            measurement_sets, params, gridder=gridder, skip_channel=skip_channel
+        )
         return img_xds, continuum.update_residual(
             prepared, continuum.sky(img_xds, MODEL)
         )
 
-    img_xds, sums = make(continuum.IMAGE_FREQUENCY)
-    expected_xds, expected = make(continuum.IMAGE_FREQUENCY[1:])
+    img_xds, sums = make()
+    expected_xds, expected = make(skip_channel=empty)
     np.testing.assert_array_equal(sums.TAYLOR_SKY_SUM, expected.TAYLOR_SKY_SUM)
-    assert sums.N_VALID.values[0, 0] == 0 and sums.CHI_SQUARED.values[0, 0] == 0
-    np.testing.assert_array_equal(
-        sums.CHI_SQUARED.isel(image_channel=slice(1, None)), expected.CHI_SQUARED
-    )
+    for name in ("N_VALID", "CHI_SQUARED"):
+        np.testing.assert_array_equal(sums[name].isel(image_channel=empty), 0)
+        np.testing.assert_array_equal(sums[name], expected[name])
     for name, image in expected_xds.data_vars.items():
         np.testing.assert_array_equal(img_xds[name], image, err_msg=name)
 

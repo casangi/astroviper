@@ -300,6 +300,7 @@ def prepare(
     gridder="direct_fourier_transform",
     psf_region_size=None,
     imager=IMAGER.name,
+    skip_channel=None,
     **options,
 ):
     """The setup of all image channels, and the products of the whole band.
@@ -307,6 +308,7 @@ def prepare(
     Returns the image with its products that do not change, and what
     :func:`update_residual` takes. With ``psf_region_size`` each region of the image has its
     own point spread functions.
+    With ``skip_channel`` omit a channel from both sums, keeping the same band.
     With it are the sums ``weight_sums_xds`` for the Taylor
     terms of a known sky.
     """
@@ -314,8 +316,9 @@ def prepare(
         beam_models = [
             field.beam_dataset(model, basis, np.inf) for model in field.BEAM_MODELS
         ]
-    tasks = np.array_split(np.arange(len(params["frequency_coords"])), n_tasks)
-    sums, channels, region_weights = [], [], {}
+    indices = np.arange(len(params["frequency_coords"]))
+    tasks = np.array_split(indices[indices != skip_channel], n_tasks)
+    sums, channels, region_weights = [], [None] * len(indices), {}
     for task in tasks:
         sums_xds = None
         for image_channel in task:
@@ -341,7 +344,7 @@ def prepare(
             sums_xds = products["taylor_setup_sums_xds"]
             # A gridder with a beam also has tables.
             names = {"antenna_responses", "gcf_xds"} & set(products)
-            channels.append((ps_xdt, {name: products[name] for name in names}))
+            channels[image_channel] = ps_xdt, {name: products[name] for name in names}
             for name, of_data in (products["region_weights"] or {}).items():
                 region_weights[image_channel, name] = of_data
         sums.append(sums_xds)
@@ -361,7 +364,7 @@ def prepare(
         round_beam = None
         if imager == "continuum_mvc_mosaic" and needs_round_beam(region_weights):
             round_beam = join_round_beams(
-                [products["gcf_xds"] for _, products in channels],
+                [channel[1]["gcf_xds"] for channel in channels if channel is not None],
                 taylor_normalization_xds.image_channel.values,
             )
         config["setup_products"] |= make_functions_of_regions(
