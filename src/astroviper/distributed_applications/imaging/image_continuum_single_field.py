@@ -4134,10 +4134,6 @@ def run_continuum_imaging(
     )
     uses_beam_models = IMAGERS[imager].uses_beam_models
     mode = imaging_mode(imager)
-    if uses_beam_models and (report is not None or report_known_sky_image is not None):
-        raise ValueError(
-            "report and report_known_sky_image are not yet available with beam_models."
-        )
     if primary_beam_limit is None and uses_beam_models:
         primary_beam_limit = complete_cycle_control_params(
             cycle_control_params, True, has_point_sources=False
@@ -4256,6 +4252,29 @@ def run_continuum_imaging(
         for ms_name, ms_xdt in ps_xdt.items()
     }
 
+    output_store = fits_store
+    if report is not None:
+        from astroviper.distributed_applications.reports.report import report_kernels
+
+        # The report says which implementation ran each kernel call: a selection is
+        # traced (see report_kernels; results unchanged).
+        kernels = report_kernels(kernels, output_store)
+
+    if mode.field_layout == "mosaic":
+        from astroviper.distributed_applications.imaging.image_continuum_mosaic import (
+            image_continuum_mosaic,
+        )
+
+        signature = inspect.signature(image_continuum_mosaic).parameters
+    else:
+        signature = inspect.signature(image_continuum_single_field).parameters
+    defaults = {
+        name: parameter.default
+        for name, parameter in signature.items()
+        if parameter.default is not inspect.Parameter.empty
+    }
+    call_parameters = {name: call_parameters[name] for name in signature}
+
     if uses_beam_models:
         from astroviper.distributed_applications.imaging.continuum_wide_field_cycles import (
             run_wide_field_imaging,
@@ -4278,7 +4297,16 @@ def run_continuum_imaging(
             return_dict["timing_graphs"],
             application_start,
         )
-        return return_dict
+        return _continuum_report(
+            return_dict,
+            output_store,
+            image_data_variables_keep,
+            call_parameters,
+            image_params,
+            defaults,
+            processing_function_threads,
+            kernels=kernels,
+        )
 
     # Infer and validate the beam once from the full metadata before output
     # creation. Reuse the resolved copy for every frequency task and cycle.
@@ -4402,12 +4430,6 @@ def run_continuum_imaging(
     input_params["instrument_polarization_basis"] = instrument_polarization_basis
     input_params["single_precision_image"] = single_precision_image
     input_params["fft_backend"] = fft_backend
-    if report is not None:
-        from astroviper.distributed_applications.reports.report import report_kernels
-
-        # The report says which implementation ran each kernel call: a selection is
-        # traced (see report_kernels; results unchanged).
-        kernels = report_kernels(kernels, output_store)
     input_params["kernels"] = kernels
     input_params["restore"] = restore
     input_params["make_primary_beam_taylor"] = bool(restore)
@@ -5002,10 +5024,31 @@ def run_continuum_imaging(
     _add_driver_timing(
         return_dict, timing_distributed_application, timing_graphs, application_start
     )
-    # What a report of the run reads besides this dict, with or without report: the
-    # keyword arguments of the report function but return_dict and report. The defaults
-    # are read here, as only CHAIN functions may read this function's signature
-    # (test_kernels_threading).
+    return _continuum_report(
+        return_dict,
+        output_store,
+        image_data_variables_keep,
+        call_parameters,
+        resolved_image_params,
+        defaults,
+        processing_function_threads,
+        kernels=kernels,
+    )
+
+
+def _continuum_report(
+    return_dict,
+    output_store,
+    image_data_variables_keep,
+    call_parameters,
+    resolved_image_params,
+    defaults,
+    processing_function_threads,
+    *,
+    kernels,
+):
+    """Keep the arguments for a later report and make the requested one."""
+    report = call_parameters["report"]
     kernel_selection = None
     if kernels is not None:
         from astroviper._kernels import parse_kernels
@@ -5013,23 +5056,15 @@ def run_continuum_imaging(
         kernel_selection = dict(parse_kernels(kernels).selection)
     return_dict["report_arguments"] = {
         "image_store": output_store,
-        "output_image_format": output_image_format,
+        "output_image_format": call_parameters["output_image_format"],
         "image_data_variables_keep": list(image_data_variables_keep),
         "parameters": call_parameters,
         "image_params": copy.deepcopy(resolved_image_params),
         "kernels": copy.deepcopy(kernels),
-        "parameter_defaults": copy.deepcopy(
-            {
-                name: parameter.default
-                for name, parameter in inspect.signature(
-                    image_continuum_single_field
-                ).parameters.items()
-                if parameter.default is not inspect.Parameter.empty
-            }
-        ),
+        "parameter_defaults": copy.deepcopy(defaults),
         "kernel_selection": kernel_selection,
-        "known_sky_image": report_known_sky_image,
-        "fft_backend": fft_backend,
+        "known_sky_image": call_parameters["report_known_sky_image"],
+        "fft_backend": call_parameters["fft_backend"],
         "processing_function_threads": processing_function_threads,
     }
     return_dict["report"] = None
@@ -5150,7 +5185,11 @@ def make_report(
 
     Notes
     -----
-    A run without ``report`` records less, and its report leaves out, each with a note, the
+    With beam models the report uses the local Taylor normalization. To compare with a
+    known sky later, supply ``report`` or ``report_known_sky_image`` at imaging time so
+    the run keeps the sums of weights for each channel and antenna pair.
+
+    Without beam models a run without ``report`` records less. Its report leaves out the
     noise that the weights give and the counts of the samples beyond the uv grid. The
     Taylor terms of a known sky and the error of the spectral index depend on the weights of
     the channels. The report of such a run takes the most equal weights that have the

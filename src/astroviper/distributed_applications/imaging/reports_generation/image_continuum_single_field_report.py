@@ -133,7 +133,9 @@ def image_continuum_single_field_report(
     available = {str(name).lower() for name in image.data_vars}
     if image_data_variables_keep is not None:
         available = {str(key).lower() for key in image_data_variables_keep}
-    channels = continuum_channels(return_dict, parameters, image_params, image)
+    channels = continuum_channels(
+        return_dict, parameters, image_params, image
+    )._replace(processing_function_threads=processing_function_threads)
     images, statistics = _images_of_run(
         image,
         parameters,
@@ -155,15 +157,32 @@ def image_continuum_single_field_report(
     run.read_input()
 
     stamp = datetime.datetime.now().isoformat(timespec="seconds")
+    application = (
+        "image_continuum_mosaic"
+        if "phase_centers" in return_dict
+        else "image_continuum_single_field"
+    )
     with Report(
         run.title,
         report,
         path,
-        subtitle="image_continuum_single_field. Image store "
+        subtitle=f"{application}. Image store "
         f"{file_name(image_store)}, report made {stamp}.",
         figure_formats=figure_formats,
     ) as document:
         run.add_summary(document)
+        if channels.normalization is not None:
+            from astroviper.distributed_applications.imaging.reports_generation.taylor_term_report import (
+                add_wide_field_terms,
+            )
+
+            guarded(
+                document,
+                "The Taylor terms and fit",
+                add_wide_field_terms,
+                return_dict,
+                run.run_input,
+            )
         run.add_comparison(document)
         run.add_images(document)
         run.add_quality(document)
@@ -273,7 +292,12 @@ def _images_of_run(image, parameters, channels, **fft_options):
 
     limit = primary_beam_limit(parameters)
     img_xds = taylor_images(
-        image, parameters["deconvolver"], limit, channels.continuum_mode
+        image,
+        parameters["deconvolver"],
+        limit,
+        channels.continuum_mode,
+        normalization=channels.normalization,
+        processing_function_threads=fft_options.get("processing_function_threads", 1),
     )
     restored_noise = noise = None
     if parameters.get("restoring_beam") is not None:
@@ -305,6 +329,10 @@ def _images_of_run(image, parameters, channels, **fft_options):
         if is_mvc
         else f"At the reference frequency {images.frequency[0] / 1e9:.6g} GHz"
     )
+    if channels.normalization is not None:
+        images.primary_beam_text = (
+            "From the local response and noise of the antenna beams"
+        )
     if noise is not None and images.restored in img_xds and images.n_channels > 1:
         label = images.stokes[images.first_plane]
         images.spectral_index = spectral_index(

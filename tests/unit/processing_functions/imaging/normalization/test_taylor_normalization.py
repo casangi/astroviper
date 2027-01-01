@@ -347,6 +347,22 @@ def test_noise_of_the_terms(weighting):
         assert (abs(of_noise - 1.0) < 2e-3) == natural
     nodes = np.meshgrid(normalization.l_raster, normalization.m_raster, indexing="ij")
     at_nodes = taylor_term_noise(normalization, *map(np.ravel, nodes))
+    from astroviper.processing_functions.imaging.normalization.taylor_normalization import (
+        taylor_covariance_plane,
+    )
+
+    for term, sigma in enumerate(at_nodes):
+        plane = taylor_covariance_plane(
+            normalization,
+            normalization.l_raster.values,
+            normalization.m_raster.values,
+            term,
+            term,
+            processing_function_threads=2,
+        )
+        np.testing.assert_allclose(
+            plane.ravel(), np.where(np.isfinite(sigma), sigma**2, np.nan), rtol=1e-8
+        )
     np.testing.assert_allclose(
         normalization.SMALLEST_TERM_NOISE,
         at_nodes[:, normalization.PRIMARY_BEAM.values.ravel() >= 0.5].min(axis=1),

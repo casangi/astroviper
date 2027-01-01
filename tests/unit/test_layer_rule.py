@@ -148,10 +148,6 @@ DIRECT_STAGE_IMPORTS = {
         "astroviper.processing_functions.imaging.residual_update.chi_squared",
     ): "the text of a warning of the last model update, for the record of the run",
     (
-        "distributed_applications/imaging/reports_generation/image_cube_single_field_report.py",
-        "astroviper.processing_functions.imaging.imaging_conclude.restore",
-    ): "the report's convolution of its figures with the clean beam",
-    (
         "distributed_applications/imaging/reports_generation/taylor_images.py",
         "astroviper.processing_functions.imaging.imaging_conclude.restore",
     ): "the model divided by the primary beam as the restore divides the image, for a report",

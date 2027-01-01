@@ -2683,6 +2683,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
             "image_cube_single_field",
             "image_cube_mosaic",
             "image_continuum_single_field",
+            "image_continuum_mosaic",
         )
     },
     "report_known_sky_image": (
@@ -2691,12 +2692,15 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "band, and among them the one with the most flux. ``None`` (default): no\n"
         "comparison."
     ),
-    "image_continuum_single_field.report_known_sky_image": (
-        _KNOWN_SKY_IMAGE_DOC + "\n"
-        "The Taylor terms of the image are compared with those of the polynomial that\n"
-        "is nearest to the spectrum of the sky at the frequencies of the image channels,\n"
-        "with the weights of the imaging. ``None`` (default): no comparison."
-    ),
+    **{
+        f"{application}.report_known_sky_image": (
+            _KNOWN_SKY_IMAGE_DOC + "\n"
+            "The Taylor terms of the image are compared with those of the polynomial that\n"
+            "is nearest to the spectrum of the sky at the frequencies of the image channels,\n"
+            "with the weights of the imaging. ``None`` (default): no comparison."
+        )
+        for application in ("image_continuum_single_field", "image_continuum_mosaic")
+    },
     "image_cube_mosaic.find_continuum_first_round": (
         "Must be ``False``: the first round is not implemented for a mosaic."
     ),

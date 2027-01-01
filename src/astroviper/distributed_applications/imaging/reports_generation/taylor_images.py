@@ -87,6 +87,9 @@ class ContinuumChannels(NamedTuple):
     continuum_mode: str
     mvc_model_update_approximation: str
     image_params: dict
+    normalization: object = None
+    weight_sums: object = None
+    processing_function_threads: int = 1
 
     @property
     def reference_frequency(self):
@@ -113,6 +116,8 @@ class ContinuumChannels(NamedTuple):
             taylor_variable,
         )
 
+        if self.normalization is not None:
+            return self.normalization.TAYLOR_VARIABLE.values
         return taylor_variable(self.frequency, self.reference_frequency)
 
     @property
@@ -162,6 +167,25 @@ def continuum_channels(return_dict, parameters, image_params, image):
     )
 
     stokes = [str(label) for label in image["polarization"].values]
+    normalization = return_dict.get("taylor_normalization_xds")
+    if normalization is not None:
+        # These are fractions of the band's weight. The noise comes from
+        # the local moments of all channels, independently of these fractions.
+        weights = np.broadcast_to(
+            normalization.CHANNEL_WEIGHT.values[:, None],
+            (normalization.sizes["image_channel"], len(stokes)),
+        )
+        return ContinuumChannels(
+            normalization.MEAN_FREQUENCY.values,
+            weights,
+            np.full_like(weights, np.nan),
+            True,
+            "mvc",
+            "local_beam_moments",
+            image_params,
+            normalization,
+            return_dict.get("weight_sums_xds"),
+        )
     frequency = np.atleast_1d(np.asarray(image_params["frequency_coords"], np.float64))
     recorded = return_dict.get("weight_statistics")
     if recorded is not None:
@@ -197,7 +221,15 @@ def continuum_channels(return_dict, parameters, image_params, image):
     )
 
 
-def taylor_images(image, deconvolver, primary_beam_limit, continuum_mode):
+def taylor_images(
+    image,
+    deconvolver,
+    primary_beam_limit,
+    continuum_mode,
+    *,
+    normalization=None,
+    processing_function_threads=1,
+):
     """The images of a continuum run as one dataset for the sections of a report.
 
     The variables have the names of those of a cube, and the axis ``taylor_term`` in the
@@ -212,6 +244,10 @@ def taylor_images(image, deconvolver, primary_beam_limit, continuum_mode):
         That of the run.
     primary_beam_limit : float
     continuum_mode : {"mvc", "mfs"}
+    normalization : xarray.Dataset, optional
+        Local Taylor moments of an image with antenna beam models.
+    processing_function_threads : int, optional
+        Threads used to solve for residual terms.
 
     Returns
     -------
@@ -245,11 +281,43 @@ def taylor_images(image, deconvolver, primary_beam_limit, continuum_mode):
     if "POINT_SPREAD_FUNCTION" in image:
         psf = image["POINT_SPREAD_FUNCTION"]
         images["POINT_SPREAD_FUNCTION"] = psf.isel(psf_taylor_order=0, drop=True)
-        if "SKY_RESIDUAL" in image:
+        if normalization is None and "SKY_RESIDUAL" in image:
             residual = DECONVOLVERS[deconvolver].prepare_restoration(
                 image["SKY_RESIDUAL"], psf
             )
             images["SKY_RESIDUAL"] = residual
+    if normalization is not None and "SKY_RESIDUAL" in image:
+        import xarray as xr
+
+        from astroviper.processing_functions.imaging.normalization.taylor_normalization import (
+            principal_taylor_residual,
+        )
+
+        # Solve the equations in each pixel, also if no PSF was kept.
+        # A lazy store reads just the terms of one polarization at a time.
+        dims = ["taylor_term", "l", "m"]
+        moments = image["SKY_RESIDUAL"]
+        if moments.chunks is not None:
+            moments = moments.chunk({"polarization": 1, **dict.fromkeys(dims, -1)})
+        residual = xr.apply_ufunc(
+            principal_taylor_residual,
+            moments,
+            input_core_dims=[dims],
+            output_core_dims=[dims],
+            kwargs={
+                "l": image.l.values,
+                "m": image.m.values,
+                "taylor_normalization_xds": normalization,
+                "from_moments": True,
+                "processing_function_threads": processing_function_threads,
+            },
+            dask="parallelized",
+            vectorize=True,
+            output_dtypes=[moments.dtype],
+        ).transpose(*moments.dims)
+        if "N_TAYLOR_TERMS" in image:
+            residual = residual.where(image.taylor_term < image.N_TAYLOR_TERMS)
+        images["SKY_RESIDUAL"] = residual
     if continuum_mode == "mvc" and "PRIMARY_BEAM" in images:
         inside = images["PRIMARY_BEAM"] > primary_beam_limit
         for name in ("SKY_RESIDUAL", "SKY_RESTORED"):
@@ -418,16 +486,22 @@ class TaylorNoise:
         self.channels = channels
         self.primary_beam_limit = primary_beam_limit
         self.stokes = [str(label) for label in images["polarization"].values]
-        self.calculated = np.stack(
-            [
-                taylor_noise_covariance(
-                    weights, noise, channels.x, channels.n_taylor_terms
-                )
-                for weights, noise in zip(
-                    channels.weights.T, channels.noise.T, strict=True
-                )
-            ]
-        )
+        if channels.normalization is not None:
+            sigma = channels.normalization.SMALLEST_TERM_NOISE.values
+            self.calculated = np.broadcast_to(
+                np.diag(sigma**2), (len(self.stokes), len(sigma), len(sigma))
+            )
+        else:
+            self.calculated = np.stack(
+                [
+                    taylor_noise_covariance(
+                        weights, noise, channels.x, channels.n_taylor_terms
+                    )
+                    for weights, noise in zip(
+                        channels.weights.T, channels.noise.T, strict=True
+                    )
+                ]
+            )
         self._profiles = {}
         terms = images["taylor_term"].values
 
@@ -568,6 +642,28 @@ class TaylorNoise:
         unit = np.sqrt(
             self.calculated[index][term, term] * self.calculated[index][other, other]
         )
+        if self.channels.normalization is not None:
+            from astroviper.processing_functions.imaging.normalization.taylor_normalization import (
+                taylor_covariance_plane,
+            )
+
+            # Only keep the last plane. All Stokes planes share the noise
+            # profile of I up to the contribution from leakage.
+            key = term, other
+            if key not in self._profiles:
+                self._profiles.clear()
+                self._profiles[key] = (
+                    taylor_covariance_plane(
+                        self.channels.normalization,
+                        self.images.l.values,
+                        self.images.m.values,
+                        term,
+                        other,
+                        self.channels.processing_function_threads,
+                    )
+                    / unit
+                )
+            return self._profiles[key]
         if not self.channels.fits_each_pixel or "PRIMARY_BEAM" not in self.images:
             return self.calculated[index][term, other] / unit
         radii, covariance = self._profile(index)
@@ -654,7 +750,11 @@ class KnownTaylorTerms(KnownSkyComparison):
         is_mfs = self.channels.continuum_mode == "mfs"
         what = "true sky"
         weights = "with the weights of the channels"
-        if not is_mfs:
+        if self.channels.normalization is not None:
+            weights = (
+                "using the local Mueller matrices at the mean frequencies of the data"
+            )
+        elif not is_mfs:
             weights += " and of their primary beams"
         elif self.is_apparent:
             what += " times the primary beam"
@@ -710,7 +810,7 @@ class KnownTaylorTerms(KnownSkyComparison):
             return planes.values
 
         of_pixels = self._terms_of(
-            planes_of, lambda pixels: np.hypot(l[pixels[0]], m[pixels[1]])
+            planes_of, lambda pixels: (l[pixels[0]], m[pixels[1]])
         )
         first = self.point_sources_at(0, grid)
         if first is None:
@@ -726,13 +826,26 @@ class KnownTaylorTerms(KnownSkyComparison):
             return sources.flux[..., None]
 
         return of_pixels, self._terms_of(
-            flux_of, lambda pixels: np.hypot(*first.places[pixels[0]].T)
+            flux_of, lambda pixels: first.places[pixels[0]].T
         )
 
-    def _terms_of(self, known_sky_of, distance_of):
+    def _terms_of(self, known_sky_of, places_of):
         """The terms of a part of the known sky, which ``known_sky_of(channel)`` gives.
-        ``distance_of(pixels)`` is the distance of its pixels from the centre of the primary
-        beam."""
+        ``places_of(pixels)`` gives both direction cosines of each place."""
+        if self.channels.normalization is not None:
+            from astroviper.processing_functions.imaging.normalization.taylor_terms_of_sky import (
+                known_sky_terms,
+            )
+
+            return known_sky_terms(
+                known_sky_of,
+                places_of,
+                self.stokes,
+                self.channels.image_params["phase_direction"],
+                self.channels.weight_sums,
+                self.channels.normalization,
+            )
+
         from astroviper.processing_functions.image_analysis.taylor_terms import (
             known_sky_taylor_terms,
         )
@@ -744,7 +857,7 @@ class KnownTaylorTerms(KnownSkyComparison):
         return known_sky_taylor_terms(
             known_sky_of,
             lambda channel, pixels: np.interp(
-                distance_of(pixels), radii, beams[channel]
+                np.hypot(*places_of(pixels)), radii, beams[channel]
             ),
             self.channels.frequency,
             self.channels.weights,
@@ -990,6 +1103,27 @@ def spectral_index(terms, noise, stokes, corrected, pixels=(slice(None),) * 2):
     )
 
     channels = noise.channels
+    if channels.normalization is not None:
+        products = noise.images
+        empty = np.full_like(terms[0], np.nan)
+        if stokes != "I" or not {"ALPHA", "ALPHA_ERROR"} <= set(products):
+            return SpectralIndex(
+                empty,
+                empty,
+                "The Stokes I index and its error were not retained.",
+                True,
+            )
+        alpha, error = (
+            products[name].sel(polarization="I").transpose("l", "m").values[pixels]
+            for name in ("ALPHA", "ALPHA_ERROR")
+        )
+        used = np.isfinite(terms[0]) & np.isfinite(alpha) & np.isfinite(error)
+        why = (
+            "" if used.any() else "No pixel has a reliable fit for the spectral index."
+        )
+        return SpectralIndex(
+            np.where(used, alpha, np.nan), np.where(used, error, np.nan), why, True
+        )
     is_mfs = channels.continuum_mode == "mfs"
     has_polynomial = noise.beam_polynomial() is not None
     terms = _terms_of_the_sky(terms, noise, corrected, pixels)
@@ -1048,6 +1182,20 @@ def true_spectral_index(terms, noise, corrected, pixels):
         spectral_index_of_terms,
     )
 
+    if noise.channels.normalization is not None:
+        from astroviper.processing_functions.imaging.normalization.taylor_terms_of_sky import (
+            known_sky_index,
+        )
+
+        ll, mm = np.broadcast_arrays(
+            noise.images.l.values[:, None], noise.images.m.values
+        )
+        return known_sky_index(
+            np.asarray(terms).reshape(len(terms), -1),
+            noise.channels.normalization,
+            ll[pixels].ravel(),
+            mm[pixels].ravel(),
+        ).reshape(terms[0].shape)
     return spectral_index_of_terms(
         _terms_of_the_sky(terms, noise, corrected, pixels),
         noise.channels.x[noise.channels.has_weight],

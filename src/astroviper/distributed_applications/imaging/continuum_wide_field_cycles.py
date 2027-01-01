@@ -133,6 +133,10 @@ def run_wide_field_imaging(ps_xdt, config, timing):
         ps_xdt, config, timing
     )
     # Without a density the weights of a block are made again from its data.
+    params["keep_weight_sums"] = (
+        config.get("report") is not None
+        or config.get("report_known_sky_image") is not None
+    )
     params["caches_imaging_weights"] = (
         config["imaging_weights_params"].get("weighting", "natural") != "natural"
         or config["write_imaging_weights_to_ps"]
@@ -296,7 +300,12 @@ def _prepare_run(ps_xdt, config, timing):
         parallel_coords, band, img_xds, frequency_boundaries, timing
     )
     spectral_diagnostics = check_task_inputs(
-        mapping, band, config, image_params=image_params, mode=mode, timing=timing
+        mapping,
+        band,
+        {**config, "img_xds": img_xds},
+        image_params=image_params,
+        mode=mode,
+        timing=timing,
     )
     img_xds.attrs["input_validation"] = {"spectral_design": spectral_diagnostics}
     start = time.time()

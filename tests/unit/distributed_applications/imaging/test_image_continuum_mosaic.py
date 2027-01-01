@@ -92,6 +92,21 @@ def run(five_sources, tmp_path_factory):
     ), str(image_store)
 
 
+def test_report_of_a_continuum_mosaic(five_sources, tmp_path):
+    from pathlib import Path
+
+    _, result = image(five_sources, tmp_path / "mosaic.img.zarr", 1, report="html")
+    assert "phase_centers" in result
+    assert result["report"] is not None
+    text = Path(result["report"]).read_text(encoding="utf-8")
+    assert "image_continuum_mosaic" in text
+    assert "phase centres" in text
+    assert "ALPHA_ERROR" in text
+    assert "Chi squared divided" in text
+    assert "could not be made" not in text
+    assert "could not be found" not in text
+
+
 def test_the_images_show_the_sky(run):
     """The residual is below 1e-6 of the brightest source, and the restored terms are those
     of the true sky where the primary beam is above 0.1."""

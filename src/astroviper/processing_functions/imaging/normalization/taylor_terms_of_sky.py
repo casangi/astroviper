@@ -130,3 +130,107 @@ def _channel_matrices(weight_sums_xds, taylor_normalization_xds):
             )
         )
     return matrices
+
+
+def known_sky_terms(
+    known_sky_of,
+    places_of,
+    stokes,
+    reference_direction,
+    weight_sums,
+    normalization,
+):
+    """Fit the terms of a known sky at its nonzero pixels or point sources.
+
+    The input and output Stokes planes refer to north. The local Mueller
+    matrices act on Q and U relative to the m axis. Work in blocks so a
+    large image never needs a dense cube of spectra.
+    """
+    from astroviper.processing_functions.coordinates.coordinate_transforms import (
+        inverse_sin_project,
+        meridian_convergence,
+    )
+    from astroviper.processing_functions.image_analysis.taylor_terms import (
+        SkyTaylorTerms,
+    )
+
+    if weight_sums is None:
+        raise ValueError(
+            "Comparing a known sky with antenna beam models needs the channel weights. "
+            "Give report or report_known_sky_image when imaging."
+        )
+    labels = normalization.stokes.values.tolist()
+    order = [stokes.index(label) for label in labels]
+    channels = np.flatnonzero(normalization.CHANNEL_WEIGHT.values > 0)
+    is_known, has_flux = True, False
+    for channel in channels:
+        planes = known_sky_of(channel)
+        is_known = is_known & np.isfinite(planes).all(axis=0)
+        has_flux = has_flux | (planes != 0).any(axis=0)
+    pixels = np.nonzero(is_known & has_flux)
+    n_terms = normalization.sizes["taylor_term"]
+    x = normalization.TAYLOR_VARIABLE.values
+    powers = x[channels, None] ** np.arange(n_terms)
+    values = np.zeros((n_terms, len(stokes), len(pixels[0])))
+    remainder = np.zeros(len(stokes))
+    block_size = max(1, (1 << 22) // (len(x) * len(stokes)))
+    for start in range(0, len(pixels[0]), block_size):
+        block = slice(start, start + block_size)
+        selected = tuple(axis[block] for axis in pixels)
+        l, m = places_of(selected)  # noqa: E741
+        flux = np.zeros((len(l), len(x), len(labels)))
+        for channel in channels:
+            flux[:, channel] = known_sky_of(channel)[(slice(None), *selected)][order].T
+        if {"Q", "U"} <= set(labels):
+            q, u = (labels.index(label) for label in ("Q", "U"))
+            turn = meridian_convergence(
+                reference_direction,
+                inverse_sin_project(reference_direction, np.column_stack((l, m))),
+            )
+            phase = np.exp(2j * turn[:, None])
+            linear = (flux[..., q] + 1j * flux[..., u]) * phase.conj()
+            flux[..., q], flux[..., u] = linear.real, linear.imag
+        terms = taylor_terms_of_sky(flux, l, m, weight_sums, normalization)
+        valid = np.isfinite(terms).all(axis=(1, 2))
+        is_known[selected] = valid
+        terms[~valid] = 0
+        error = np.einsum("ct,pts->pcs", powers, terms) - flux[:, channels]
+        if {"Q", "U"} <= set(labels):
+            for array in (terms, error):
+                linear = (array[..., q] + 1j * array[..., u]) * phase
+                array[..., q], array[..., u] = linear.real, linear.imag
+        values[:, order, block] = terms.transpose(1, 2, 0)
+        rms = np.sqrt(np.mean(error[valid] ** 2, axis=1))
+        remainder[order] = np.maximum(remainder[order], rms.max(axis=0, initial=0.0))
+    keep = is_known[pixels]
+    return SkyTaylorTerms(
+        tuple(axis[keep] for axis in pixels), values[:, :, keep], is_known, remainder
+    )
+
+
+def known_sky_index(terms, normalization, l, m):  # noqa: E741
+    """The index at the reference frequency for noise-free Stokes I terms.
+
+    Use the fit of the imager at each place, with the same retained orders.
+    """
+    from astroviper.processing_functions.imaging.imaging_conclude.spectral_index import (
+        spectral_index_from_taylor_terms,
+    )
+
+    index = np.full(len(l), np.nan)
+    for start in range(0, len(l), _BLOCK_PIXELS):
+        block = slice(start, start + _BLOCK_PIXELS)
+        factor, count = taylor_factor(normalization, l[block], m[block])
+        weights = values_at_points(normalization.TAYLOR_FIT_WEIGHT, l[block], m[block])
+        use = (count >= 2) & (terms[0, block] > 0)
+        if use.any():
+            index[block][use] = spectral_index_from_taylor_terms(
+                np.nan_to_num(terms[:, block][:, use]),
+                factor[use],
+                weights[:, use],
+                None,
+                normalization.MEAN_FREQUENCY.values,
+                normalization.frequency.item(),
+                normalization.attrs["taylor_variable"],
+            )[0]
+    return index

@@ -133,6 +133,13 @@ def _record(return_dict, images):
     deconvolution = return_dict.get("deconvolution")
     if not deconvolution:
         return None
+    if "taylor_normalization_xds" in return_dict:
+        # The shared plots have one value per Stokes plane and update.
+        # Plot term 0 of the flux and the fit over all data channels.
+        # The per-term tables read the complete record separately.
+        deconvolution = {
+            key: _continuum_history(fields) for key, fields in deconvolution.items()
+        }
     record = imaging_dict_to_dataframe(deconvolution)
     record = record[record["time_index"] == 0]
     record = record[~record["chan"].isin(images.channels_without_data)]
@@ -149,6 +156,22 @@ def _record(return_dict, images):
             names=["channel", "Stokes"],
         )
     return record
+
+
+def _continuum_history(fields):
+    result = dict(fields)
+    for name in (
+        "model_flux",
+        "model_flux_positive",
+        "model_flux_negative",
+        "start_model_flux",
+    ):
+        if name in fields:
+            result[name] = [np.ravel(value)[0] for value in fields[name]]
+    for name in ("n_valid", "chi_squared"):
+        if name in fields:
+            result[name] = [np.sum(value) for value in fields[name]]
+    return result
 
 
 def _list(value):

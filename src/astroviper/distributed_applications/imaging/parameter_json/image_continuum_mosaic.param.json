@@ -85,6 +85,8 @@
             ],
             "nullable": true
         },
-        "sky_components": { "type": ["list"], "nullable": true }
+        "sky_components": { "type": ["list"], "nullable": true },
+        "report": { "type": ["str"], "nullable": true, "allowed": ["html", "pdf", "notebook"] },
+        "report_known_sky_image": { "type": ["str"], "nullable": true }
     }
 }

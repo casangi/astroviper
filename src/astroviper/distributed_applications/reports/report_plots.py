@@ -1414,6 +1414,14 @@ def plot_sources(
     notes += _notes_on_images(drawn, frame, panels, beam, blank=blank)
     finish_figure(figure, title, subtitle, " ".join(notes))
     keep_on_page(figure, headings)
+    # Colour bars and several rows of cutouts can leave less room than
+    # the requested size. Fit the ticks to the actual axes on the page.
+    for row_axes, frame in zip(axes, frames, strict=True):
+        for ax in row_axes:
+            if ax.get_visible():
+                show_region(
+                    ax, frame, (ax.bbox.width / figure.dpi, ax.bbox.height / figure.dpi)
+                )
     return figure
 
 

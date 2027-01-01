@@ -33,6 +33,109 @@ _WHERE = (
 )
 
 
+def _has_local_fit(channels):
+    """Only images made with antenna beam models carry a local normalization."""
+    return getattr(channels, "normalization", None) is not None
+
+
+def _where(channels):
+    if _has_local_fit(channels):
+        return "where the Stokes I fit converged with at least two terms and term 0 exceeds five times its local noise"
+    return _WHERE
+
+
+def add_wide_field_terms(document, result, run_input):
+    """The measured fit of a continuum image made with antenna beam models."""
+    import pandas as pd
+    from scipy.constants import speed_of_light
+
+    terms = result["taylor_terms"]
+    norm = result["taylor_normalization_xds"]
+    document.subsection("Taylor terms and fit to the visibilities")
+    document.text(
+        f"The reference frequency is {terms['reference_frequency'] / 1e9:.7g} GHz. "
+        f"The fitted spectrum is {terms['equation']}. "
+        "The mean frequency of the data and the local antenna responses set the weight "
+        "of each channel. The residual images show the solution of the local equations. "
+        "The stored SKY_RESIDUAL contains their right hand sides."
+    )
+    document.text("N_TAYLOR_TERMS gives " + terms["N_TAYLOR_TERMS"] + ".")
+    regions = terms.get("regions")
+    if regions:
+        document.text(
+            f"The model update used {regions['n_psf_region']} regions with separate "
+            f"point spread functions. The requested width was "
+            f"{np.degrees(regions['psf_region_size']) * 60:.4g} arcmin."
+        )
+    for warning in result.get("warnings", ()):
+        document.note(warning)
+
+    fit = result["chi_squared_xds"]
+    counts = fit.N_VALID.values
+    normalized = np.divide(
+        fit.CHI_SQUARED.values,
+        2.0 * counts,
+        out=np.full(counts.shape, np.nan),
+        where=counts > 0,
+    )
+    document.table(
+        pd.DataFrame(
+            {
+                "mean frequency (GHz)": norm.MEAN_FREQUENCY.values / 1e9,
+                "valid samples": counts[-1],
+                "first fit": normalized[0],
+                "last fit": normalized[-1],
+            }
+        ),
+        caption="Chi squared divided by twice the number of valid complex samples. "
+        "The expected value is one for noise alone with inverse variance weights. "
+        "A channel with no valid sample has no fit.",
+    )
+    rows = []
+    for key, plane in result.get("deconvolution", {}).items():
+        for update, fluxes in enumerate(plane.get("model_flux", ())):
+            for term, flux in enumerate(np.atleast_1d(fluxes)):
+                rows.append(
+                    {
+                        "update": update + 1,
+                        "Stokes": norm.polarization.values[key.pol],
+                        "term": term,
+                        "pixels": plane["n_component_pixels"][update],
+                        "flux (Jy)": flux,
+                        "positive (Jy)": np.ravel(plane["model_flux_positive"][update])[
+                            term
+                        ],
+                        "negative (Jy)": np.ravel(plane["model_flux_negative"][update])[
+                            term
+                        ],
+                    }
+                )
+    if rows:
+        with document.fold("Model flux by Taylor term"):
+            document.table(
+                pd.DataFrame(rows).set_index(["update", "Stokes", "term"]),
+                caption="The component pixels are counted once across all terms. The shared "
+                "convergence figures show the flux of term 0 and the fit over all channels.",
+            )
+    if terms["n_taylor_terms"] < 2:
+        return
+    document.note(
+        "ALPHA_ERROR accounts for image noise alone. Deconvolution and missing short "
+        "baselines can dominate the uncertainty for extended emission. Treat the "
+        "index with caution below 3% of the peak intensity."
+    )
+    if run_input is not None and np.isfinite(run_input.shortest_baseline):
+        highest = norm.MEAN_FREQUENCY.values[counts[-1] > 0].max()
+        baseline = run_input.shortest_baseline * highest / speed_of_light
+        if baseline > 0:
+            document.text(
+                f"At {highest / 1e9:.5g} GHz the shortest sampled projected baseline of "
+                f"the input corresponds to {baseline:.4g} wavelengths. Emission wider "
+                f"than roughly {np.degrees(0.5 / baseline) * 3600:.3g} arcsec may have "
+                "an artificially steep spectrum. The actual coverage varies by channel."
+            )
+
+
 def spectral_index_rows(images, sources):
     """The spectral index of the brightest source, for the table of
     :func:`~astroviper.distributed_applications.imaging.reports_generation.summary_report.add_summary`.
@@ -131,7 +234,14 @@ def add_spectral_index(document, images, sources):
         )
     elif is_divided:
         text += ". The terms are divided by the polynomial of the primary beam"
-    document.text(f"{text}. It is given {_WHERE}. {_text_on_the_error(images)}")
+    if _has_local_fit(channels):
+        text = (
+            "ALPHA is the power law index of Stokes I at the reference frequency. "
+            "The fit uses the local Taylor weights and includes curvature with at least three terms"
+        )
+    document.text(
+        f"{text}. It is given {_where(channels)}. {_text_on_the_error(images)}"
+    )
     if sources is None or not len(sources.places):
         document.note("No source was found.")
         return
@@ -143,7 +253,10 @@ def add_spectral_index(document, images, sources):
     planes = images.planes(images.restored, 0, label)
     drawn, title = index.value, "Spectral index"
     text = f"{sentence(index.name)} over the band."
-    if "ALPHA" in images.images and not is_divided:
+    if _has_local_fit(channels):
+        title = "ALPHA"
+        text = "The index at the reference frequency. ALPHA_ERROR excludes deconvolution errors."
+    elif "ALPHA" in images.images and not is_divided:
         # That of the store, at the pixels where the index is given.
         drawn = (
             images.images["ALPHA"].sel(polarization=label).transpose("l", "m").values
@@ -172,7 +285,7 @@ def add_spectral_index(document, images, sources):
             shown,
             "The spectral index of the brightest sources",
             f"{plane_name(label)}. {images.restored_name}.",
-            f"{text} It is given {_WHERE}. This error is that of the noise alone."
+            f"{text} It is given {_where(channels)}. This error is that of the noise alone."
             + (f" {n_more} more sources are in the table." if n_more > 0 else ""),
             beam=images.beam(0),
         ),
@@ -274,7 +387,9 @@ def add_known_taylor_terms(document, comparison, views, sources, numbers):
             if has_polynomial
             else ". Both indices are those of the sky times the primary beam"
         )
-    document.text(f"{text}. They are given {_WHERE}.")
+    if _has_local_fit(comparison.channels):
+        text = "Both indices use the local fit at the reference frequency"
+    document.text(f"{text}. They are given {_where(comparison.channels)}.")
     why_unknown = []
     width = comparison.beam_width(0) / comparison.cell_size
     for view, terms in zip(views, parts, strict=True):
@@ -482,7 +597,7 @@ def _add_known_index(document, comparison, view, terms):
             "The spectral index against the true one"
             + (f": {view.title[0].lower()}{view.title[1:]}" if view.name else ""),
             f"{plane_name(label)}. {comparison.restored_name}.",
-            f"The index is given {_WHERE}. Its error is that from the noise alone.",
+            f"The index is given {_where(comparison.channels)}. Its error is that from the noise alone.",
             comparison.beam(0),
         ),
         f"true_sky_comparison{view.name}_spectral_index",
@@ -559,6 +674,6 @@ def _add_index_of_sources(document, comparison, places, numbers, at_sources):
             index=pd.Index(numbers[listed], name="source"),
         ),
         caption="The spectral index of the brightest compact sources of the true sky, "
-        f"{_WHERE}. {subtitle}",
+        f"{_where(comparison.channels)}. {subtitle}",
     )
     return ""

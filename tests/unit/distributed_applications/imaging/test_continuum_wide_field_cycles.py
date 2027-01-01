@@ -93,6 +93,47 @@ def test_the_source(run):
     assert "weight_sums_xds" not in result
 
 
+@pytest.fixture
+def known_sky(one_source, tmp_path):
+    from xradio.image import make_empty_sky_image
+
+    from astroviper.utils.io.image_store import write_zarr_image_store
+
+    params = one_source["image_params"]
+    known = make_empty_sky_image(
+        phase_center=params["phase_direction"],
+        image_size=params["image_size"],
+        cell_size=params["cell_size"],
+        frequency_coords=FREQUENCY,
+        pol_coords=list("IQUV"),
+        time_coords=[0],
+        do_sky_coords=False,
+    )
+    sky = np.zeros((1, len(FREQUENCY), 4, *params["image_size"]))
+    sky[0, :, :, *PIXEL] = STOKES
+    known["SKY"] = (("time", "frequency", "polarization", "l", "m"), sky)
+    return write_zarr_image_store(known, str(tmp_path / "sky.img.zarr"))
+
+
+def test_report_with_a_known_sky_and_no_stored_psf(
+    one_source, run, tmp_path, known_sky
+):
+    from pathlib import Path
+
+    image_xds, result = image(
+        one_source, tmp_path, report="html", report_known_sky_image=known_sky
+    )
+    xr.testing.assert_equal(image_xds, run[0])
+    assert "POINT_SPREAD_FUNCTION" not in image_xds
+    assert result["report"] is not None
+    text = Path(result["report"]).read_text(encoding="utf-8")
+    assert "image_continuum_single_field" in text
+    assert "local Mueller matrices" in text
+    assert "Chi squared divided" in text
+    assert "could not be made" not in text
+    assert "could not be found" not in text
+
+
 def test_the_images_do_not_depend_on_the_tasks_and_the_files(
     run, one_source, tmp_path, monkeypatch
 ):
@@ -291,20 +332,19 @@ def test_a_known_source_is_not_in_the_image(n_requested, one_source, tmp_path):
     assert not image_xds.SKY_MODEL.any()
 
 
-def test_the_sums_for_the_terms_of_a_known_sky(one_source, tmp_path, monkeypatch):
-    """The record has them only if the nodes were told to keep them."""
-    prepare = cycles._prepare_run
-
-    def keep_sums(*args):
-        img_xds, image_channels, params, *others = prepare(*args)
-        params["keep_weight_sums"] = True
-        return img_xds, image_channels, params, *others
-
-    monkeypatch.setattr(cycles, "_prepare_run", keep_sums)
+def test_the_sums_for_the_terms_of_a_known_sky(one_source, tmp_path, known_sky):
+    """A deferred comparison with a known sky keeps the sums without making a report."""
     controls = {**CONTROLS, "max_cycles": 0}
+    known = known_sky
     image_xds, result = image(
-        one_source, tmp_path, cycle_control_params=controls, restore=False
+        one_source,
+        tmp_path,
+        cycle_control_params=controls,
+        restore=False,
+        report_known_sky_image=known,
     )
+    assert result["report"] is None
+    assert result["report_arguments"]["known_sky_image"] == known
     place = image_xds.isel(l=[PIXEL[0]], m=[PIXEL[1]])
     terms = taylor_terms_of_sky(
         np.array([[STOKES, STOKES]]),
@@ -380,8 +420,8 @@ def test_the_files_of_fits(run, one_source, tmp_path):
         ({"visibility_memory_mode": "in_memory"}, "visibility_memory_mode .* 'in_memory'"),
         ({"wideband_primary_beam_memory_mode": "in_memory"}, "wideband_.* 'in_memory'"),
         ({"cache_directory": "elsewhere"}, "cache_directory .* 'elsewhere'"),
-        ({"report":"html"}, "report.*beam_models"),
-        ({"report_known_sky_image":"known.img.zarr"}, "report_known_sky_image.*beam_models"),
+        ({"report":"bad_format"}, "report"),
+        ({"report_known_sky_image":123}, "report_known_sky_image"),
         ({"cycle_control_params":{"max_point_sources":1}}, "max_point_sources"),
         ({"clear_cache": False}, "clear_cache .* False"),
         ({"cycle_acceleration": "conjugate_gradient"}, "'conjugate_gradient'"),

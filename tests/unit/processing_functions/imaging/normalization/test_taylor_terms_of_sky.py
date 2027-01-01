@@ -98,3 +98,30 @@ def test_other_channels_are_refused():
         taylor_terms_of_sky.taylor_terms_of_sky(
             np.zeros((2, 5, 4)), np.zeros(2), np.zeros(2), sums, normalization
         )
+
+
+def test_local_polynomial_of_a_known_sky_and_its_index():
+    """Off-axis polarized sources on a sky with an exact power law of index one."""
+    sums, norm = _sums_and_normalization(3, raster_step=1.5e-3)
+    labels = list("UVIQ")
+    known = np.zeros((4, 3, 2))
+    known[:, 0, 0] = [0.2, -0.1, 2.0, 0.04]
+    known[:, 2, 1] = [-0.04, 0.02, 1.0, 0.3]
+    known[:, 1, 1] = np.nan
+    ll, mm = np.array([-0.001, 0, 0.002]), np.array([0.002, -0.001])
+    sky = taylor_terms_of_sky.known_sky_terms(
+        lambda channel: known * (BAND[channel] / REFERENCE_FREQUENCY),
+        lambda pixels: (ll[pixels[0]], mm[pixels[1]]),
+        labels,
+        np.array([1.0, 1.1]),
+        sums,
+        norm,
+    )
+    for k in range(2):
+        np.testing.assert_allclose(sky.planes(k), known, atol=1e-10)
+    np.testing.assert_allclose(sky.values[2], 0.0, atol=1e-10)
+    np.testing.assert_allclose(sky.remainder, 0.0, atol=1e-10)
+    found = taylor_terms_of_sky.known_sky_index(
+        sky.values[:, 2], norm, ll[sky.pixels[0]], mm[sky.pixels[1]]
+    )
+    np.testing.assert_allclose(found, 1.0, atol=1.0e-5)

@@ -935,6 +935,53 @@ def taylor_term_noise(taylor_normalization_xds, l, m):  # noqa: E741
     )
 
 
+def taylor_covariance_plane(
+    normalization, l, m, term, other, processing_function_threads=1
+):  # noqa: E741
+    """Covariance in Jy²/beam² of two flat noise Taylor terms across an image.
+
+    The two rows of the inverse moment matrix give the covariance with
+    the same noise moments as :func:`taylor_term_noise`. Only one plane
+    stays in memory. A missing term gives NaN at that pixel.
+    """
+    values = values_at_rows(
+        normalization,
+        [
+            name
+            for name in (
+                "PRIMARY_BEAM",
+                "TAYLOR_MOMENTS",
+                "TAYLOR_NOISE_MOMENTS",
+                "TAYLOR_MOMENTS_RESTORED",
+                "TAYLOR_NOISE_MOMENTS_RESTORED",
+            )
+            if name in normalization
+        ],
+        l,
+        m,
+    )
+    plane = np.empty((len(l), len(m)))
+    scale = normalization.SENSITIVITY.values[0, 0] ** 2
+
+    def covariance(rows):
+        at_rows = functools.partial(values, rows)
+        factor, count = factor_at(normalization, at_rows)
+        restored = _restored_factor_at(normalization, at_rows, factor)
+        if restored is not None:
+            factor = restored
+        inverse = _inverse_factor(factor)
+        _to_taylor_terms(factor, inverse)
+        order = np.add.outer(range(len(factor)), range(len(factor)))
+        moments = _noise_moments_at(normalization, at_rows)
+        plane[rows] = scale * np.einsum(
+            "ab...,a...,b...->...", moments[order], inverse[term], inverse[other]
+        )
+        plane[rows][count <= max(term, other)] = np.nan
+
+    for_row_blocks(covariance, plane.shape, processing_function_threads)
+    return plane
+
+
 def count_orthonormal_terms(
     taylor_normalization_xds, img_xds, processing_function_threads=1
 ):

@@ -8,6 +8,9 @@ from astroviper.distributed_applications.imaging.image_continuum_single_field im
     _PARAM_CONFIG_DIR,
     run_continuum_imaging,
 )
+from astroviper.distributed_applications.imaging.image_continuum_single_field import (
+    make_report as make_report,
+)
 from astroviper.utils.param_docs import shares_param_docs
 
 # The other parameters of run_continuum_imaging. With beam models each of them has one
@@ -32,8 +35,6 @@ _NOT_FOR_A_MOSAIC = {
     "image_chunking": None,
     "cycle_acceleration": "none",
     "momentum_coefficient": 0.5,
-    "report": None,
-    "report_known_sky_image": None,
 }
 
 
@@ -77,6 +78,8 @@ def image_continuum_mosaic(
     reduce_n_batch: int = 2,
     task_time_kill_switch_seconds: float | None = None,
     monitor_resources_seconds: float | None = None,
+    report: str | None = None,
+    report_known_sky_image: str | None = None,
     *,
     kernels: str | dict | None = None,
     input_checked: bool = False,
@@ -872,6 +875,53 @@ def image_continuum_mosaic(
     monitor_resources_seconds : float, optional
         Sampling interval in seconds for per-task CPU, memory, and I/O resource
         monitoring. ``None`` disables sampling.
+    report : str, optional
+        Make a report of the run: ``"html"`` (one self contained file) or
+        ``"pdf"``, written next to the output store as
+        ``<name>_report.html`` or ``<name>_report.pdf``, ``<name>`` being the
+        output store without ``.zarr`` (``cube.img.zarr`` gives
+        ``cube.img_report.html``), or ``"notebook"``, displayed in the
+        calling Jupyter notebook. The report has a processing section common
+        to all distributed applications (performance measures, timing, task
+        stream, task times and, with ``monitor_resources_seconds``, the CPU,
+        memory and I/O of the cluster, of every worker slot and of the tasks)
+        and a results section of the application's own; the products it
+        makes with other distributed applications are kept in
+        ``<name>_report_files`` next to the output store. Each figure of an
+        ``html`` or ``pdf`` report is also a PNG file in
+        ``<name>_report_files/figures``. The report is made after
+        the output is written: a failure while making it is logged and leaves
+        the results intact. It takes from about ten seconds to a minute, the
+        longest for images of thousands of pixels and for hundreds of
+        channels. The reports of ``image_cube_single_field``,
+        ``image_cube_mosaic``, ``image_continuum_single_field`` and
+        ``simulate_processing_set`` tell the parameters of the call and the
+        kernels that ran: for them a ``kernels`` selection without a
+        ``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the
+        results do not change).
+        The report of a finished run can also be made later, from the dict
+        it returns, with
+        :func:`~astroviper.distributed_applications.imaging.image_continuum_mosaic.make_report`
+        (a run without ``report`` records less for it; see its Notes). For
+        memos its ``figure_formats=("png", "pdf")`` also writes each figure as
+        a PDF file.
+        ``None`` (default): no report.
+    report_known_sky_image : str, optional
+        For the report (made with ``report``, or later by :func:`make_report`, which
+        takes another one, too): an image of the known sky in Jy/pixel, as
+        :func:`~astroviper.distributed_applications.simulation.simulate_processing_set.simulate_processing_set`
+        takes it (``sky_model_image``) or writes it (``sky_image_params``). The report
+        then compares the restored image with this sky, convolved with the restoring
+        beam. Its cells must have the size and the places of those of the image, their
+        number may differ; a run checks this before the imaging. A channel of the image
+        takes the mean of the planes of the sky inside of it, or the nearest plane. The
+        point sources that ``sky_image_params`` lists beside the pixels are compared at
+        their exact places. The other pixels are point sources at their centres, or, if
+        the attribute ``pixels_hold_integrals`` of ``SKY`` is true, as in the image that
+        ``sky_image_params`` writes, the integrals of the brightness over the pixels.
+        The Taylor terms of the image are compared with those of the polynomial that
+        is nearest to the spectrum of the sky at the frequencies of the image channels,
+        with the weights of the imaging. ``None`` (default): no comparison.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -1283,6 +1333,8 @@ def image_continuum_mosaic(
         reduce_n_batch=reduce_n_batch,
         task_time_kill_switch_seconds=task_time_kill_switch_seconds,
         monitor_resources_seconds=monitor_resources_seconds,
+        report=report,
+        report_known_sky_image=report_known_sky_image,
         kernels=kernels,
         input_checked=input_checked,
         beam_models=beam_models,
