@@ -79,6 +79,7 @@ from astroviper.processing_functions.imaging.utils.imaging_dict import (
     FIELD_ACCUM,
     FIELD_SINGLE_VALUE,
     ITERATION_HISTORY_FIELDS,
+    TAYLOR_TERM_FIELDS,
     Key,
     add_to_imaging_dict,
     select_from_imaging_dict,
@@ -425,6 +426,7 @@ class TestImagingDictFieldClassification(unittest.TestCase):
             "t_fit_point_sources",
             "gridded_model_flux",
             "model_step",
+            *TAYLOR_TERM_FIELDS,
         }
         self.assertEqual(FIELD_ACCUM, expected_fields)
 
@@ -1439,6 +1441,28 @@ class TestCheckConvergence(unittest.TestCase):
 
         # Zero mask should win
         self.assertEqual(stopcode.imaging, IMAGING_ZERO_MASK)
+
+    def test_the_description_names_all_reasons(self):
+        """First those that the user can change something about. The code is the largest
+        one of the planes."""
+        controller = make_cycle_control_state(max_iter=9, max_cycles=0, threshold=0.1)
+        ensure_planes(controller, 1, 8, 1)
+        controller["max_iter_remaining"][0, 7] = 0
+        controller["divergence_stopped"][0, 6] = True
+        controller["entropy_stopped"][0, 5] = True
+        planes = [(0.5, 0), (0.5, 0), (0.05, 4), (0.5, 4), (0.5, 4)] + [(0.5, 4)] * 3
+        residual = {}
+        for chan, (peak, masksum) in enumerate(planes):
+            fields = {"peakres": peak, "masksum": masksum}
+            add_to_imaging_dict(residual, fields, time=0, pol=0, chan=chan)
+        stopcode, description = check_convergence(controller, residual)
+        self.assertEqual(
+            description,
+            "All planes stopped: 1 reached max_iter, 2 reached max_cycles, 1 diverged, "
+            "1 passed the maximum of the residual entropy, 1 reached the threshold, "
+            "2 had an empty mask",
+        )
+        self.assertEqual(stopcode.imaging, IMAGING_ENTROPY)
 
     def test_priority_iter_limit_over_threshold(self):
         """Test iteration limit has priority over threshold."""
@@ -2500,7 +2524,9 @@ class TestNoProgressStop(unittest.TestCase):
         self.assertNotEqual(stopcode.imaging, 0)
         self.assertEqual(controller["stop_code_imaging"][0, 0, 0], IMAGING_MAX_ITER)
         self.assertEqual(controller["stop_code_imaging"][0, 0, 1], IMAGING_NO_PROGRESS)
-        self.assertEqual(description, "All planes stopped (mixed reasons)")
+        self.assertEqual(
+            description, "All planes stopped: 1 reached max_iter, 1 made no progress"
+        )
 
     def test_one_model_update_without_iterations_is_tolerated(self):
         from astroviper.processing_functions.imaging.utils.cycle_control import (
@@ -2515,6 +2541,19 @@ class TestNoProgressStop(unittest.TestCase):
             self.assertEqual(stopcode.imaging, IMAGING_CONTINUE)
             self.assertEqual(controller["stop_code_imaging"][0, 0, 1], IMAGING_CONTINUE)
         self.assertEqual(controller["zero_iter_model_updates"][0, 0, 1], 0)
+
+    def test_components_without_an_iteration_are_progress(self):
+        """A model update of Taylor terms can move components, and find nothing to clean
+        then."""
+        record = self._model_update(iter_done=(0, 0))
+        for fields, n_components in zip(record.values(), (3, 0), strict=True):
+            fields["n_point_components"] = [n_components]
+        for fraction in (0.0, 0.1):
+            controller = self._controller(polarization_threshold_fraction=fraction)
+            for _ in range(2):
+                record_model_update(controller, record)
+            count = controller["zero_iter_model_updates"][0, 0]
+            self.assertEqual(count.tolist(), [0, 2])
 
     def test_checks_without_a_model_update_do_not_count(self):
         from astroviper.processing_functions.imaging.utils.cycle_control import (
@@ -4283,6 +4322,7 @@ def test_defaults_with_beam_models():
         ("asp", {"refinement_fraction"}),
         ("hogbom", of_asp),
         ("hogbom_many_threads", of_asp),
+        ("mtmfs", of_asp),
     ):
         for threshold in (1e-3, 0):
             params = given | {"threshold": threshold}
@@ -4399,6 +4439,14 @@ def test_the_peak_of_a_plane_with_an_empty_mask():
         record_peaks_without_mask(record, img_xds, "residual", limit)
         assert record[Key(time=0, pol=0, chan=0)]["peakres_empty_mask"] == peak
         assert "peakres_empty_mask" not in record[Key(time=0, pol=1, chan=0)]
+
+    # The peak of a continuum image with Taylor terms is that of their size.
+    terms = np.concatenate([residual, 0.75 * residual[:, :, ::-1]], axis=1)
+    img_xds["terms"] = (("time", "taylor_term", *dims[2:]), terms)
+    data_group["sky"] = "terms"
+    for limit, peak in ((0.32, 2.5), (0.2, 10.0)):
+        record_peaks_without_mask(record, img_xds, "residual", limit)
+        assert record[Key(time=0, pol=0, chan=0)]["peakres_empty_mask"] == peak
 
 
 def test_plot_convergence_history_of_two_cycles():

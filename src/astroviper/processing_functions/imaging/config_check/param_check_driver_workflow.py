@@ -42,8 +42,8 @@ def check_driver_workflow(config, *, mode, require_complete=False):
         If memory mode, backend, output policy, FFT library or restoring beam is
         invalid, or if the pixels of a restored image are not square.
     NotImplementedError
-        If no imager has the mode (a continuum mosaic), or for the first round of
-        ``find_continuum`` in a mosaic.
+        If no imager has the mode, or for the first round of ``find_continuum`` in a
+        mosaic.
     """
     # ========================================================================
     # 1. Supported workflows and restoration

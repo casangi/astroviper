@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from astroviper.processing_functions.imaging.config_check import (
+    CONTINUUM_MOSAIC,
     CONTINUUM_SINGLE_FIELD,
     CUBE_SINGLE_FIELD,
     check_model_update,
@@ -110,8 +111,15 @@ class TestModelUpdateChecker:
             check_model_update({"auto_mask_params": {"noise": 5.0}}, mode=mode)
 
 
-def test_a_level_from_the_sidelobe_with_beam_models():
-    check_model_update(
-        {"auto_mask_params": {"sidelobe_threshold": None}, "beam_models": ["dish"]},
-        mode=CUBE_SINGLE_FIELD,
-    )
+@pytest.mark.parametrize(
+    "mode, config",
+    [
+        (CUBE_SINGLE_FIELD, {"beam_models": ["dish"]}),
+        (CONTINUUM_SINGLE_FIELD, {"imager": "continuum_mvc_wide_field"}),
+        (CONTINUUM_MOSAIC, {"imager": "continuum_mvc_mosaic"}),
+    ],
+)
+def test_a_level_from_the_sidelobe_with_beam_models(mode, config):
+    """The model update of an imager gets no beam models, but its name."""
+    config = {"auto_mask_params": {"sidelobe_threshold": None}, **config}
+    check_model_update(config, mode=mode)

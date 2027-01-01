@@ -568,6 +568,8 @@ def test_the_shims_are_the_switch_s():
 #: Public functions of the distributed applications that take ``kernels`` but
 #: are not drivers, and why.
 NOT_DRIVERS = {
+    "astroviper.distributed_applications.imaging.image_continuum_single_field"
+    ".run_continuum_imaging": "the body of a continuum driver, which passes it its kernels",
     "astroviper.distributed_applications.imaging.image_cube_single_field"
     ".run_cube_imaging": "the body of a cube driver, which passes it its kernels",
     "astroviper.distributed_applications.simulation.simulate_processing_set_report"

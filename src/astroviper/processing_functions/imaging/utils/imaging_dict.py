@@ -74,7 +74,8 @@ MODEL_FLUX_SIGN_FIELDS = ("model_flux_positive", "model_flux_negative")
 # How well the sky model fits the visibilities of the channel after a residual update
 # (beam_models), the same for its polarization planes: the sum of WEIGHT times the squared
 # residual visibility, the number of samples in this sum, and the sum for the sky model
-# that take_model_step has kept.
+# that take_model_step has kept. A continuum image has the first two for each of its image
+# channels, and the last one for all of them together.
 CHI_SQUARED_FIELDS = ("chi_squared", "n_valid", "chi_squared_kept")
 
 # Seconds of the residual update a cycle starts with, of its model update, and of the fit of
@@ -83,6 +84,14 @@ CYCLE_TIMING_FIELDS = (
     "t_residual_update",
     "t_model_update",
     "t_fit_point_sources",
+)
+
+# What a model update of all Taylor terms together adds. The first two have a value for
+# each term, as model_flux and its parts then have.
+TAYLOR_TERM_FIELDS = (
+    "peakres_taylor_terms",  # Largest absolute value of each term in the mask (Jy)
+    "start_peakres_taylor_terms",  # The same at the start of each cycle (Jy)
+    "n_component_pixels",  # Pixels of the model that hold a component
 )
 
 # Fields that accumulate as lists (per-cycle measurements). The residual
@@ -114,6 +123,7 @@ FIELD_ACCUM = {
     *MODEL_FLUX_SIGN_FIELDS,
     *CHI_SQUARED_FIELDS,
     *CYCLE_TIMING_FIELDS,
+    *TAYLOR_TERM_FIELDS,
 }
 
 # Fields that remain single values (constant parameters)

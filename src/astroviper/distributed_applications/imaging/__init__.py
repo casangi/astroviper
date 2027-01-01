@@ -3,6 +3,9 @@ from astroviper.distributed_applications.imaging.find_continuum import find_cont
 from astroviper.distributed_applications.imaging.find_continuum_ultra import (
     find_continuum_ultra,
 )
+from astroviper.distributed_applications.imaging.image_continuum_mosaic import (
+    image_continuum_mosaic,
+)
 from astroviper.distributed_applications.imaging.image_continuum_single_field import (
     image_continuum_single_field,
 )
@@ -25,6 +28,7 @@ __all__ = [
     "image_cube_single_field_delphi",
     "point_spread_function_cube_single_field",
     "image_continuum_single_field",
+    "image_continuum_mosaic",
     "feather",
     "find_continuum",
     "find_continuum_ultra",

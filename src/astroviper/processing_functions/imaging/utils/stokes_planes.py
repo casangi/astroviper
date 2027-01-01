@@ -17,7 +17,7 @@ from astroviper.processing_functions.image_analysis.transform_polarization_basis
 class StokesPlanes:
     """Takes the place of the array to which a gridder with layers adds four correlations."""
 
-    def __init__(self, image, correlations, complex_dtype):
+    def __init__(self, image, correlations, complex_dtype, *, stokes_weights=None):
         """
         Parameters
         ----------
@@ -28,12 +28,16 @@ class StokesPlanes:
             gridder, in any order.
         complex_dtype : numpy.dtype or type
             Precision of the images of the correlations.
+        stokes_weights : numpy.ndarray, [n_time, n_frequency, 4], optional
+            Weight of each normalized correlation in the sums over channels.
+            The default gives a normalized image for each channel.
         """
         matrix, labels, _ = select_transform_matrix(frozenset(correlations), "stokes")
         self._factors = [
             matrix[:, labels.index(label)].tolist() for label in correlations
         ]
         self._image = image
+        self._weights = stokes_weights
         self._dtype = np.dtype(complex_dtype)
         self.shape = image.shape
 
@@ -41,9 +45,13 @@ class StokesPlanes:
         """What a gridder takes for the image of a correlation, see :func:`images_of_planes`.
         Without ``normalization`` the added values are divided by the sum of weights already."""
         *time_and_frequency, correlation = plane
+        factors = self._factors[correlation]
+        if self._weights is not None:
+            weight = float(self._weights[tuple(plane)])
+            factors = [factor * weight for factor in factors]
         return _Correlation(
             self._image[tuple(time_and_frequency)],
-            self._factors[correlation],
+            factors,
             normalization,
             self._dtype,
         )

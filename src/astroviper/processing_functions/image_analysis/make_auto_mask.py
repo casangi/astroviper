@@ -268,7 +268,7 @@ def _location_and_noise(
     return location, MAD_TO_SIGMA * deviation
 
 
-def _peak_of_the_sidelobes(smallest, largest, params, stokes):
+def peak_of_the_sidelobes(smallest, largest, params, stokes):
     """The peak from which the sidelobe level of a plane follows, for its ``smallest`` and
     its ``largest`` value where it can be cleaned.
 
@@ -536,6 +536,7 @@ def _update_plane_mask(
     stokes,
     fft_backend="scipy",
     processing_function_threads=1,
+    peak=None,
 ):
     """The mask of one plane after one residual update.
 
@@ -564,6 +565,9 @@ def _update_plane_mask(
         FFT library of the smoothing.
     processing_function_threads : int, optional
         The mask does not depend on it.
+    peak : float, optional
+        The peak whose sidelobes the mask has to leave out; ``None`` for that of the
+        plane.
 
     Returns
     -------
@@ -591,9 +595,11 @@ def _update_plane_mask(
         params["fast_noise"],
         processing_function_threads,
     )
-    extrema = plane_extrema(plane, support, processing_function_threads)
+    if peak is None:
+        extrema = plane_extrema(plane, support, processing_function_threads)
+        peak = peak_of_the_sidelobes(*extrema, params, stokes)
     mask_level, grow_level, negative_level, noise_sets_level = _plane_levels(
-        _peak_of_the_sidelobes(*extrema, params, stokes),
+        peak,
         sidelobe,
         noise,
         params,
@@ -695,6 +701,7 @@ def make_auto_mask(
     image_data_group_out_modified=None,
     fft_backend="scipy",
     *,
+    peak=None,
     planes_without_model=None,
     input_checked: bool = False,
 ):
@@ -763,6 +770,11 @@ def make_auto_mask(
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
+    peak : numpy.ndarray, optional
+        ``(time, frequency, polarization)`` the peak residual that the sidelobe level of
+        each plane refers to, in Jy/beam. ``None`` takes the largest absolute value of the
+        plane inside ``primary_beam_limit``. The Taylor terms of a continuum image need one
+        value for all: a source that is strong in one term has sidelobes in the others.
     planes_without_model : numpy.ndarray, optional
         ``(time, frequency, polarization)`` bool, planes that wait with an empty model
         until a brighter polarization plane is cleaned further. The response of the
@@ -874,6 +886,7 @@ def make_auto_mask(
                 stokes[index[2]],
                 fft_backend,
                 n_threads,
+                None if peak is None else float(peak[index]),
             )
             planes_stopped[index] = stop and not planes_without_model[index]
 

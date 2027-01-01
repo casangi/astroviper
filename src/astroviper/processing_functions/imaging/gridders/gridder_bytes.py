@@ -14,7 +14,7 @@ _FIXED_BYTES = 5_000_000
 # columns of an FFT, its scratch memory in a kernel.
 _THREAD_BYTES = 4_000_000
 # The C library keeps up to this many bytes of arrays that are freed, for the next ones.
-_KEPT_BYTES = 64_000_000
+KEPT_BYTES = 64_000_000
 # With a GPU: of a piece of an array on its way to or from the device (_kernels/gpu/_layers.py),
 # and of a sample while the samples are sorted by their layers.
 _PIECE_BYTES = 2**25
@@ -143,7 +143,7 @@ def gridder_bytes(
             to_stokes,
             on_device,
         )
-        kept = min(_KEPT_BYTES, preparation)
+        kept = min(KEPT_BYTES, preparation)
         numbers.append(
             [int(fixed + held + max(preparation, kept + loop)) for loop in of_loops]
         )

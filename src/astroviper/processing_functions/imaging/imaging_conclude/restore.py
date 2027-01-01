@@ -847,6 +847,77 @@ def _correcting_transforms(beam, restoring_beam, pixel_size, plane_coordinate=No
     return transforms
 
 
+def peaks_at_restoring_beam(
+    point_spread_functions,
+    beam,
+    restoring_beam,
+    pixel_size,
+    processing_function_threads=1,
+    fft_backend="scipy",
+):
+    """The peak of a source and the variance of the noise in a residual at a ``restoring_beam``.
+
+    A source in a residual has the shape of the point spread function ``B``. The way to the
+    beam, the convolution with the correcting Gaussian ``K`` times the ratio of the beam
+    areas, gives it the peak ``B (*) K`` at the centre of ``B``. With natural weights ``B`` is
+    also the correlation of the noise, whose variance becomes ``B (*) K (*) K`` there.
+
+    Parameters
+    ----------
+    point_spread_functions : xarray.DataArray, (n_function, l, m)
+        With their centre at the pixel ``(n_l // 2, n_m // 2)``. Only the part about it that
+        ``K`` reaches is read.
+    beam : array_like, [3]
+        The PSF beam ``[major, minor, pa]`` in radians that is taken to the target.
+    restoring_beam : array_like, [3]
+        Target ``[major, minor, pa]`` in radians.
+    pixel_size : float
+        Absolute image-cell size in radians.
+    processing_function_threads : int, optional
+        Threads handed to the library of ``fft_backend``.
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
+        FFT library, see :func:`restore_image_arrays`.
+
+    Returns
+    -------
+    numpy.ndarray, [2, n_function], or None
+        ``B (*) K`` and ``B (*) K (*) K`` at the centre of each function, float64. ``None``
+        where :func:`_correcting_transforms` keeps the residual as it is.
+    """
+    transforms = _correcting_transforms(
+        np.asarray(beam, dtype=np.float64)[None, None], restoring_beam, pixel_size
+    )
+    if not transforms:
+        return None
+    covariance_pixels, area_ratio = transforms[0, 0]
+    # Five widths of K (*) K, and some pixels for a narrow K: its transform is cut at the edge
+    # of the uv plane, which gives it a wide foot. The peaks are right to 1e-4.
+    reach = 16 + int(5.0 * np.sqrt(2.0 * np.trace(covariance_pixels)))
+    first, centre = {}, []
+    for dim in ("l", "m"):
+        middle = point_spread_functions.sizes[dim] // 2
+        first[dim] = max(middle - reach, 0)
+        centre.append(middle - first[dim])
+    window = {dim: slice(pixel, pixel + 2 * reach) for dim, pixel in first.items()}
+    parts = point_spread_functions.isel(window).transpose(..., "l", "m").values
+    parts = parts.astype(np.float64)
+    peaks = np.empty((2, len(parts)), dtype=np.float64)
+    plane = np.empty_like(parts[0])
+    for n_times in (1, 2):
+        for index, part in enumerate(parts):
+            plane.fill(0)
+            _add_residual_to_beam(
+                plane,
+                part,
+                n_times * covariance_pixels,
+                area_ratio**n_times,
+                processing_function_threads,
+                fft_backend,
+            )
+            peaks[n_times - 1, index] = plane[tuple(centre)]
+    return peaks
+
+
 def _growth_factors(beam, restoring_beam, planes):
     """``(time, plane)`` with the uniform growth of the target that would
     contain the plane's PSF beam, ``sqrt(max eig(S_T^-1 S_p))``."""
@@ -1827,9 +1898,11 @@ def resolve_restoration_continuum_mode(img_xds, residual_da, continuum_mode):
     }
 
     allowed_modes = tuple(
-        imager.continuum_mode
-        for imager in IMAGERS.values()
-        if imager.imaging_kind == "continuum"
+        dict.fromkeys(
+            imager.continuum_mode
+            for imager in IMAGERS.values()
+            if imager.imaging_kind == "continuum"
+        )
     )
     for source, mode in metadata_modes.items():
         if mode not in allowed_modes:
@@ -2027,13 +2100,17 @@ def check_continuum_restore_configuration(config, img_xds):
         :func:`restore_continuum_image`, or of an imager's
         ``imaging_conclude`` with the imager's ``continuum_mode``. A
         ``continuum_mode`` of ``None`` is not checked: the restore reads it
-        from the image.
+        from the image. The name of the ``imager`` gives the field layout;
+        without it the image has one field.
     img_xds : xarray.Dataset
         The image to restore; a ``restoring_beam`` must fit its grid.
     """
     from astroviper.processing_functions.imaging.config_check import (
         CONTINUUM_SINGLE_FIELD,
         check_driver_workflow,
+    )
+    from astroviper.processing_functions.imaging.config_check.common import (
+        continuum_imaging_mode,
     )
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
         check_deconvolver,
@@ -2042,11 +2119,14 @@ def check_continuum_restore_configuration(config, img_xds):
     deconvolver = config["deconvolver"]
     restoring_beam = config["restoring_beam"]
 
-    check_deconvolver(deconvolver, mode=CONTINUUM_SINGLE_FIELD)
+    mode = CONTINUUM_SINGLE_FIELD
+    if config.get("imager") is not None:
+        mode = continuum_imaging_mode(config["imager"])
+    check_deconvolver(deconvolver, mode=mode)
     config = {**config, "restore": True}
     if config["continuum_mode"] is None:
         del config["continuum_mode"]
-    check_driver_workflow(config, mode=CONTINUUM_SINGLE_FIELD)
+    check_driver_workflow(config, mode=mode)
     if restoring_beam is not None:
         from astroviper.processing_functions.imaging.config_check.predicates import (
             check_restoring_beam_within_image,
@@ -2241,6 +2321,49 @@ def prepare_continuum_restoration(
     }
 
 
+def _spectral_products_of_ratios(
+    restoration_residual_da,
+    apparent_da,
+    corrected_da,
+    corrected_spectral_residual,
+    correction_primary_beam,
+):
+    """The spectral index and what belongs to it, from the ratios of the restored terms of
+    :func:`write_continuum_restoration`."""
+    spectral_restored_da = apparent_da
+    spectral_residual_da = restoration_residual_da
+    if corrected_da is not None:
+        # The corrected Taylor stack is the best estimate of the intrinsic sky.
+        spectral_restored_da = corrected_da
+        spectral_residual_da = corrected_spectral_residual
+
+    flat_noise_residual_zero_da = restoration_residual_da.isel(taylor_term=0, drop=True)
+    flat_noise_restored_zero_da = None
+    if spectral_restored_da is not None:
+        if apparent_da is not None:
+            flat_noise_restored_zero_da = apparent_da.isel(taylor_term=0, drop=True)
+        elif corrected_da is not None:
+            correction_beam_zero = correction_primary_beam.isel(
+                taylor_term=0, drop=True
+            )
+            # Corrected-only output deliberately avoids constructing another
+            # full restored Taylor stack; only its tt0 flat-noise proxy is
+            # needed for the spectral-product validity mask.
+            flat_noise_restored_zero_da = (
+                corrected_da.isel(taylor_term=0, drop=True) * correction_beam_zero
+            )
+    return (
+        _restored_spectral_products(
+            spectral_restored_da,
+            spectral_residual_da,
+            flat_noise_restored_zero_da=flat_noise_restored_zero_da,
+            flat_noise_residual_zero_da=flat_noise_residual_zero_da,
+        )
+        if spectral_restored_da is not None
+        else {}
+    )
+
+
 def write_continuum_restoration(
     img_xds,
     prepared,
@@ -2252,6 +2375,7 @@ def write_continuum_restoration(
     image_data_group_out_restore_name,
     restoration_output,
     restoring_beam,
+    spectral_products=None,
 ):
     """Write the products of a continuum restore into the image, in place.
 
@@ -2279,6 +2403,9 @@ def write_continuum_restoration(
         The restored images.
     restoring_beam : sequence of float or None
         The target beam, or ``None``.
+    spectral_products : dict of str to xarray.DataArray, optional
+        ``ALPHA``, ``ALPHA_ERROR`` and ``BETA`` of an imager that makes them itself.
+        ``None`` (default): they are made here from the ratios of the restored terms.
 
     Returns
     -------
@@ -2354,38 +2481,14 @@ def write_continuum_restoration(
         if restoration_output == "both":
             continuum_restored_group["sky_flat_sky"] = corrected_name
 
-    spectral_restored_da = apparent_da
-    spectral_residual_da = restoration_residual_da
-    if corrected_da is not None:
-        # The corrected Taylor stack is the best estimate of the intrinsic sky.
-        spectral_restored_da = corrected_da
-        spectral_residual_da = corrected_spectral_residual
-
-    flat_noise_residual_zero_da = restoration_residual_da.isel(taylor_term=0, drop=True)
-    flat_noise_restored_zero_da = None
-    if spectral_restored_da is not None:
-        if apparent_da is not None:
-            flat_noise_restored_zero_da = apparent_da.isel(taylor_term=0, drop=True)
-        elif corrected_da is not None:
-            correction_beam_zero = correction_primary_beam.isel(
-                taylor_term=0, drop=True
-            )
-            # Corrected-only output deliberately avoids constructing another
-            # full restored Taylor stack; only its tt0 flat-noise proxy is
-            # needed for the spectral-product validity mask.
-            flat_noise_restored_zero_da = (
-                corrected_da.isel(taylor_term=0, drop=True) * correction_beam_zero
-            )
-    spectral_products = (
-        _restored_spectral_products(
-            spectral_restored_da,
-            spectral_residual_da,
-            flat_noise_restored_zero_da=flat_noise_restored_zero_da,
-            flat_noise_residual_zero_da=flat_noise_residual_zero_da,
+    if spectral_products is None:
+        spectral_products = _spectral_products_of_ratios(
+            restoration_residual_da,
+            apparent_da,
+            corrected_da,
+            corrected_spectral_residual,
+            correction_primary_beam,
         )
-        if spectral_restored_da is not None
-        else {}
-    )
     for product_name, product in spectral_products.items():
         img_xds[product_name] = product
     if "ALPHA" in spectral_products:
@@ -2502,6 +2605,19 @@ def restore_continuum_single_field(
         restoration_output,
         restoring_beam,
     )
+
+
+def _refuse_image_with_beam_models(img_xds):
+    """Raise for a stored image that :func:`restore_continuum_image` would divide by wrong
+    terms: its attribute ``imager`` names an imager with beam models."""
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    imager = img_xds.attrs.get("imager")
+    if imager in IMAGERS and IMAGERS[imager].uses_beam_models:
+        raise ValueError(
+            f"img_xds is an image of the imager {imager!r}, with beam_models: it cannot be "
+            "restored again. Give restoring_beam to the application that makes the image."
+        )
 
 
 @shares_param_docs
@@ -2646,6 +2762,12 @@ def restore_continuum_image(
     timing_df : pandas.DataFrame
         Timing information returned by the shared restoration core.
 
+    Raises
+    ------
+    ValueError
+        For an image that was made with ``beam_models``, whose terms are not divided by one
+        primary beam here, and for a configuration that does not fit the image.
+
     Notes
     -----
     Primary-beam correction is not a post-restoration division: the apparent
@@ -2669,6 +2791,7 @@ def restore_continuum_image(
 
     if not input_checked:
         check_continuum_restore_configuration(locals(), img_xds)
+    _refuse_image_with_beam_models(img_xds)
 
     from astroviper.processing_functions.imaging.config_check import (
         CONTINUUM_SINGLE_FIELD,

@@ -16,6 +16,7 @@ def make_undeconvolved_image_single_field(
     gridder="anti_alias",
     *,
     to_stokes=False,
+    stokes_weights=None,
     fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
@@ -55,9 +56,9 @@ def make_undeconvolved_image_single_field(
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
         Times must be finite and nonempty; validation preserves the supplied values.
         ``direction_reference``, the frame of ``phase_direction`` and of the image, is
-        ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
-        with ``beam_models`` takes that of the phase centre of the data by default, and
-        its node task needs it.
+        ``"fk5"`` (default) or ``"icrs"``. With ``beam_models`` the applications
+        ``image_cube_single_field`` and ``image_continuum_single_field`` take that of the
+        phase centre of the data by default, and their node tasks need it.
         Distributed single-field imagers require exactly one image time plane and
         an explicit ``fft_padding``. Designed kernels, including the default,
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
@@ -103,6 +104,10 @@ def make_undeconvolved_image_single_field(
         weights. Only for a gridder with layers in w, all four correlations, and
         Measurement Sets with the same ones. The labels of ``img_xds`` do not change, and
         ``uv_to_image`` of the gridder must not follow. Default: ``False``.
+    stokes_weights : numpy.ndarray, optional
+        Multipliers of the correlations for ``to_stokes``, after division by the
+        gridder normalization, shape ``(time, frequency, polarization)``. For sums
+        of Taylor terms each multiplier is the sum of imaging weights.
     fft_backend : str, optional
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
@@ -185,6 +190,7 @@ def make_undeconvolved_image_single_field(
             gridder=gridder,
             uv_sampling=False,
             to_stokes=to_stokes,
+            stokes_weights=stokes_weights,
             fft_backend=fft_backend,
             kernels=kernels,
         )
@@ -253,16 +259,20 @@ def make_undeconvolved_image_continuum_single_field(
         datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
         Times must be finite and nonempty; validation preserves the supplied values.
         ``direction_reference``, the frame of ``phase_direction`` and of the image, is
-        ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
-        with ``beam_models`` takes that of the phase centre of the data by default, and
-        its node task needs it.
+        ``"fk5"`` (default) or ``"icrs"``. With ``beam_models`` the applications
+        ``image_cube_single_field`` and ``image_continuum_single_field`` take that of the
+        phase centre of the data by default, and their node tasks need it.
         Distributed single-field imagers require exactly one image time plane and
         an explicit ``fft_padding``. Designed kernels, including the default,
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
         Continuum imaging also requires
         ``n_taylor_terms`` (CASA ``nterms``) and ``reference_frequency`` in Hz.
         ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
+        sets the spectral frame (default ``"lsrk"``). ``taylor_variable`` is the
+        variable ``x`` of the Taylor terms: ``"frequency"`` (default), ``nu /
+        reference_frequency - 1``, or, only for the imager with beam models of the
+        antennas, ``"log_frequency"``, ``ln(nu / reference_frequency)``. That imager
+        refuses the keys that follow, of a round beam. ``primary_beam_model``
         selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and

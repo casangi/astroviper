@@ -127,6 +127,7 @@ __all__ = [
     "fft_lm_to_uv",
     "ifft_uv_to_lm",
     "subtract_convolution",
+    "subtract_weighted_convolutions",
 ]
 
 #: The paths of a call (see the module docstring).
@@ -203,10 +204,16 @@ def subtract_convolution(*args, **kwargs):
     _call("subtract_convolution", None, None, args, kwargs)
 
 
+def subtract_weighted_convolutions(*args, **kwargs):
+    """Subtract weighted convolutions with the same cropping and FFT precision as the reference."""
+    _call("subtract_weighted_convolutions", None, None, args, kwargs)
+
+
 _ENTRIES = {
     "ifft_uv_to_lm": ifft_uv_to_lm,
     "fft_lm_to_uv": fft_lm_to_uv,
     "subtract_convolution": subtract_convolution,
+    "subtract_weighted_convolutions": subtract_weighted_convolutions,
 }
 
 
@@ -216,7 +223,8 @@ def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None):
     Parameters
     ----------
     entry : str
-        ``"ifft_uv_to_lm"``, ``"fft_lm_to_uv"`` or ``"subtract_convolution"``.
+        ``"ifft_uv_to_lm"``, ``"fft_lm_to_uv"``, ``"subtract_convolution"`` or
+        ``"subtract_weighted_convolutions"``.
     gpu_min_size : int or None
         The calls whose planes have fewer pixels (those of a convolution with
         its zeros) run on the CPU (the reference); 0 runs on the GPU every call
@@ -282,6 +290,10 @@ def _call(entry, floor, limit, args, kwargs):
     """A call of ``entry`` with the floor (None: ``DEFAULT_MIN_SIZE``) and the
     device memory limit of :func:`bind`."""
     floor = DEFAULT_MIN_SIZE if floor is None else floor
+    if entry == "subtract_weighted_convolutions":
+        return _layers.run(
+            _WeightedConvolutions, "fft", entry, floor, limit, args, kwargs
+        )
     if entry == "subtract_convolution":
         return _layers.run(_Convolution, "fft", entry, floor, limit, args, kwargs)
     reference = impl("fft", entry, "ref")
@@ -633,6 +645,79 @@ class _Convolution:
             uv *= psf_uv
             plan.fft(uv, uv, _INVERSE)
             response[...] = uv.real[self.part]
+            self.writes = True
+            adder.add(response, image[self.here])
+        stats["device_s"] = time.perf_counter() - start
+
+
+class _WeightedConvolutions(_Convolution):
+    """One transform per input and per output, summing the products on the device."""
+
+    def __init__(
+        self,
+        images,
+        planes,
+        psfs,
+        weights,
+        first,
+        processing_function_threads,
+        fft_backend,
+    ):
+        super().__init__(
+            images, planes, psfs[0], first, processing_function_threads, fft_backend
+        )
+        from astroviper.processing_functions.imaging.normalization.fourier_transform import (
+            transform_shape_for_part,
+        )
+
+        self.psfs = psfs
+        self.weights = weights
+        if self.size:
+            self.n_uv = transform_shape_for_part(
+                planes[0].shape, psfs.shape[1:], self.part
+            )
+            self.size = math.prod(self.n_uv)
+
+    def run(self, device, limit, stats):
+        cp, start, dtype = device.cp, time.perf_counter(), _COMPLEX[self.kind]
+        size = math.prod(self.n_uv)
+        # Input spectra, output sums, the current PSF and two products.
+        needed = (len(self.planes) + len(self.images) + 3) * [size * dtype.itemsize]
+        needed += [device.fft_work_size(*self.n_uv, dtype)]
+        needed += [
+            n * 8
+            for n in (self.psf.size, self.planes[0].size, math.prod(self.shape_of_part))
+        ]
+        _layers.check_fit("fft", device, limit, sum(map(_runtime.pool_bytes, needed)))
+        psf_uv = cp.empty(self.n_uv, dtype)
+        plan = device.fft_plan(psf_uv)
+
+        def transform(plane, uv):
+            uv.fill(0)
+            uv.real[tuple(map(slice, plane.shape))] = _layers.upload(cp, plane)
+            plan.fft(uv, uv, _FORWARD)
+
+        spectra = [cp.empty_like(psf_uv) for _ in self.planes]
+        for plane, spectrum in zip(self.planes, spectra, strict=True):
+            transform(plane, spectrum)
+        sums = [cp.zeros_like(psf_uv) for _ in self.images]
+        for k, psf in enumerate(self.psfs):
+            transform(psf, psf_uv)
+            psf_uv *= -1.0 / size
+            for j, spectrum in enumerate(spectra):
+                used = np.flatnonzero(self.weights[:, j, k])
+                if not used.size:
+                    continue
+                product = spectrum * psf_uv
+                for i in used:
+                    sums[i] += product * float(self.weights[i, j, k])
+                del product
+
+        response = cp.empty(self.shape_of_part, self.kind)
+        adder = _layers.Adder(cp, response.shape, response.dtype, self.threads)
+        for image, total in zip(self.images, sums, strict=True):
+            plan.fft(total, total, _INVERSE)
+            response[...] = total.real[self.part]
             self.writes = True
             adder.add(response, image[self.here])
         stats["device_s"] = time.perf_counter() - start

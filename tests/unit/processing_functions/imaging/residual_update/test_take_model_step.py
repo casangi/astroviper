@@ -188,6 +188,120 @@ def test_the_best_part_of_a_change_stays(is_first_update, block_pixels, monkeypa
     check_the_squares(is_first_update, model, part.reshape(6), slopes.reshape(2, 6))
 
 
+@pytest.mark.parametrize("is_first_update", [False, True])
+def test_the_best_part_of_a_change_of_taylor_terms_stays(is_first_update, monkeypatch):
+    """The same numbers as two orthonormal Taylor terms of 5 x 2 pixels in six polarizations.
+    The sky model has other terms than the residual, and it is a list of pixels. The residual
+    of before is read two rows at a time."""
+    monkeypatch.setattr(take_model_step, "_PIXELS_AT_ONCE", 5)
+    response, sky, old, new, expected_part = planes_with_changes(is_first_update)
+    # The Taylor terms of each pixel from its orthonormal ones, and back without rounding.
+    to_sky = np.array([[0.0, 4.0], [0.5, 0.0]])
+    dims = ("time", "taylor_term", "polarization", "l", "m")
+
+    def image(values):
+        return values.reshape(6, 2, 5, 2).swapaxes(0, 1)[None].copy()
+
+    def pixels(values):
+        """``[pixel, taylor_term, polarization]`` of the ten pixels."""
+        return values.reshape(6, 2, 10).transpose(2, 1, 0)
+
+    l_index, m_index = np.divmod(np.arange(10), 2)
+    of_list = ("pixel", "taylor_term", "polarization")
+    sky_xds = xr.Dataset(
+        {
+            "SKY": (of_list, np.einsum("qt,pqu->ptu", to_sky, pixels(new))),
+            "PREVIOUS_SKY": (of_list, np.einsum("qt,pqu->ptu", to_sky, pixels(old))),
+            "ORTHONORMAL_STEP": (of_list, pixels(new - old)),
+            "L_INDEX": ("pixel", l_index),
+            "M_INDEX": ("pixel", m_index),
+        }
+    )
+    has_flux = np.any((pixels(old) != 0) | (pixels(new) != 0), axis=(1, 2))
+    sky_xds = sky_xds.isel(pixel=has_flux)
+    given = sky_xds.copy(deep=True)
+    new_residual = (sky - new) @ response
+    new_residual[5] = np.nan
+    img_xds = xr.Dataset({"SKY_RESIDUAL_ORTHONORMAL": (dims, image(new_residual))})
+    group = {"sky": "SKY_RESIDUAL_ORTHONORMAL"}
+    img_xds.attrs["data_groups"] = {"residual": group}
+    old_residual, read = image((sky - old) @ response), []
+
+    def read_rows(rows):
+        read.append((rows.start, rows.stop))
+        return old_residual[..., rows, :]
+
+    has_changed = take_model_step.find_changed_taylor_planes(sky_xds)
+    assert has_changed.tolist() == [[[True, True, False, True, True, True]]]
+    judged_xds, part, slopes = take_model_step.take_taylor_model_step(
+        img_xds, sky_xds, read_rows, processing_function_threads=2
+    )
+
+    assert read == 2 * [(0, 2), (2, 4), (4, 5)]
+    xr.testing.assert_identical(sky_xds, given)
+    np.testing.assert_allclose(part, np.reshape(expected_part, (1, 1, 6)), rtol=1e-12)
+    assert set(judged_xds.data_vars) == {"SKY", "L_INDEX", "M_INDEX"}
+    assert (judged_xds.SKY != 0).any(("taylor_term", "polarization")).all()
+    # Back to the numbers of the planes. A pixel that is not in the list has no flux.
+    model = np.zeros((10, 2, 6))
+    where = 2 * judged_xds.L_INDEX.values + judged_xds.M_INDEX.values
+    model[where] = np.einsum("qt,pqu->ptu", np.linalg.inv(to_sky), judged_xds.SKY)
+    model = model.transpose(2, 1, 0).reshape(6, 20)
+    residual = img_xds.SKY_RESIDUAL_ORTHONORMAL.values[0].swapaxes(0, 1)
+    check_the_parts(is_first_update, model, residual.reshape(6, 20))
+    check_the_squares(is_first_update, model, part[0, 0], slopes[:, 0, 0])
+
+
+def image_with_a_change():
+    """An image of 6 x 3 pixels with a change in one of two components, which goes down the
+    slope before the change and after it."""
+    rng = np.random.default_rng(2)
+    residual = rng.normal(size=(1, 2, 4, 6, 3)).astype(np.float32)
+    dims = ("time", "taylor_term", "polarization", "l", "m")
+    img_xds = xr.Dataset({"SKY_RESIDUAL_ORTHONORMAL": (dims, residual.copy())})
+    group = {"sky": "SKY_RESIDUAL_ORTHONORMAL"}
+    img_xds.attrs["data_groups"] = {"residual": group}
+    step = np.zeros((2, 2, 4))
+    step[1] = residual[0, :, :, 5, 1]
+    of_list = ("pixel", "taylor_term", "polarization")
+    sky_xds = xr.Dataset(
+        {
+            "SKY": (of_list, 1.0 + step),
+            "PREVIOUS_SKY": (of_list, np.ones_like(step)),
+            "ORTHONORMAL_STEP": (of_list, step),
+            "L_INDEX": ("pixel", np.array([0, 5])),
+            "M_INDEX": ("pixel", np.array([2, 1])),
+        }
+    )
+    return img_xds, sky_xds, 1.5 * residual
+
+
+def test_a_whole_change_of_taylor_terms_keeps_every_bit():
+    img_xds, sky_xds, old_residual = image_with_a_change()
+    given = img_xds.copy(deep=True)
+    judged_xds, part, _ = take_model_step.take_taylor_model_step(
+        img_xds, sky_xds, lambda rows: old_residual[..., rows, :]
+    )
+    assert (part == 1.0).all()
+    xr.testing.assert_identical(img_xds, given)
+    expected = sky_xds.drop_vars(["ORTHONORMAL_STEP", "PREVIOUS_SKY"])
+    xr.testing.assert_identical(judged_xds, expected)
+
+
+def test_a_residual_of_other_rows_is_refused(monkeypatch):
+    """The whole image in the place of its first two rows, for a change that is too long."""
+    monkeypatch.setattr(take_model_step, "_PIXELS_AT_ONCE", 6)
+    img_xds, sky_xds, old_residual = image_with_a_change()
+    img_xds["SKY_RESIDUAL_ORTHONORMAL"] *= -1.0
+    given = img_xds.copy(deep=True), sky_xds.copy(deep=True)
+    with pytest.raises(
+        ValueError, match=r"slice\(0, 2, None\).*\(1, 2, 4, 2, 3\), got"
+    ):
+        take_model_step.take_taylor_model_step(img_xds, sky_xds, lambda _: old_residual)
+    xr.testing.assert_identical(img_xds, given[0])
+    xr.testing.assert_identical(sky_xds, given[1])
+
+
 def _with_residual_updates(measurement_set, **options):
     """An image before its first cycle, the products of the setup, and a function that makes
     the residual image and returns a copy of its planes."""

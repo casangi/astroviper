@@ -42,7 +42,8 @@ The deconvolvers have the largest arrays of an imaging run. Keep them small:
 
 - The masks of the scales are bits, one byte for each pixel for all scales.
 - A search needs only the box around the mask. Its arrays have the size of this
-  box, also for the scales of MT-MFS.
+  box, and those of MT-MFS have only the pixels at which a component of their scale
+  may be found.
 - Planes with one PSF share the spectra of this PSF (`PsfSpectra` in
   `aspclean/include/asp_storage.hpp`).
 - Each plane that `asp` cleans has work arrays of its own. `n_planes_at_once`
@@ -117,4 +118,22 @@ The deconvolvers have the largest arrays of an imaging run. Keep them small:
 - The spatial planes of the residual, the PSF and the model must be contiguous.
   The stride between Taylor terms can be larger than one plane, so that one
   polarization can be a view of the image.
+- `clean_plane` cleans the Taylor terms of one Stokes plane, as `deconvolve` does for
+  each plane of the image. The imagers with beam models call it, for one region of the image
+  after the other. `window_size` gives the pixels that a region needs around its mask. The
+  components are then subtracted from the whole image, so the clean of a window leaves its
+  residual as it was (`update_residual=False`).
+- Most of the work of a clean with few components is what it makes of the PSF and of the
+  scales: their spectra, and the PSF convolved with each pair of scales. `prepare_psf` makes
+  this once for the planes that share a region. A turn of one plane among several regions
+  passes the PSF array to the kernel so it can limit the responses to that plane's mask.
+  The kernel cleans one plane at a time with all threads. Its transforms are independent
+  of the thread count (`mtmfs/include/mt_spectra.hpp`). The FFTs that subtract the
+  response from the whole image may round differently with different thread counts.
+- The convolutions with the components are linear, as those of Asp. The convolutions with
+  the scales are periodic: `window_size` leaves room for them.
+- `clean_plane` with `all_terms` stops at the size of the residual of all terms,
+  `sqrt(R^T H^-1 R)`. This is the root of the score that also selects a component.
+  Without it, Taylor term 0 decides: an emission with a spectrum through zero then
+  stays in the residual.
 - `prepare_restoration` gives the residual that the restore adds to the model.

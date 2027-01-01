@@ -63,6 +63,7 @@ from astroviper.processing_functions.imaging.utils.timing import (
 )
 from astroviper.processing_functions.imaging.utils.visibility import (
     drop_auto_correlations,
+    leave_out_unusable_samples,
 )
 
 __all__ = [
@@ -115,4 +116,5 @@ __all__ = [
     "next_fft_friendly_size",
     "padded_grid_size",
     "drop_auto_correlations",
+    "leave_out_unusable_samples",
 ]

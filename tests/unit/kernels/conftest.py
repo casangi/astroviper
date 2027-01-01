@@ -99,7 +99,12 @@ SHIMS = {
 SELF_HOOKED = {
     "fft": (
         f"{_IMAGING}.normalization.fourier_transform",
-        ("ifft_uv_to_lm", "fft_lm_to_uv", "subtract_convolution"),
+        (
+            "ifft_uv_to_lm",
+            "fft_lm_to_uv",
+            "subtract_convolution",
+            "subtract_weighted_convolutions",
+        ),
         (f"{_IMAGING}.feather",),
     ),
     "aw_image": (

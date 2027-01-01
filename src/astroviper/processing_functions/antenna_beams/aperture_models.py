@@ -247,8 +247,9 @@ def pack_aperture_model(
         ``axis_ratio[n_elevation, n_frequency]`` (radius along elevation divided
         by that along azimuth), ``elevation[n_elevation]`` (rad; one row for a
         model without elevations), ``frequency_range`` (Hz, of the model),
-        ``max_rad_1GHz`` (rad) and ``polarization_basis`` (``("R", "L")`` or
-        ``("X", "Y")``).
+        ``diameters`` (m, the smallest and the largest over all frequencies,
+        elevations and directions of the model), ``max_rad_1GHz`` (rad) and
+        ``polarization_basis`` (``("R", "L")`` or ``("X", "Y")``).
 
     Raises
     ------
@@ -348,10 +349,63 @@ def pack_aperture_model(
         "axis_ratio": _interpolate(axis_ratio, *at_channels),
         "elevation": elevation,
         "frequency_range": (float(grid[0]), float(grid[-1])),
+        "diameters": ellipse_diameters(radius, axis_ratio),
         "max_rad_1GHz": float(
             max_radius["data"] if isinstance(max_radius, dict) else max_radius
         ),
         "polarization_basis": polarization_basis(labels),
+    }
+
+
+def ellipse_diameters(
+    radius: np.ndarray, axis_ratio: np.ndarray
+) -> tuple[float, float]:
+    """The smallest and the largest diameter of the apertures of a packed model.
+
+    Parameters
+    ----------
+    radius : np.ndarray, m
+        Along azimuth.
+    axis_ratio : np.ndarray
+        Radius along elevation divided by that along azimuth.
+
+    Returns
+    -------
+    tuple of float, m
+    """
+    return (
+        2.0 * float(np.min(radius * np.minimum(axis_ratio, 1.0))),
+        2.0 * float(np.max(radius * np.maximum(axis_ratio, 1.0))),
+    )
+
+
+def aperture_model_at_frequencies(packed_model: dict, frequency: np.ndarray) -> dict:
+    """A packed aperture model at other frequencies than those of its channels.
+
+    Parameters
+    ----------
+    packed_model : dict
+        From :func:`pack_aperture_model`.
+    frequency : np.ndarray, [n_frequency], Hz
+
+    Returns
+    -------
+    dict
+        As from :func:`pack_aperture_model` for these frequencies, with linear
+        interpolation between the channels of ``packed_model``. The two are equal if no
+        frequency of the model itself lies between the two channels around a frequency.
+        Outside of the channels it has the values at the end.
+    """
+    frequency = np.atleast_1d(np.asarray(frequency, dtype=np.float64))
+    order = np.argsort(packed_model["frequency"])
+    rows = interpolation_rows(packed_model["frequency"][order], frequency)
+    return {
+        **packed_model,
+        "frequency": frequency,
+        **{
+            name: _interpolate(packed_model[name][:, order], *rows, 1)
+            for name in ("coefficients", "radius", "axis_ratio")
+        },
     }
 
 

@@ -103,6 +103,11 @@ def model_update_native_mtmfs(
     timing : pandas.DataFrame
         One row: ``T_mtmfs`` and ``T_model_update_cycle``, both the elapsed
         seconds.
+
+    Raises
+    ------
+    ValueError
+        If ``deconvolve_params`` has a ``refinement_threshold_per_cycle``.
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
@@ -114,6 +119,11 @@ def model_update_native_mtmfs(
             {"deconvolver": "mtmfs", "deconvolve_params": deconvolve_params},
             mode=CONTINUUM_SINGLE_FIELD,
         )
+    if deconvolve_params.get("refinement_threshold_per_cycle") is not None:
+        raise ValueError(
+            "refinement_threshold_per_cycle: this model update of all Taylor terms has "
+            "one level. Only the imager with beam_models has a second one."
+        )
 
     import time
 
@@ -123,10 +133,6 @@ def model_update_native_mtmfs(
     from astroviper.processing_functions.image_analysis import (
         image_statistics as imgstats,
     )
-    from astroviper.processing_functions.imaging.model_update.deconvolve import (
-        divergence_factors,
-    )
-    from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
     from astroviper.processing_functions.imaging.utils import (
         ITERATION_HISTORY_FIELDS,
         StopCode,
@@ -156,6 +162,11 @@ def model_update_native_mtmfs(
         residual_da = residual_da.copy(data=residual)
         img_xds[residual_name] = residual_da.transpose(*stored_residual_dims)
 
+    from astroviper.processing_functions.image_analysis.make_mask import (
+        primary_beam_of_noise,
+    )
+
+    beam = primary_beam_of_noise(img_xds, image_data_group_in_name)
     reference_plane = residual_da.isel(taylor_term=0, drop=True)
     support = continuum_clean_support(
         img_xds, image_data_group_in_name, deconvolve_params
@@ -189,29 +200,6 @@ def model_update_native_mtmfs(
     default_max_iter = min(cap, max_iter_total)
     default_threshold = deconvolve_params.get("threshold")
     default_threshold = 0.0 if default_threshold is None else default_threshold
-    # The divergence test of the model update, made by the kernel on the
-    # Taylor-zero residual: a plane is stopped as diverged when the RMS of
-    # that residual has been above (1 + gain) times the lowest RMS of the
-    # model update for max_iter_divergence consecutive iterations, or at once
-    # when its peak exceeds (1 + gain) times its peak at the start of the
-    # model update. max_iter_divergence defaults to 1 as in deconvolve(), and
-    # -1 turns the test off. The RMS limit is that of Asp, not Hogbom's
-    # (1 + gain / 10): in healthy MT-MFS model updates the Taylor-zero RMS
-    # can rise by more than gain / 10 above its lowest value (a component
-    # subtracted where that residual is not shaped like the PSF raises it),
-    # and the tighter limit stopped such updates after a few components.
-    # The peak limit is Hogbom's; it stops a runaway. gain and
-    # max_iter_divergence are checked as deconvolve() checks them: the
-    # limits need 0 < gain <= 1, so the kernel's adaptive gain (gain <= 0)
-    # is refused as on the Hogbom path.
-    gain = deconvolve_params.get("gain", 0.1)
-    max_iter_divergence = deconvolve_params.get("max_iter_divergence", 1)
-    _, limit = divergence_factors(gain)
-    divergence = {
-        "max_iter_divergence": int(max_iter_divergence),
-        "divergence_rms_factor": limit,
-        "divergence_peak_factor": limit,
-    }
 
     record_iteration_history = bool(
         deconvolve_params.get("record_iteration_history", False)
@@ -226,18 +214,12 @@ def model_update_native_mtmfs(
     start = time.time()
     for tt in range(ntime):
         for pp in range(npol):
-            # Images with their Taylor terms before the polarizations are cleaned in place.
-            # MVC and external callers may put the terms after the image axes: these stacks
-            # are copied and written back.
             residual_view, model_view = residual[tt, :, pp], model[tt, :, pp]
-            residual_work = taylor_stack(residual_view)
-            psf_work = taylor_stack(psf[tt, :, pp])
-            model_work = taylor_stack(model_view)
-            start_model_flux = float(model_work[0].sum())
-            mask_work = np.ascontiguousarray(support[tt, pp])
-            selected = support[tt, pp] & np.isfinite(residual_work[0])
-            start_peak = float(np.max(np.abs(residual_work[0][selected]), initial=0.0))
-            start_peak_nomask = float(np.max(np.abs(residual_work[0]), initial=0.0))
+            term_zero = np.ascontiguousarray(residual_view[0])
+            start_model_flux = float(np.ascontiguousarray(model_view[0]).sum())
+            selected = support[tt, pp] & np.isfinite(term_zero)
+            start_peak = float(np.max(np.abs(term_zero[selected]), initial=0.0))
+            start_peak_nomask = float(np.max(np.abs(term_zero), initial=0.0))
             threshold_per_cycle = float(
                 plane_control("threshold_per_cycle", tt, pp, default_threshold)
             )
@@ -249,26 +231,18 @@ def model_update_native_mtmfs(
                     default_max_iter,
                 )
             )
-            result = mtmfs.clean(
-                residual_work,
-                psf_work,
-                model_work,
-                mask=mask_work,
-                scales=deconvolve_params.get("scales", [0.0]),
-                small_scale_bias=deconvolve_params.get("small_scale_bias", 0.0),
-                max_iter_per_cycle_updated=max_iter,
-                gain=deconvolve_params.get("gain", 0.1),
-                threshold_per_cycle=threshold_per_cycle,
-                mask_threshold=deconvolve_params.get("mask_threshold", 0.9),
-                **divergence,
-                record_iteration_history=record_iteration_history,
-                processing_function_threads=processing_function_threads,
+            result = clean_taylor_plane(
+                residual_view,
+                psf[tt, :, pp],
+                model_view,
+                support[tt, pp],
+                max_iter,
+                threshold_per_cycle,
+                deconvolve_params,
+                processing_function_threads,
             )
-            if residual_work is not residual_view:
-                residual_view[...] = residual_work
-            if model_work is not model_view:
-                model_view[...] = model_work
-            final_selected = support[tt, pp] & np.isfinite(residual_work[0])
+            term_zero = np.ascontiguousarray(residual_view[0])
+            final_selected = support[tt, pp] & np.isfinite(term_zero)
             model_update_stop_code = int(result["stop_code"])
             fields = {
                 "max_iter": deconvolve_params.get("max_iter"),
@@ -291,16 +265,23 @@ def model_update_native_mtmfs(
                 "start_peakres": start_peak,
                 "start_peakres_nomask": start_peak_nomask,
                 "peakres": float(result["peak_residual"]),
-                "peakres_nomask": float(np.max(np.abs(residual_work[0]), initial=0.0)),
+                "peakres_nomask": float(np.max(np.abs(term_zero), initial=0.0)),
                 "masksum": int(np.count_nonzero(final_selected)),
                 "scales": result["scales"],
                 "hessian_condition_number": result["hessian_condition_number"],
                 "n_point_components": int(result["n_point_components"]),
                 "n_scale_components": int(result["n_scale_components"]),
-                **imgstats.plane_residual_statistics(residual_work[0], support[tt, pp]),
+                **imgstats.plane_residual_statistics(
+                    term_zero,
+                    support[tt, pp],
+                    primary_beam=None if beam is None else beam[tt, 0, pp],
+                    primary_beam_limit=deconvolve_params.get("primary_beam_limit", 0.0),
+                ),
                 "taylor_hessian_condition_number": result["hessian_condition_number"],
             }
-            positive, negative = imgstats.cube_flux_by_sign(model_work[0])
+            positive, negative = imgstats.cube_flux_by_sign(
+                np.ascontiguousarray(model_view[0])
+            )
             fields["model_flux_positive"] = float(positive)
             fields["model_flux_negative"] = float(negative)
             if record_iteration_history:
@@ -318,6 +299,109 @@ def model_update_native_mtmfs(
     return imaging_dict, pd.DataFrame(
         {"T_mtmfs": [elapsed], "T_model_update_cycle": [elapsed]}
     )
+
+
+def prepare_taylor_psf(
+    psf, deconvolve_params, processing_function_threads=1, earlier=None
+):
+    """What :func:`clean_taylor_plane` can take in the place of a point spread function.
+
+    It implements
+    :meth:`~astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.deconvolver_mtmfs.DeconvolverMtmfs.prepare_psf`,
+    whose docstring describes the arguments.
+
+    Returns
+    -------
+    mtmfs.PreparedPsf
+        The point spread function convolved with each pair of scales, and its Hessians: most of
+        the work and of the memory of a clean with few components.
+    """
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
+
+    return mtmfs.prepare_psf(
+        taylor_stack(psf),
+        scales=deconvolve_params.get("scales", [0.0]),
+        processing_function_threads=processing_function_threads,
+        earlier=earlier,
+    )
+
+
+def clean_taylor_plane(
+    residual,
+    psf,
+    model,
+    mask,
+    max_iter,
+    threshold,
+    deconvolve_params,
+    processing_function_threads=1,
+    *,
+    all_terms=False,
+    update_residual=True,
+):
+    """Clean the Taylor terms of one Stokes plane, or of a window of it, in place.
+
+    It implements
+    :meth:`~astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.deconvolver_mtmfs.DeconvolverMtmfs.clean_plane`,
+    whose docstring describes the arguments.
+
+    Returns
+    -------
+    dict
+        That of ``mtmfs.clean``.
+
+    Notes
+    -----
+    The kernel tests the residual for divergence. A plane stops as diverged when
+    the RMS of the residual has been above ``1 + gain`` times the lowest RMS of the
+    call for ``max_iter_divergence`` consecutive iterations (default 1, -1 turns the
+    test off), or at once when its peak exceeds ``1 + gain`` times its peak at the
+    start. The RMS limit is that of Asp, not Hogbom's ``1 + gain / 10``: in healthy
+    MT-MFS model updates the RMS of Taylor term 0 can rise by more than ``gain / 10``
+    above its lowest value (a component subtracted where that residual is not shaped
+    like the PSF raises it), and the tighter limit stopped such updates after a few
+    components. The peak limit is Hogbom's; it stops a runaway. The limits need
+    ``0 < gain <= 1``, so the kernel's adaptive gain is refused as on the Hogbom path.
+    """
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.model_update.deconvolve import (
+        divergence_factors,
+    )
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
+
+    gain = deconvolve_params.get("gain", 0.1)
+    _, limit = divergence_factors(gain)
+    # Images with their Taylor terms before the polarizations are cleaned in place.
+    # MVC and external callers may put the terms after the image axes: these stacks
+    # are copied and written back.
+    residual_work, model_work = taylor_stack(residual), taylor_stack(model)
+    result = mtmfs.clean(
+        residual_work,
+        psf if isinstance(psf, mtmfs.PreparedPsf) else taylor_stack(psf),
+        model_work,
+        mask=np.ascontiguousarray(mask),
+        scales=deconvolve_params.get("scales", [0.0]),
+        small_scale_bias=deconvolve_params.get("small_scale_bias", 0.0),
+        max_iter_per_cycle_updated=max_iter,
+        gain=gain,
+        threshold_per_cycle=threshold,
+        mask_threshold=deconvolve_params.get("mask_threshold", 0.9),
+        max_iter_divergence=int(deconvolve_params.get("max_iter_divergence", 1)),
+        divergence_rms_factor=limit,
+        divergence_peak_factor=limit,
+        record_iteration_history=bool(
+            deconvolve_params.get("record_iteration_history", False)
+        ),
+        processing_function_threads=processing_function_threads,
+        all_terms=all_terms,
+        update_residual=update_residual,
+    )
+    if residual_work is not residual:
+        residual[...] = residual_work
+    if model_work is not model:
+        model[...] = model_work
+    return result
 
 
 def mtmfs_principal_residual_for_restoration(residual_da, psf_da):

@@ -79,10 +79,40 @@ CHAIN = {
     (f"{DA}/imaging/task_memory.py", "wide_field_bytes"): _dict("config"),
     (f"{DA}/imaging/task_memory.py", "_beam_bytes"): _dict("config"),
     (f"{DA}/imaging/task_memory.py", "_region_bytes"): _dict("config"),
+    (f"{DA}/imaging/continuum_task_memory.py", "_process_bytes"): _dict("config"),
+    (
+        f"{DA}/imaging/continuum_task_memory.py",
+        "divide_continuum_work",
+    ): _dict("config"),
+    (
+        f"{DA}/imaging/continuum_task_memory.py",
+        "continuum_stage_bytes",
+    ): _dict("config"),
+    (f"{DA}/imaging/continuum_task_memory.py", "_gridding_bytes"): _dict("config"),
+    (f"{DA}/imaging/continuum_task_memory.py", "_degridding_bytes"): _dict("config"),
+    (f"{DA}/imaging/continuum_task_memory.py", "_model_update_bytes"): _dict("config"),
     (
         f"{DA}/imaging/image_continuum_single_field.py",
         "image_continuum_single_field",
     ): KEYWORD,
+    (f"{DA}/imaging/image_continuum_mosaic.py", "image_continuum_mosaic"): KEYWORD,
+    (f"{DA}/imaging/image_continuum_single_field.py", "run_continuum_imaging"): KEYWORD,
+    (
+        f"{DA}/imaging/continuum_wide_field_cycles.py",
+        "run_wide_field_imaging",
+    ): _dict("config", "params"),
+    (
+        f"{DA}/imaging/continuum_wide_field_cycles.py",
+        "_prepare_run",
+    ): _dict("config"),
+    (
+        f"{DA}/imaging/continuum_wide_field_cycles.py",
+        "run_wide_field_cycles",
+    ): _dict("params"),
+    (
+        f"{DA}/imaging/continuum_wide_field_cycles.py",
+        "_compute_graph",
+    ): _dict("map_params", "append_params"),
     (
         f"{DA}/imaging/image_continuum_single_field.py",
         "compute_continuum_graph",
@@ -151,6 +181,30 @@ CHAIN = {
         "continuum_finalize_node",
     ): _dict("input_params"),
     (
+        f"{NT}/imaging/image_continuum_wide_field.py",
+        "continuum_wide_field_setup_node",
+    ): KEYWORD,
+    (
+        f"{NT}/imaging/image_continuum_wide_field.py",
+        "residual_update_continuum_wide_field_node",
+    ): KEYWORD,
+    (
+        f"{NT}/imaging/image_continuum_wide_field.py",
+        "_load_data",
+    ): _dict("config"),
+    (
+        f"{NT}/imaging/image_continuum_wide_field.py",
+        "continuum_wide_field_setup_append_node",
+    ): _dict("input_params"),
+    (
+        f"{NT}/imaging/image_continuum_wide_field.py",
+        "taylor_region_functions_node",
+    ): KEYWORD,
+    (
+        f"{NT}/imaging/image_continuum_wide_field.py",
+        "continuum_wide_field_append_node",
+    ): _dict("input_params"),
+    (
         f"{NT}/imaging/point_spread_function_cube_single_field.py",
         "point_spread_function_cube_single_field",
     ): KEYWORD,
@@ -170,10 +224,25 @@ CHAIN = {
     ): KEYWORD,
     (
         f"{IM}/model_update/model_update_by_regions.py",
-        "model_update_by_regions.clean",
-    ): CLOSURE,
-    (f"{IM}/model_update/model_update_by_regions.py", "_clean_plane"): KEYWORD,
+        "clean_terms_by_regions",
+    ): KEYWORD,
+    (
+        f"{IM}/model_update/model_update_by_regions.py",
+        "subtract_components_by_regions",
+    ): KEYWORD,
+    (
+        f"{IM}/model_update/model_update_by_regions.py",
+        "_clean_square_of_pixels",
+    ): KEYWORD,
+    (
+        f"{IM}/model_update/model_update_by_regions.py",
+        "_clean_square_of_terms",
+    ): KEYWORD,
+    (f"{IM}/model_update/model_update_by_regions.py", "_clean_window"): KEYWORD,
+    (f"{IM}/model_update/model_update_by_regions.py", "_clean_window.run"): CLOSURE,
+    (f"{IM}/model_update/model_update_by_regions.py", "_run_on_pixels"): KEYWORD,
     (f"{IM}/model_update/subtract_response.py", "subtract_response"): KEYWORD,
+    (f"{IM}/model_update/subtract_response.py", "subtract_response_of_terms"): KEYWORD,
     (f"{IM}/normalization/normalize_image.py", "ifft_norm_img_xds"): KEYWORD,
     (f"{IM}/normalization/normalize_image.py", "fft_norm_img_xds"): KEYWORD,
     (f"{IM}/normalization/weight_matrix.py", "make_weight_sums"): KEYWORD,
@@ -220,6 +289,14 @@ CHAIN = {
         f"{IM}/residual_update_continuum_single_field.py",
         "residual_update_continuum_single_field",
     ): KEYWORD,
+    (
+        f"{IM}/residual_update_continuum_wide_field.py",
+        "continuum_wide_field_setup",
+    ): KEYWORD,
+    (
+        f"{IM}/residual_update_continuum_wide_field.py",
+        "residual_update_continuum_wide_field",
+    ): KEYWORD,
     (f"{SIM}/sky_image_visibilities.py", "sky_image_visibilities"): KEYWORD,
     (f"{SIM}/sky_image_visibilities.py", "_predict"): KEYWORD,
     (f"{SIM}/simulate_processing_set.py", "_sky_image_visibilities"): KEYWORD,
@@ -232,11 +309,30 @@ CHAIN = {
         f"{IM}/residual_update/predict_sky_model.py",
         "predict_sky_model_visibilities",
     ): KEYWORD,
+    (f"{IM}/residual_update/predict_taylor_sky.py", "predict_taylor_sky"): KEYWORD,
+    (
+        f"{IM}/model_update_continuum_wide_field.py",
+        "model_update_continuum_wide_field",
+    ): KEYWORD,
+    (f"{IM}/model_update/update_taylor_sky.py", "update_taylor_sky"): KEYWORD,
+    (f"{IM}/model_update/update_taylor_sky.py", "update_taylor_sky.clean"): CLOSURE,
+    (f"{IM}/model_update/update_taylor_sky.py", "update_taylor_sky.merge"): CLOSURE,
+    (
+        f"{IM}/model_update/clean_orthonormal_terms.py",
+        "clean_orthonormal_terms",
+    ): KEYWORD,
+    (
+        f"{IM}/model_update/clean_orthonormal_terms.py",
+        "clean_orthonormal_terms.run",
+    ): CLOSURE,
+    (f"{IM}/model_update/clean_orthonormal_terms.py", "_run"): KEYWORD,
+    (f"{IM}/model_update/clean_orthonormal_terms.py", "clean_one_plane"): KEYWORD,
     (f"{VP}/point_source_visibilities.py", "add_point_source_visibilities"): KEYWORD,
     (f"{VP}/calculate_visibilities_cpp.py", "calculate_visibilities_cpp"): KEYWORD,
     # the deconvolvers (hogbom, asp): the interfaces and their implementations
     (f"{DC}/deconvolver_base.py", "DeconvolverPixels.deconvolve"): KEYWORD,
     (f"{DC}/deconvolver_base.py", "DeconvolverTaylorTerms.deconvolve"): KEYWORD,
+    (f"{DC}/deconvolver_base.py", "DeconvolverTaylorTerms.clean_plane"): KEYWORD,
     (f"{DC}/hogbom/deconvolver_hogbom.py", "DeconvolverHogbom.deconvolve"): KEYWORD,
     (
         f"{DC}/hogbom/deconvolver_hogbom_many_threads.py",
@@ -250,6 +346,11 @@ CHAIN = {
         f"{IM}/model_update/model_update_by_regions_bytes.py",
         "model_update_by_regions_bytes",
     ): KEYWORD,
+    (
+        f"{IM}/model_update/model_update_by_regions_bytes.py",
+        "clean_terms_by_regions_bytes",
+    ): KEYWORD,
+    (f"{DC}/mtmfs/deconvolver_mtmfs.py", "DeconvolverMtmfs.clean_plane"): KEYWORD,
     # the imagers: the interfaces of the families and their implementations
     (f"{IM}/imager_cube_base.py", "ImagerCube.imaging_setup"): KEYWORD,
     (f"{IM}/imager_cube_base.py", "ImagerCube.residual_update"): KEYWORD,
@@ -295,6 +396,34 @@ CHAIN = {
     (
         f"{IM}/imager_continuum_mvc_single_field.py",
         "ImagerContinuumMvcSingleField.prepare_combine",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_wide_field.py",
+        "ImagerContinuumMvcWideField.imaging_setup",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_wide_field.py",
+        "ImagerContinuumMvcWideField.residual_update",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_wide_field.py",
+        "ImagerContinuumMvcWideField.prepare_combine",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_wide_field.py",
+        "ImagerContinuumMvcWideField.model_update",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_mosaic.py",
+        "ImagerContinuumMvcMosaic.imaging_setup",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_mosaic.py",
+        "ImagerContinuumMvcMosaic.residual_update",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_mosaic.py",
+        "ImagerContinuumMvcMosaic.model_update",
     ): KEYWORD,
     (
         f"{IM}/imager_continuum_single_field.py",
@@ -471,6 +600,10 @@ CHAIN = {
         f"{IM}/imaging_setup/make_region_point_spread_functions.py",
         "_image_of_source",
     ): KEYWORD,
+    (
+        f"{IM}/imaging_setup/taylor_region_functions.py",
+        "make_taylor_region_functions",
+    ): KEYWORD,
     (f"{IM}/residual_update/make_residual_image.py", "make_residual_image"): KEYWORD,
     (
         f"{IM}/residual_update/make_undeconvolved_image.py",
@@ -501,12 +634,26 @@ CHAIN = {
         f"{IM}/residual_update/predict_sky_model.py",
         "add_listed_point_sources",
     ): KEYWORD,
+    (f"{IM}/residual_update/predict_sky_model.py", "add_point_sources"): KEYWORD,
     (f"{IM}/residual_update/degrid_sky_model.py", "make_degridder"): KEYWORD,
     (
         f"{IM}/residual_update/degrid_sky_model.py",
         "make_degridder.direct_sum",
     ): CLOSURE,
     (f"{IM}/residual_update/degrid_sky_model.py", "make_degridder.degrid"): CLOSURE,
+    (f"{IM}/residual_update/degrid_sky_model.py", "degrid_correlations"): KEYWORD,
+    (
+        f"{IM}/residual_update/degrid_taylor_sky.py",
+        "make_taylor_degridder",
+    ): KEYWORD,
+    (
+        f"{IM}/residual_update/degrid_taylor_sky.py",
+        "make_taylor_degridder.direct_sum",
+    ): CLOSURE,
+    (
+        f"{IM}/residual_update/degrid_taylor_sky.py",
+        "make_taylor_degridder.degrid",
+    ): CLOSURE,
     (
         f"{IM}/residual_update/make_visibility_model.py",
         "make_visibility_model_continuum_single_field",
@@ -564,6 +711,7 @@ INTERFACE_METHODS = {
     (f"{GR}/gridder_base.py", "LayeredGridder.degrid_measurement_sets"),
     (f"{DC}/deconvolver_base.py", "DeconvolverPixels.deconvolve"),
     (f"{DC}/deconvolver_base.py", "DeconvolverTaylorTerms.deconvolve"),
+    (f"{DC}/deconvolver_base.py", "DeconvolverTaylorTerms.clean_plane"),
     (f"{IM}/imager_cube_base.py", "ImagerCube.imaging_setup"),
     (f"{IM}/imager_cube_base.py", "ImagerCube.residual_update"),
     (f"{IM}/imager_cube_base.py", "ImagerCube.model_update"),
@@ -627,6 +775,13 @@ DOCUMENTED_BY = {
         ":func:`image_cube_single_field`",
         (f"{NT}/imaging/image_cube_single_field.py", "image_cube_single_field"),
     ),
+    (f"{DA}/imaging/image_continuum_single_field.py", "run_continuum_imaging"): (
+        ":func:`image_continuum_single_field`",
+        (
+            f"{DA}/imaging/image_continuum_single_field.py",
+            "image_continuum_single_field",
+        ),
+    ),
     (f"{NT}/imaging/image_cube_single_field.py", "_prepare_wide_field"): (
         ":func:`image_cube_single_field`",
         (f"{NT}/imaging/image_cube_single_field.py", "image_cube_single_field"),
@@ -658,6 +813,28 @@ DOCUMENTED_BY = {
         ":meth:`LayeredGridder.degrid_measurement_sets`",
         (f"{GR}/gridder_base.py", "LayeredGridder.degrid_measurement_sets"),
     ),
+    (f"{IM}/model_update/clean_orthonormal_terms.py", "_run"): (
+        ":func:`clean_orthonormal_terms`",
+        (
+            f"{IM}/model_update/clean_orthonormal_terms.py",
+            "clean_orthonormal_terms",
+        ),
+    ),
+    # they take the place of a method that the other continuum imagers inherit
+    (
+        f"{IM}/imager_continuum_mvc_wide_field.py",
+        "ImagerContinuumMvcWideField.model_update",
+    ): (
+        "imager_continuum_base.ImagerContinuum.model_update`",
+        (f"{IM}/imager_continuum_base.py", "ImagerContinuum.model_update"),
+    ),
+    (
+        f"{IM}/imager_continuum_mvc_mosaic.py",
+        "ImagerContinuumMvcMosaic.model_update",
+    ): (
+        "imager_continuum_base.ImagerContinuum.model_update`",
+        (f"{IM}/imager_continuum_base.py", "ImagerContinuum.model_update"),
+    ),
 }
 
 #: Keyword functions that take ``kernels`` and do not read it: their entry.
@@ -665,6 +842,9 @@ UNUSED = {
     (f"{DC}/mtmfs/deconvolver_mtmfs.py", "DeconvolverMtmfs.deconvolve"): [
         "Not used: no kernel of the MT-MFS model update has other",
         "implementations (see :mod:`astroviper._kernels`).",
+    ],
+    (f"{DC}/mtmfs/deconvolver_mtmfs.py", "DeconvolverMtmfs.clean_plane"): [
+        "Not used, as in :meth:`deconvolve`.",
     ],
 }
 
@@ -712,6 +892,10 @@ ENTRIES = {
     (f"{_SHIMS}.normalization.fourier_transform", "ifft_uv_to_lm"): "fft",
     (f"{_SHIMS}.normalization.fourier_transform", "fft_lm_to_uv"): "fft",
     (f"{_SHIMS}.normalization.fourier_transform", "subtract_convolution"): "fft",
+    (
+        f"{_SHIMS}.normalization.fourier_transform",
+        "subtract_weighted_convolutions",
+    ): "fft",
     (_GRID_SHIM, "anti_alias_grid"): "grid",
     (_GRID_SHIM, "anti_alias_grid_uv_sampling"): "grid",
     (_GRID_SHIM, "anti_alias_degrid"): "grid",
@@ -773,6 +957,7 @@ ROOTS = {
         f"{DA}/imaging/image_continuum_single_field.py",
         "image_continuum_single_field",
     ),
+    (f"{DA}/imaging/image_continuum_mosaic.py", "image_continuum_mosaic"),
     (
         f"{DA}/imaging/image_cube_single_field_delphi.py",
         "image_cube_single_field_delphi",
@@ -1870,6 +2055,13 @@ def test_the_walk_sees_every_edge(tree):
         ((module.rel, qual), chain[target])
         for module, qual, node, target in tree.references()
         if target in chain and (module.rel, qual) in CHAIN
+        # A driver reads the signature of the public application for
+        # the report. Only calls and forwarded functions form edges.
+        if not (
+            isinstance(parent := module.parents[node], ast.Call)
+            and parent.func is not node
+            and ast.unparse(parent.func).rpartition(".")[2] in INSPECTING
+        )
     }
     cube = f"{IM}/image_cube_single_field.py", "image_cube_single_field"
     deconvolve = f"{IM}/model_update/deconvolve.py"
@@ -1936,6 +2128,10 @@ def test_the_walk_sees_every_edge(tree):
         (
             (f"{IM}/residual_update_continuum_single_field.py", "residual_update_continuum_single_field"),
             (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.prepare_combine"),
+        ),
+        (
+            (f"{IM}/residual_update_continuum_wide_field.py", "residual_update_continuum_wide_field"),
+            (f"{IM}/imager_continuum_mvc_wide_field.py", "ImagerContinuumMvcWideField.residual_update"),
         ),
         (
             (f"{NT}/imaging/image_continuum_single_field.py", "_prepare_continuum_image"),

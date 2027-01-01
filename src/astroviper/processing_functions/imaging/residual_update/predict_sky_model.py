@@ -34,6 +34,7 @@ from astroviper.processing_functions.image_analysis.transform_polarization_basis
     transform_polarization_basis,
 )
 from astroviper.processing_functions.imaging.config_check.wide_field import (
+    most_visibilities,
     resolve_visibility_prediction_params,
 )
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
@@ -101,9 +102,10 @@ class Data(NamedTuple):
     antenna2: np.ndarray
     frequency: np.ndarray
     polarization: np.ndarray
-    #: ``[n_frequency]``, the channel of the image for each channel.
-    image_channel: np.ndarray
     antenna_response: dict
+    #: ``[n_frequency]``, the channel of the image for each channel. ``None`` for a sky that
+    #: has a flux density for each of these channels.
+    image_channel: np.ndarray | None = None
 
 
 def predict_sky_model_visibilities(
@@ -218,15 +220,22 @@ def predict_sky_model_visibilities(
     antenna_responses = {
         ms_name: setup_products["antenna_responses"][ms_name] for ms_name in ps_xdt
     }
-    params = resolve_visibility_prediction_params(
-        visibility_prediction_params, antenna_responses
-    )
     data = {
-        ms_name: _data_of_ms(
-            ms_xdt, img_xds, antenna_responses[ms_name], ms_data_group_in_name
+        ms_name: data_of_ms(
+            ms_xdt,
+            antenna_responses[ms_name],
+            ms_data_group_in_name,
+            get_frequency_map(img_xds, ms_xdt),
         )
         for ms_name, ms_xdt in ps_xdt.items()
     }
+    params = resolve_visibility_prediction_params(
+        visibility_prediction_params,
+        antenna_responses,
+        most_visibilities(
+            ps_xdt, {ms_name: of_ms.image_channel for ms_name, of_ms in data.items()}
+        ),
+    )
     data_group = img_xds.attrs["data_groups"][image_data_group_in_name]
     model = img_xds[data_group["sky"]]
     # The primary beam is the same in all polarization planes.
@@ -296,15 +305,8 @@ def predict_sky_model_visibilities(
 
     timing = dict.fromkeys(PREDICTION_STAGES, 0.0)
     start_sum = time.time()
-    for ms_xdt in ps_xdt.values():
-        # The visibilities of the last model are freed before the new ones are made.
-        ms_xdt.dataset = ms_xdt.dataset.drop_vars(
-            "VISIBILITY_CYCLE_MODEL", errors="ignore"
-        )
-    visibilities = {}
+    visibilities = empty_model_visibilities(ps_xdt, complex_dtype)
     for ms_name, of_ms in data.items():
-        shape = [ps_xdt[ms_name].sizes[dim] for dim in VISIBILITY_DIMS]
-        visibilities[ms_name] = np.zeros(shape, dtype=complex_dtype)
         add_direct_sum(
             visibilities[ms_name],
             of_ms,
@@ -327,6 +329,81 @@ def predict_sky_model_visibilities(
         _record_error(setup_products, degridder, measured, sky_model, img_xds)
         degridder.release()
 
+    keep_model_visibilities(ps_xdt, visibilities, ms_data_group_in_name)
+    timing["T_transform_pol"] = T_transform_pol
+    timing["T_degrid"] = time.time() - start - T_transform_pol
+    return model, timing
+
+
+def data_of_ms(ms_xdt, antenna_response, ms_data_group_in_name, image_channel=None):
+    """What the direct sum takes of a Measurement Set.
+
+    Parameters
+    ----------
+    ms_xdt : xarray.DataTree
+        With ``antenna_xds``. Not changed.
+    antenna_response : dict
+        From
+        :func:`~astroviper.processing_functions.visibility_prediction.antenna_response.make_antenna_response`.
+    ms_data_group_in_name : str
+        The role ``uvw_phase_center`` of this data group, else ``uvw``.
+    image_channel : numpy.ndarray, [n_frequency] int, optional
+
+    Returns
+    -------
+    Data
+    """
+    data_group = ms_xdt.attrs["data_groups"][ms_data_group_in_name]
+    uvw_name = data_group.get("uvw_phase_center", data_group["uvw"])
+    return Data(
+        ms_xdt[uvw_name].transpose("time", "baseline_id", ...).values,
+        *baseline_antennas(ms_xdt),
+        ms_xdt.frequency.values,
+        ms_xdt.polarization.values,
+        antenna_response,
+        image_channel,
+    )
+
+
+def empty_model_visibilities(ps_xdt, complex_dtype):
+    """Zeros for the visibilities of a new sky model.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        Changed in place: the visibilities of the last model are deleted first, which gives
+        their memory to the new ones.
+    complex_dtype : numpy.dtype
+
+    Returns
+    -------
+    dict
+        ``{ms_name: [n_time, n_baseline, n_frequency, n_correlation]}``.
+    """
+    for ms_xdt in ps_xdt.values():
+        ms_xdt.dataset = ms_xdt.dataset.drop_vars(
+            "VISIBILITY_CYCLE_MODEL", errors="ignore"
+        )
+    return {
+        ms_name: np.zeros(
+            [ms_xdt.sizes[dim] for dim in VISIBILITY_DIMS], dtype=complex_dtype
+        )
+        for ms_name, ms_xdt in ps_xdt.items()
+    }
+
+
+def keep_model_visibilities(ps_xdt, visibilities, ms_data_group_in_name):
+    """Give each Measurement Set the visibilities of the sky model.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        Changed in place: each gets ``VISIBILITY_CYCLE_MODEL``, in the data group ``"cycle_model"``.
+    visibilities : dict
+        ``{ms_name: [n_time, n_baseline, n_frequency, n_correlation]}``. Not copied.
+    ms_data_group_in_name : str
+        The data group that is imaged. The group of the model has its other roles.
+    """
     for ms_name, ms_xdt in ps_xdt.items():
         _, data_group_out = create_data_groups_in_and_out(
             ms_xdt,
@@ -344,9 +421,6 @@ def predict_sky_model_visibilities(
             data_group_out=data_group_out,
             description="Predicted the sky model through the beams of the antennas.",
         )
-    timing["T_transform_pol"] = T_transform_pol
-    timing["T_degrid"] = time.time() - start - T_transform_pol
-    return model, timing
 
 
 def add_direct_sum(
@@ -373,7 +447,7 @@ def add_direct_sum(
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
-    for flux, ra_dec in image_point_sources(
+    point_sources = image_point_sources(
         sky_model.planes,
         sky_model.stokes,
         sky_model.l,
@@ -385,13 +459,57 @@ def add_direct_sum(
         pixels,
         frame=sky_model.frame,
         direction_frame=sky_model.frame,
-        n_phase_center=1
-        if kernel_makes_direction_offsets(
-            visibility.dtype, kernels, data.antenna_response
-        )
-        else len(data.antenna_response["phase_center_ra_dec"]),
+        n_phase_center=n_phase_center_in_memory(data, visibility.dtype, kernels),
         polarization_frame="image_axes",
-    ):
+    )
+    add_point_sources(
+        visibility, data, point_sources, processing_function_threads, kernels=kernels
+    )
+
+
+def n_phase_center_in_memory(data, complex_dtype, kernels: str | dict | None):
+    """The number of phase centres from which the direct sum holds the direction of each
+    pixel. It sets the size of the blocks of pixels.
+
+    Parameters
+    ----------
+    data : Data
+    complex_dtype : numpy.dtype
+        Of the visibilities.
+    kernels : str, dict or None
+        As for :func:`add_direct_sum`.
+    """
+    if kernel_makes_direction_offsets(complex_dtype, kernels, data.antenna_response):
+        return 1
+    return len(data.antenna_response["phase_center_ra_dec"])
+
+
+def add_point_sources(
+    visibility,
+    data,
+    point_sources,
+    processing_function_threads,
+    *,
+    kernels: str | dict | None = None,
+):
+    """Add the exact visibilities of point sources, one block of them after the other.
+
+    Parameters
+    ----------
+    visibility : numpy.ndarray, [n_time, n_baseline, n_frequency, n_correlation]
+        ``complex64`` or ``complex128``. Changed in place.
+    data : Data
+    point_sources : iterator of tuple
+        Blocks of flux and direction, in the frame of the antenna response, from
+        :func:`~astroviper.processing_functions.visibility_prediction.image_point_sources.image_point_sources`
+        or
+        :func:`~astroviper.processing_functions.visibility_prediction.image_point_sources.taylor_point_sources`.
+    processing_function_threads : int
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+    """
+    for flux, ra_dec in point_sources:
         add_point_source_visibilities(
             visibility,
             data.uvw,
@@ -461,19 +579,6 @@ def add_listed_point_sources(
         )
         if of_channel is not visibility:
             visibility[:, :, channels] += of_channel
-
-
-def _data_of_ms(ms_xdt, img_xds, antenna_response, ms_data_group_in_name):
-    data_group = ms_xdt.attrs["data_groups"][ms_data_group_in_name]
-    uvw_name = data_group.get("uvw_phase_center", data_group["uvw"])
-    return Data(
-        ms_xdt[uvw_name].transpose("time", "baseline_id", ...).values,
-        *baseline_antennas(ms_xdt),
-        ms_xdt.frequency.values,
-        ms_xdt.polarization.values,
-        get_frequency_map(img_xds, ms_xdt),
-        antenna_response,
-    )
 
 
 def _pixels_to_predict(sky_model, processing_function_threads):
@@ -554,7 +659,7 @@ def _record_error(setup_products, degridder, measured, sky_model, img_xds):
         )
     setup_products["gridded_prediction_error"] = measured["error"]
     if not setup_products.get("degridder_had_warning", False):
-        setup_products["degridder_had_warning"] = degridder.warn_of_error(
+        warning = degridder.warning_of_error(
             measured,
             img_xds.frequency.values,
             (
@@ -562,3 +667,6 @@ def _record_error(setup_products, degridder, measured, sky_model, img_xds):
                 _flux_of_pixels(sky_model, np.ones(sky_model.planes.shape[2:], bool)),
             ),
         )
+        if warning is not None:
+            logger.warning(warning)
+        setup_products["degridder_had_warning"] = warning is not None

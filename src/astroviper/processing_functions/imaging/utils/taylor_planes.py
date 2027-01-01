@@ -1,10 +1,125 @@
-"""The Taylor axes of the continuum images: their layout, and Taylor order zero as an image cube."""
+"""The Taylor terms of the continuum images: their variable, the layout of their axes, and
+Taylor order zero as an image cube."""
 
 import numpy as np
 import xarray as xr
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 #: The axes of which a continuum product keeps plane 0 in Taylor order zero.
 PLANE_DIMENSIONS = ("taylor_term", "psf_taylor_order", "frequency")
+
+#: The names of the variables of a Taylor series over the frequency.
+TAYLOR_VARIABLES = ("frequency", "log_frequency")
+
+#: The Taylor variable of a continuum image with beam models that is not given one. Without
+#: beam models it is always ``"frequency"``.
+WIDE_FIELD_TAYLOR_VARIABLE = "frequency"
+
+
+def taylor_variable(frequency, reference_frequency, name="frequency"):
+    """The variable ``x`` of the Taylor terms: the sky at a frequency is ``sum_t sky_t x**t``.
+
+    Parameters
+    ----------
+    frequency : array_like, Hz
+    reference_frequency : float, Hz
+        Here ``x`` is 0, and the sky is its term 0.
+    name : {"frequency", "log_frequency"}, optional
+        ``"frequency"`` (default): the difference from the reference frequency as a
+        fraction, ``(frequency - reference_frequency) / reference_frequency``.
+        ``"log_frequency"``: ``ln(frequency / reference_frequency)``, in which a power law
+        is an exponential function and needs fewer terms.
+
+    Returns
+    -------
+    numpy.ndarray
+        float64, in the shape of ``frequency``.
+
+    Raises
+    ------
+    ValueError
+        If ``name`` is not one of :data:`TAYLOR_VARIABLES`.
+    """
+    frequency = np.asarray(frequency, dtype=np.float64)
+    if name == "frequency":
+        return (frequency - reference_frequency) / reference_frequency
+    if name == "log_frequency":
+        return np.log(frequency / reference_frequency)
+    raise ValueError(
+        f"The Taylor variable must be one of {TAYLOR_VARIABLES}, got {name!r}."
+    )
+
+
+def add_times_powers(sums, plane, x):
+    """Add ``x**order plane`` to ``sums[order]`` for each order, in place.
+
+    Parameters
+    ----------
+    sums : numpy.ndarray, [n_order, ...]
+    plane : numpy.ndarray, [...]
+        Changed: it is multiplied with ``x`` for each order after 0.
+    x : float
+        The Taylor variable of this plane.
+    """
+    for order, of_order in enumerate(sums):
+        if order:
+            plane *= float(x)
+        of_order += plane
+
+
+def largest_rotation_measure(
+    frequency, n_taylor_terms, error, name="frequency", weight=None
+):
+    """The Faraday rotation up to which Taylor terms describe the polarization of a source.
+
+    A source with the rotation measure ``RM`` has ``Q + i U = p exp(2 i RM c^2 / nu^2)``.
+    The polynomials for Q and U that fit this best have an error that grows with ``RM``.
+
+    Parameters
+    ----------
+    frequency : array_like, [n_channel], Hz
+        The image channels.
+    n_taylor_terms : int
+    error : float
+        The rms error over the image channels as a part of ``p``, below 1.
+    name : {"frequency", "log_frequency"}, optional
+        As for :func:`taylor_variable`.
+    weight : array_like, [n_channel], optional
+        Weights of the fit and of the rms. ``None`` (default): all equal.
+
+    Returns
+    -------
+    float
+        The largest ``|RM|`` in rad/m^2, infinite if there are not more image channels than
+        terms.
+    """
+    frequency = np.asarray(frequency, dtype=np.float64)
+    weight = np.ones(frequency.shape) if weight is None else np.asarray(weight)
+    frequency, weight = frequency[weight > 0], weight[weight > 0]
+    if np.unique(frequency).size <= n_taylor_terms:
+        return np.inf
+    amplitude = np.sqrt(weight / weight.sum())
+    x = taylor_variable(frequency, frequency.mean(), name)
+    terms = x[:, None] ** np.arange(n_taylor_terms) * amplitude[:, None]
+    terms = np.linalg.qr(terms)[0]
+    angle = 2.0 * (SPEED_OF_LIGHT / frequency) ** 2
+
+    def error_at(rotation_measure):
+        # A common angle of all channels does not change the error.
+        signal = amplitude * np.exp(1j * rotation_measure * (angle - angle.mean()))
+        return np.linalg.norm(signal - terms @ (terms.T @ signal))
+
+    high = error / np.ptp(angle)
+    while error_at(high) < error:
+        high *= 2.0
+    low = 0.0
+    for _ in range(50):
+        middle = 0.5 * (low + high)
+        if error_at(middle) < error:
+            low = middle
+        else:
+            high = middle
+    return float(low)
 
 
 def check_continuum_taylor_layout(product, *, name, term_dimension, expected_count):

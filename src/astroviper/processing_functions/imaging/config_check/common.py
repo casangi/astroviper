@@ -40,6 +40,7 @@ class ImagingMode:
 CUBE_SINGLE_FIELD = ImagingMode("cube", "single_field")
 CUBE_MOSAIC = ImagingMode("cube", "mosaic")
 CONTINUUM_SINGLE_FIELD = ImagingMode("continuum", "single_field")
+CONTINUUM_MOSAIC = ImagingMode("continuum", "mosaic")
 
 
 def require_mapping(name, value):
@@ -181,15 +182,16 @@ def selected_frequency_mask(frequencies, requested_frequencies):
 def configured_imager(config, *, mode):
     """The imager class of a configuration.
 
-    The application takes the user's ``continuum_mode``; its graph nodes and
-    the map task's step take the registry name of the imager it resolved
-    (``imager``).
+    The application takes the user's ``continuum_mode`` and ``beam_models``;
+    its graph nodes and the map task's step take the registry name of the
+    imager it resolved (``imager``).
 
     Parameters
     ----------
     config : mapping
         A configuration with ``imager``, the registry name of an imager, or
-        with ``continuum_mode``, or with neither.
+        with ``continuum_mode`` and, for an imager that uses them,
+        ``beam_models``, or with neither.
     mode : ImagingMode
         Spectral imaging kind and field layout.
 
@@ -215,12 +217,39 @@ def configured_imager(config, *, mode):
 
     if mode.imaging_kind == "cube":
         return IMAGERS[imager_name(mode)]
-    if "continuum_mode" in config:
-        return IMAGERS[imager_name(mode, config["continuum_mode"])]
     if "imager" in config:
         check_imager(config["imager"], imaging_kind=mode.imaging_kind)
         return IMAGERS[config["imager"]]
+    if "continuum_mode" in config:
+        has_beam_models = config.get("beam_models") is not None
+        return IMAGERS[imager_name(mode, config["continuum_mode"], has_beam_models)]
     return None
+
+
+def continuum_imaging_mode(imager):
+    """The mode of a continuum imager, for a function that gets its name.
+
+    Parameters
+    ----------
+    imager : str
+        Registry name of the imager.
+
+    Returns
+    -------
+    ImagingMode
+
+    Raises
+    ------
+    ValueError
+        If ``imager`` is not the name of a continuum imager.
+    """
+    from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+        check_imager,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import imaging_mode
+
+    check_imager(imager, imaging_kind="continuum")
+    return imaging_mode(imager)
 
 
 def makes_channel_images(config, *, mode):

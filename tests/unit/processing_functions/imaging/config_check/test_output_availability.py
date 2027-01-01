@@ -9,6 +9,9 @@ from astroviper.processing_functions.imaging.config_check import (
     CUBE_SINGLE_FIELD,
     check_driver_workflow,
 )
+from astroviper.processing_functions.imaging.config_check.output import (
+    check_kept_variables,
+)
 from tests.unit.processing_functions.imaging.config_check.test_full_validation import (
     configuration,
 )
@@ -22,6 +25,7 @@ from tests.unit.processing_functions.imaging.config_check.test_full_validation i
         "alpha",
         "alpha_error",
         "beta",
+        "n_taylor_terms",
     ],
 )
 def test_cube_rejects_continuum_only_products(key):
@@ -78,6 +82,24 @@ def test_spectral_products_require_their_taylor_coefficients(key, nterms):
             },
             mode=CONTINUUM_SINGLE_FIELD,
         )
+
+
+def test_only_beam_models_give_a_number_of_taylor_terms():
+    """It is made in the setup, so an image without restoration has it, too."""
+    config = {
+        "image_data_variables_keep": ["n_taylor_terms"],
+        "restore": False,
+        "continuum_mode": "mvc",
+        "image_params": {"n_taylor_terms": 2},
+    }
+    for of_imager in ({}, {"beam_models": None}, {"continuum_mode": "mfs"}):
+        with pytest.raises(ValueError, match="'n_taylor_terms' only with beam_models"):
+            check_kept_variables({**config, **of_imager}, mode=CONTINUUM_SINGLE_FIELD)
+    for of_imager in (
+        {"beam_models": ["dish.arm.zarr"]},
+        {"imager": "continuum_mvc_wide_field"},
+    ):
+        check_kept_variables({**config, **of_imager}, mode=CONTINUUM_SINGLE_FIELD)
 
 
 def test_cube_corrected_output_requires_correction():

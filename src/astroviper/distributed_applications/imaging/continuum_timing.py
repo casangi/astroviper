@@ -11,7 +11,7 @@ def graph_timing_record(
     timing_key="timing_node_tasks",
 ):
     """Package one graph's compact task stream without changing its result."""
-    if stage_kind not in {"weighting", "imaging_cycle", "final"}:
+    if stage_kind not in {"weighting", "setup", "imaging_cycle", "final"}:
         raise ValueError(f"Unknown graph timing stage kind {stage_kind!r}.")
     if timing_key not in {"timing_node_tasks", "timing_finalization"}:
         raise ValueError(f"Unknown graph timing frame {timing_key!r}.")

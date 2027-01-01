@@ -254,5 +254,5 @@ def test_the_side_lobe_of_a_large_window(pixel):
     l, m = np.ogrid[-150:150, -160:160]
     psf = np.exp(-(l**2 + m**2) / 8.0)
     psf[pixel] = -0.3
-    side_lobe = region_psfs._largest_side_lobe(psf, [-1e-5, 1e-5], "casa")
+    _, side_lobe = region_psfs.fit_main_lobe(psf, [-1e-5, 1e-5], "casa")
     assert side_lobe == pytest.approx(0.3, abs=1e-6)

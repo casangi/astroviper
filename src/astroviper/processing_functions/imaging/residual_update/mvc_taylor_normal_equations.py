@@ -3,6 +3,10 @@
 import numpy as np
 import xarray as xr
 
+from astroviper.processing_functions.imaging.utils.taylor_planes import (
+    taylor_variable,
+)
+
 
 def _positive_weights(normalization):
     """The weight of each channel in float64, 0 where it is not a positive number."""
@@ -227,7 +231,7 @@ def make_mvc_taylor_normal_equation_contributions(
     if frequency.size == 0:
         raise ValueError("An MVC map contribution requires at least one channel.")
 
-    x_frequency = (frequency - reference_frequency) / reference_frequency
+    x_frequency = taylor_variable(frequency, reference_frequency)
 
     # The sums are in float64 for numerical stability; the append node returns
     # images at the precision of the cubes.

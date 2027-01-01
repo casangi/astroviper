@@ -12,7 +12,7 @@ _GIB = 1024**3
 # The start of the graphics card with its kernels, once in a process: measured up to 500 MB
 # when the kernels are compiled for the first time, and 190 to 290 MB later. The bytes of the
 # kernels do not have it.
-_CARD_START_BYTES = int(0.5 * _GIB)
+CARD_START_BYTES = int(0.5 * _GIB)
 # The visibilities of a task with beam models over their size in the store: the arrays of all
 # its channels and the chunks that they are read from, and the work copies of the one channel
 # that it images at a time. Measured with one to eight channels, for one field and a mosaic,
@@ -23,9 +23,9 @@ _WORK_COPIES = 2.2
 # What does not grow with the images or the data, and the work arrays for the products of
 # Jones matrices in the weight matrix.
 _WIDE_FIELD_BYTES = int(0.1 * _GIB)
-_JONES_WORK_BYTES = int(0.1 * _GIB)
+JONES_WORK_BYTES = int(0.1 * _GIB)
 # The tables of the beams with the arrays that they are made of, over their size.
-_ALL_OF_TABLES = 1.2
+ALL_OF_TABLES = 1.2
 
 
 def memory_beside_images(ps_xdt, img_xds, config, mode):
@@ -62,8 +62,8 @@ def memory_beside_images(ps_xdt, img_xds, config, mode):
         from astroviper._kernels import parse_kernels
 
         if "gpu" in parse_kernels(kernels).selection.values():
-            beside_images["start of the graphics card"] = (0, _CARD_START_BYTES)
-    if _has_model_updates(config["cycle_control_params"]):
+            beside_images["start of the graphics card"] = (0, CARD_START_BYTES)
+    if has_model_updates(config["cycle_control_params"]):
         of_deconvolver = _model_update_bytes(img_xds, config, of_regions)
         if config["beam_models"] is not None:
             of_models = _kept_models_bytes(img_xds, config)
@@ -76,7 +76,8 @@ def memory_beside_images(ps_xdt, img_xds, config, mode):
     }
 
 
-def _has_model_updates(cycle_control_params):
+def has_model_updates(cycle_control_params):
+    """Whether a run with these controls can change its sky model."""
     return bool(cycle_control_params["max_iter"] and cycle_control_params["max_cycles"])
 
 
@@ -131,7 +132,7 @@ def _model_update_bytes(img_xds, config, of_regions):
             shape,
             dtype,
             controls,
-            mask_box=_mask_box(config["clean_mask"]),
+            mask_box=mask_box(config["clean_mask"]),
             processing_function_threads=config["processing_function_threads"],
             kernels=config["kernels"],
         )
@@ -177,7 +178,7 @@ def _image_dtype(config):
     return np.float32 if config["single_precision_image"] else np.float64
 
 
-def _mask_box(clean_mask):
+def mask_box(clean_mask):
     """Rows and columns of the smallest box around the pixels of a clean mask."""
     if clean_mask is None:
         return None
@@ -230,7 +231,7 @@ def wide_field_bytes(ps_xdt, img_xds, config, mode):
         ps_xdt, img_xds, config, mode, visibility_shape
     )
     residual = 0
-    if _has_model_updates(config["cycle_control_params"]):
+    if has_model_updates(config["cycle_control_params"]):
         n_pixels = np.prod([img_xds.sizes[axis] for axis in ("polarization", "l", "m")])
         residual = int(n_pixels) * np.dtype(_image_dtype(config)).itemsize
     beside_images = {
@@ -322,7 +323,7 @@ def _beam_bytes(ps_xdt, img_xds, config, mode, visibility_shape):
     models = [packed_model_at_channels(model, [0]) for model in of_both]
     all_models = np.arange(len(models))
     threads = config["processing_function_threads"]
-    pointing_lm = _phase_center_lm(
+    pointing_lm = phase_center_lm(
         ps_xdt, img_xds, config["processing_set_data_group_name"]
     )
     n_pixels = _most_model_pixels(img_xds, config)
@@ -373,11 +374,12 @@ def _beam_bytes(ps_xdt, img_xds, config, mode, visibility_shape):
                     "beam_models": models,
                 }
             },
+            visibility_shape[0] * visibility_shape[1],
         )
         if (
             prediction["predict"] == "gridded"
             and n_pixels > prediction["n_dft_pixels"]
-            and _has_model_updates(config["cycle_control_params"])
+            and has_model_updates(config["cycle_control_params"])
         ):
             # Each channel of the data in a channel of the image can need its own table.
             of_data = np.unique(
@@ -401,7 +403,7 @@ def _beam_bytes(ps_xdt, img_xds, config, mode, visibility_shape):
         pass
     return (
         of_gridder,
-        int(_ALL_OF_TABLES * tables) + (_JONES_WORK_BYTES if tables else 0),
+        int(ALL_OF_TABLES * tables) + (JONES_WORK_BYTES if tables else 0),
         # The gridder has no uv planes while the degridder works.
         max(0, of_degridder - of_gridder),
         region_psfs,
@@ -426,7 +428,7 @@ def _region_bytes(img_xds, config, radius, power_beam, pointing_lm):
 
     controls = config["cycle_control_params"]
     size = controls.get("psf_region_size", region_size_of_beam(radius, power_beam[-1]))
-    if size is None or not _has_model_updates(controls):
+    if size is None or not has_model_updates(controls):
         return 0, None
     of_psfs, psf_shape = region_psf_bytes(img_xds, size, radius[-1], pointing_lm)
     of_update = model_update_by_regions_bytes(
@@ -442,7 +444,7 @@ def _region_bytes(img_xds, config, radius, power_beam, pointing_lm):
     return of_psfs, of_update
 
 
-def _phase_center_lm(ps_xdt, img_xds, group_name):
+def phase_center_lm(ps_xdt, img_xds, group_name):
     """Direction cosines ``[n, 2]`` of the phase centres about the centre of the image."""
     from astroviper.processing_functions.coordinates.coordinate_transforms import (
         direction_offset,

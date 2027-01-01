@@ -7,7 +7,12 @@ images before and after the change tell which part of it is the best.
 
 The sky model is its pixels and its listed point sources
 (:mod:`~astroviper.processing_functions.visibility_prediction.point_source_list`).
+:func:`take_model_step` is for a cube, with a pixel image and optional point sources,
+and
+:func:`take_taylor_model_step` for a continuum image, whose sky model is a list of pixels.
 """
+
+import functools
 
 import numpy as np
 
@@ -49,6 +54,10 @@ _SMALLEST_BEST_PART_OF_A_WHOLE_CHANGE = 0.75
 
 # Most pixels that the rule takes at once: 2 MB for each array in double precision.
 _BLOCK_PIXELS = 1 << 18
+
+# The residual image of before is read in blocks of about so many pixels: 34 MB for two Taylor
+# terms, four Stokes parameters and float32.
+_PIXELS_AT_ONCE = 1 << 20
 
 
 def remember_model_step(
@@ -372,6 +381,143 @@ def squares_after_part(before, after, part, slopes):
             stays = np.sum(part**2 * (b_0 - b_1)) / np.sum(b_0 - b_1)
             squares = before - 2.0 * np.sum(part * b_0) + stays * of_change
     return squares if squares > 0.0 else before
+
+
+def take_taylor_model_step(
+    img_xds,
+    sky_xds,
+    read_previous_residual,
+    image_data_group_residual_name="residual",
+    processing_function_threads=1,
+):
+    """Shorten the last change of the sky model of a continuum image where it was too long.
+
+    The rule is that of :func:`take_model_step`. With the change ``z`` of the sky model and the
+    residual ``c`` in orthonormal terms
+    (:mod:`~astroviper.processing_functions.imaging.normalization.taylor_normalization`) the
+    slope along the change is ``sum z c`` over the pixels and the Taylor terms, because all
+    these terms have the same noise. So the Taylor terms of a Stokes parameter keep one part
+    together, and each Stokes parameter has its own.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Continuum image with one time, after a model update and the residual update that
+        followed it. The ``sky`` of the data group is ``SKY_RESIDUAL_ORTHONORMAL``. Changed in
+        place: the residual of the Stokes parameters whose change was too long.
+    sky_xds : xarray.Dataset
+        The sky model that the model update has returned
+        (:func:`~astroviper.processing_functions.imaging.model_update.update_taylor_sky.update_taylor_sky`),
+        with its change ``ORTHONORMAL_STEP`` and the sky model of before, ``PREVIOUS_SKY``.
+    read_previous_residual : callable
+        Takes a slice of rows and returns ``SKY_RESIDUAL_ORTHONORMAL`` from before the model
+        update there, ``[n_time, n_taylor_terms, n_polarization, n_rows, n_m]``. It is called
+        from one thread, for one block of rows after the other: first for those with a
+        component, and then for all of them if a change was too long.
+    image_data_group_residual_name : str, optional
+        Data group whose ``sky`` is the residual image.
+    processing_function_threads : int, optional
+        Number of threads that mix the residual images. A count below 1 runs one thread.
+
+    Returns
+    -------
+    sky_xds : xarray.Dataset
+        A new dataset, the sky model with the part of the change that each Stokes parameter
+        has kept. It has no ``ORTHONORMAL_STEP`` and no ``PREVIOUS_SKY``, as nothing is left to
+        judge, and no pixel without flux if a change was too long.
+    part, slopes : numpy.ndarray, [n_time, 1, n_polarization] and [2, n_time, 1, n_polarization]
+        As those of :func:`take_model_step`.
+    """
+    data_group = img_xds.attrs["data_groups"][image_data_group_residual_name]
+    dims = ("time", "taylor_term", "polarization", "l", "m")
+    terms = img_xds[data_group["sky"]].transpose(*dims).values
+    of_pixels = ("pixel", "taylor_term", "polarization")
+    step = sky_xds.ORTHONORMAL_STEP.transpose(*of_pixels).values
+    l_index, m_index = sky_xds.L_INDEX.values, sky_xds.M_INDEX.values
+    n_l, n_m = terms.shape[-2:]
+    n_rows = max(1, _PIXELS_AT_ONCE // n_m)
+    blocks = [slice(row, min(row + n_rows, n_l)) for row in range(0, n_l, n_rows)]
+
+    def previous_terms(rows):
+        values = read_previous_residual(rows)
+        expected = terms[..., rows, :].shape
+        if values.shape != expected:
+            raise ValueError(
+                f"read_previous_residual({rows}) must return an array of the shape "
+                f"{expected}, got {values.shape}."
+            )
+        return values[0]
+
+    # No name keeps a block: only one of them is in memory at a time.
+    new = terms[0][:, :, l_index, m_index]
+    old = np.empty_like(new)
+    for rows in blocks:
+        here = np.flatnonzero((l_index >= rows.start) & (l_index < rows.stop))
+        if here.size:
+            of_block = l_index[here] - rows.start, m_index[here]
+            old[:, :, here] = previous_terms(rows)[:, :, *of_block]
+    b_0, b_1 = (np.einsum("ptu,tup->u", step, values) for values in (old, new))
+    part = np.array([_part_to_keep(*slopes) for slopes in zip(b_0, b_1, strict=True)])
+    shortened = {i: kept for i, kept in enumerate(part) if kept < 1.0}
+    judged = part[None, None], np.stack([b_0, b_1])[:, None, None]
+    judged_xds = sky_xds.drop_vars(["ORTHONORMAL_STEP", "PREVIOUS_SKY"])
+    if not shortened:
+        return judged_xds, *judged
+
+    for rows in blocks:
+        for_row_blocks(
+            functools.partial(
+                _mix_rows, shortened, previous_terms(rows), terms[0][:, :, rows]
+            ),
+            (rows.stop - rows.start, n_m),
+            processing_function_threads,
+        )
+    old_sky = sky_xds.PREVIOUS_SKY.transpose(*of_pixels).values
+    sky = sky_xds.SKY.transpose(*of_pixels).values.copy()
+    for polarization, kept in shortened.items():
+        change = sky[..., polarization] - old_sky[..., polarization]
+        sky[..., polarization] = _mixture(kept, old_sky[..., polarization], change)
+    judged_xds["SKY"] = (of_pixels, sky)
+    return judged_xds.isel(pixel=(sky != 0).any(axis=(1, 2))), *judged
+
+
+def find_changed_taylor_planes(sky_xds):
+    """:func:`find_changed_planes` for the sky model of a continuum image.
+
+    Parameters
+    ----------
+    sky_xds : xarray.Dataset
+        As the model update has returned it, with ``PREVIOUS_SKY``.
+
+    Returns
+    -------
+    numpy.ndarray of bool, [1, 1, n_polarization]
+    """
+    has_changed = sky_xds.SKY != sky_xds.PREVIOUS_SKY
+    return has_changed.any(("pixel", "taylor_term")).values[None, None]
+
+
+def _mixture(kept, old_model, change):
+    """The sky model with a part of its change, exactly the old one without any."""
+    return old_model + kept * change if kept > 0.0 else old_model
+
+
+def _mix_residual(kept, old_residual, residual):
+    """Make the residual after a change that of a part of it, in place: exactly the old one
+    if nothing of it is left, also where the new one is not finite."""
+    if kept == 0.0:
+        residual[...] = old_residual
+    else:
+        residual *= kept
+        residual += (1.0 - kept) * old_residual
+
+
+def _mix_rows(shortened, old_terms, terms, rows):
+    """:func:`_mix_residual` for some rows of ``[taylor_term, polarization, l, m]``.
+    ``shortened`` has the part of each Stokes parameter that has not kept its whole change."""
+    for polarization, kept in shortened.items():
+        plane = (slice(None), polarization, rows)
+        _mix_residual(kept, old_terms[plane], terms[plane])
 
 
 def _part_to_keep(b_0, b_1):

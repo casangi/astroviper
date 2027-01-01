@@ -1,0 +1,90 @@
+{
+    "image_continuum_mosaic": {
+        "input_checked": { "type": "boolean" },
+        "ps_store": { "required": true, "type": ["str"] },
+        "image_store": { "required": true, "type": ["str"] },
+        "image_params": {
+            "required": true,
+            "type": ["dict"],
+            "allow_unknown": true,
+            "schema": {
+                "n_taylor_terms": { "required": true },
+                "reference_frequency": {},
+                "taylor_variable": {
+                    "type": ["str"],
+                    "allowed": ["frequency", "log_frequency"]
+                }
+            }
+        },
+        "imaging_weights_params": { "required": true, "type": ["dict"] },
+        "cycle_control_params": { "required": true, "type": ["dict"] },
+        "gridder": {
+            "type": ["str"],
+            "allowed": ["aw_projection", "a_projection"]
+        },
+        "deconvolver": {
+            "type": ["str"],
+            "allowed": ["hogbom", "asp", "mtmfs"]
+        },
+        "primary_beam_limit": { "type": "float", "nullable": true },
+        "instrument_polarization_basis": {
+            "type": ["str"],
+            "allowed": ["linear", "circular"]
+        },
+        "scan_intents": { "type": ["list", "str"], "nullable": true },
+        "clean_mask": { "type": ["str"], "nullable": true },
+        "auto_mask_params": { "type": ["dict"], "nullable": true },
+        "image_data_variables_keep": { "type": ["list"], "struct type": ["str"] },
+        "compressor": { "nullable": true },
+        "processing_set_data_group_name": { "type": ["str"] },
+        "single_precision_image": { "type": "boolean" },
+        "thread_info": { "type": ["dict"], "nullable": true },
+        "kernels": { "type": ["str", "dict"], "nullable": true },
+        "processing_function_threads": { "type": ["int"] },
+        "n_mapping_parallelism": { "type": ["dict"], "nullable": true },
+        "overwrite": { "type": "boolean" },
+        "fft_backend": { "type": ["str"], "allowed": ["numpy", "pyfftw", "scipy"] },
+        "restore": { "type": "boolean" },
+        "restoration_output": {
+            "type": ["str"],
+            "allowed": ["apparent", "primary_beam_corrected", "both"]
+        },
+        "restoring_beam": { "type": ["list", "ndarray"], "nullable": true },
+        "gridding_kernel_params": { "type": ["dict"], "nullable": true },
+        "io_engine": { "type": ["str"], "allowed": ["chunk", "xradio"] },
+        "output_image_format": { "type": ["str"], "allowed": ["zarr", "fits"] },
+        "reduce_mode": {
+            "type": ["str"],
+            "allowed": ["tree", "single_node", "tree_n"]
+        },
+        "reduce_n_batch": { "type": ["int"] },
+        "task_time_kill_switch_seconds": { "type": ["int", "float"], "nullable": true },
+        "monitor_resources_seconds": { "type": ["int", "float"], "nullable": true },
+        "beam_models": { "required": true, "type": ["list"] },
+        "beam_model_map": { "type": ["list", "ndarray", "dict"], "nullable": true },
+        "beam_params": { "type": ["dict"], "nullable": true },
+        "visibility_prediction_params": { "type": ["dict"], "nullable": true },
+        "pointing": {
+            "type": ["str"],
+            "allowed": ["pointing_table", "phase_center"]
+        },
+        "parallactic_angle_site": {
+            "type": ["str"],
+            "allowed": ["antenna", "array"],
+            "nullable": true
+        },
+        "data_effects": {
+            "type": ["list"],
+            "struct type": ["str"],
+            "allowed": [
+                "aberration",
+                "channel_width",
+                "hanning_smoothing",
+                "integration_time",
+                "beam_motion"
+            ],
+            "nullable": true
+        },
+        "sky_components": { "type": ["list"], "nullable": true }
+    }
+}

@@ -8,6 +8,7 @@ from astroviper.processing_functions.imaging.config_check.check_config import (
     check_config,
 )
 from astroviper.processing_functions.imaging.config_check.common import (
+    CONTINUUM_MOSAIC,
     CONTINUUM_SINGLE_FIELD,
     CUBE_MOSAIC,
     CUBE_SINGLE_FIELD,
@@ -46,6 +47,7 @@ __all__ = [
     "CUBE_SINGLE_FIELD",
     "CUBE_MOSAIC",
     "CONTINUUM_SINGLE_FIELD",
+    "CONTINUUM_MOSAIC",
     "check_config",
     "check_feather_combination",
     "check_feather_config",

@@ -2,9 +2,12 @@
 
 import numpy as np
 import pytest
+import xarray as xr
 import zarr
 
+from astroviper.utils.io import continuum_cache
 from astroviper.utils.io.continuum_cache import (
+    BEAM_MODEL_CACHES,
     CONTINUUM_CACHES,
     cache_array_dims,
     create_cache_arrays,
@@ -12,10 +15,15 @@ from astroviper.utils.io.continuum_cache import (
     mapping_with_task_caches,
     merge_task_caches,
     open_cache_group,
+    read_cache_dataset,
+    read_cache_planes,
+    remove_cache_entry,
     remove_cache_group,
     replace_cache_group,
     single_leaf_cache_mapping,
     stored_coordinate_indexer,
+    write_cache_dataset,
+    write_cache_planes,
 )
 
 
@@ -241,3 +249,75 @@ def test_task_caches_reject_missing_and_foreign_ids(cache_attachment, cache_ids)
     assert f"received={sorted(cache_ids)}" in str(caught.value)
     assert tasks == {0: {"task_id": 0}, 2: {"task_id": 2}}
     assert set(cache) == set(cache_ids)
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+@pytest.mark.parametrize("dtype", [np.float32, bool])
+def test_planes_of_a_cache(tmp_path, monkeypatch, zarr_format, dtype):
+    """Each Stokes plane and each block of rows comes back, whatever the chunks are, and
+    another array with the same name takes the place of the first."""
+    monkeypatch.setattr(continuum_cache, "_PIXELS_OF_CHUNK", 15)
+    image_store = str(tmp_path / "image.zarr")
+    zarr.open_group(image_store, mode="w", zarr_format=zarr_format)
+    cache = replace_cache_group(image_store, "residual")
+    planes = np.random.default_rng(1).normal(size=(1, 2, 3, 7, 5)).astype(dtype)
+    planes[..., 2, :] = 0
+    write_cache_planes(image_store, "residual", "1", np.ones_like(planes))
+    write_cache_planes(image_store, "residual", "1", planes)
+    write_cache_planes(
+        image_store, "residual", "2", ~planes if dtype is bool else -planes
+    )
+
+    assert cache["1"].chunks == (1, 2, 1, 3, 5)
+    assert cache["1"].compressors == () or dtype is bool
+    found = read_cache_planes(image_store, "residual", "1")
+    np.testing.assert_array_equal(found, planes)
+    assert found.dtype == dtype
+    np.testing.assert_array_equal(
+        read_cache_planes(image_store, "residual", "1", slice(1, 3), slice(2, 7)),
+        planes[..., 1:3, 2:7, :],
+    )
+
+    remove_cache_entry(image_store, "residual", "1")
+    remove_cache_entry(image_store, "residual", "1")
+    assert list(cache.array_keys()) == ["2"]
+    with pytest.raises(KeyError, match="The image store has no cache 'clean_mask'"):
+        read_cache_planes(image_store, "clean_mask", "1")
+
+
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_a_dataset_of_a_cache(tmp_path, zarr_format):
+    """The datasets keep their variables, coordinates and attributes, also without pixels."""
+    image_store = str(tmp_path / "image.zarr")
+    zarr.open_group(image_store, mode="w", zarr_format=zarr_format)
+    replace_cache_group(image_store, "sky_model")
+    xds = xr.Dataset(
+        {
+            "SKY": (
+                ("pixel", "polarization"),
+                np.random.default_rng(1).normal(size=(9, 2)),
+            ),
+            "L_INDEX": ("pixel", np.arange(9, dtype=np.int32), {"units": "pixel"}),
+        },
+        coords={"polarization": ["I", "V"]},
+        attrs={"coordinate_system_info": {"reference_direction": {"data": [1.0, 2.0]}}},
+    )
+    write_cache_dataset(image_store, "sky_model", "1", xds.isel(pixel=slice(3)))
+    write_cache_dataset(image_store, "sky_model", "1", xds)
+    write_cache_dataset(image_store, "sky_model", "0", xds.isel(pixel=slice(0)))
+    for name, written in (("1", xds), ("0", xds.isel(pixel=slice(0)))):
+        found = read_cache_dataset(image_store, "sky_model", name)
+        xr.testing.assert_identical(found, written)
+        assert found.L_INDEX.dtype == np.int32
+        assert isinstance(found.SKY.data, np.ndarray)
+    found = read_cache_dataset(image_store, "sky_model", "1", ("SKY", "STEP"))
+    xr.testing.assert_identical(found, xds.drop_vars("SKY"))
+    found = read_cache_dataset(image_store, "sky_model", "1", only=["SKY"])
+    xr.testing.assert_identical(found, xds[["SKY"]])
+
+
+def test_the_caches_with_beam_models():
+    """Each has a group of its own in the image store."""
+    groups = [cache["group"] for cache in CONTINUUM_CACHES.values()]
+    assert len(set(groups)) == len(groups)
+    assert set(BEAM_MODEL_CACHES) < set(CONTINUUM_CACHES)

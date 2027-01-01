@@ -182,6 +182,22 @@ There are two levels: the tasks of the graph, and the threads of one task.
   application, of its node task, of its processing function and of its block in a
   parameters file. The bodies write these names out where they choose between them:
   `tests/unit/kernels/test_kernels_threading.py` follows the names.
+- `run_continuum_imaging(imager, ...)` is the body of a continuum application in the same way.
+  The public function chooses the registry name of the imager from its parameters.
+- With `beam_models`, `run_continuum_imaging` gives the opened data to
+  `imaging/continuum_wide_field_cycles.py`. The setup is a graph of its own, and so are the
+  PSFs of the regions, each residual update with its model update, and the end. The image
+  channels are groups of the channels of the data (`make_frequency_groups`), and a map task
+  has one or more of them. Between two graphs no image is in the memory: the nodes keep what
+  the next ones need in caches of the image store, which are removed at the end, also after
+  an error. The outcome `"repeat"` of a model update asks for a residual update that is not
+  counted as a cycle.
+- `imaging/continuum_task_memory.py` divides the work of these graphs: the numbers of tasks,
+  of data blocks and of planes that are cleaned at once. `continuum_stage_bytes` has what a
+  task of each stage holds at its peak, from the sizes of its arrays; the bytes for a
+  visibility are measured. `stage_memory` in the returned dictionary has these estimates
+  beside the measured peaks. Compare them after a change of a stage. Each map task gets a
+  copy of all its parameters, so give it only what it reads.
 - `image_cube_single_field` also takes a Measurement Set v2. XRADIO's
   `xradio_msv2` engine reads it. Run such an input with processes, not threads:
   python-casacore holds the GIL.
@@ -205,6 +221,10 @@ There are two levels: the tasks of the graph, and the threads of one task.
   take them for Measurement Sets v2 and v4. What a task calculates from all integrations of
   a Measurement Set must come from the application, as the step of the pointing table and
   the end of the beams do. Otherwise the images depend on this selection.
+- `image_continuum_mosaic` does the same for a continuum image. It hands over to
+  `run_continuum_imaging`, and has only the parameters of one field that have a choice with
+  `beam_models`; `_NOT_FOR_A_MOSAIC` has the values of the others. Give a new parameter of
+  `image_continuum_single_field` to one of the two.
 - `calculate_mapping_parallelism_for_cube_imaging` chooses the number of tasks from
   the memory of one task. `imaging/task_memory.py` has what a task needs beside its
   images: the model update and, with `beam_models`, the visibilities, the gridder, the

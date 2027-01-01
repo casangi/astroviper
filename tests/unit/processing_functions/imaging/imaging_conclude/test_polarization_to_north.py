@@ -66,6 +66,26 @@ def test_every_image_is_turned_once(make_image):
     assert np.isnan(img_xds[NAMES[2]].values).sum() == 2 * 4 * 3
 
 
+def test_all_taylor_terms_are_turned_by_the_same_angle(make_image):
+    """Also in the second restored image of a continuum image."""
+    cube_xds = make_image("IQUV")
+    names = {
+        "SKY_RESTORED": "SKY_RESTORED_FLAT_NOISE",
+        NAMES[2]: "SKY_RESTORED_FLAT_SKY",
+    }
+    img_xds = cube_xds.rename_vars(names).rename_dims(frequency="taylor_term")
+    img_xds.attrs["data_groups"] = {
+        "residual": {"sky": "SKY_RESIDUAL"},
+        "restored": dict(zip(("sky", "sky_flat_sky"), names.values(), strict=True)),
+    }
+    turn_polarization_to_north(cube_xds)
+    turn_polarization_to_north(img_xds)
+    for name in NAMES:
+        found = img_xds[names.get(name, name)]
+        assert found.dims == ("time", "taylor_term", "polarization", "l", "m")
+        np.testing.assert_array_equal(found.values, cube_xds[name].values)
+
+
 def test_images_without_u_or_without_q(make_image):
     img_xds = make_image("IQ")
     before = img_xds.copy(deep=True)

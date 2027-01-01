@@ -19,7 +19,8 @@ The distributed application creates the stores.
   channel does not use before the channel is imaged. Then the known sources are
   subtracted, and the Measurement Sets that differ only in
   their times are joined. `load_sub_datasets=True` also brings the stored attributes of
-  `time` and `frequency`.
+  `time` and `frequency`. The continuum task loads one image channel after the other. It keeps
+  the sub-datasets and the geometry for the next ones with the same integrations.
 - `io_engine="chunk"` reads and writes Zarr chunks and FITS blocks directly
   (`utils/io/chunk_io/`). `"xradio"` uses XRADIO and zarr-python. The two give
   the same output.
@@ -62,3 +63,20 @@ and `wideband_primary_beam_memory_mode`.
 
 `utils/io/continuum_cache.py` has the names of the caches and the policy. The
 constant `caches` of an imager tells which ones it uses.
+
+The imager with `beam_models` does not have these parameters. Its nodes
+(`imaging/image_continuum_wide_field.py`) keep all of it in the image store:
+
+| Cache | Written by | Read by |
+| --- | --- | --- |
+| `imaging_weights` | Setup, but not natural weights, which each task makes again | Residual update |
+| `gridder_tables` | Setup, for a gridder with a beam: one set for each image channel, so that all blocks and tasks use the same tables and the same uv grid | Residual update; for a mosaic also PSFs of the regions, which need the round beams |
+| `region_weights` | Setup | PSFs of the regions |
+| `region_functions` | PSFs of the regions | Model update |
+| `clean_mask` | The application (the mask of the user), model update (the automatic one) | Model update |
+| `residual` | Model update | Next model update, the last node |
+| `sky_model` | Model update, if a sky model has more than 50 MB. A smaller one goes through the graph | Residual update, next model update, the last node |
+
+The entries of the last three have the number of their residual update in their names. So a
+model update that failed can run again: it still finds what the last one has left. The
+application removes them when the next graph has ended.

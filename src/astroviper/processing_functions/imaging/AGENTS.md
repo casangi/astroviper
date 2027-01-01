@@ -8,14 +8,14 @@ cube image through the code.
 | Place | Contents |
 | --- | --- |
 | `imager_*.py`, `imager_registry.py` | The imagers: the sequence of steps of each mode |
-| `imaging_setup/` | Imaging weights, PSF, primary beam, fit of the beam, geometry and PSFs of a mosaic |
+| `imaging_setup/` | Imaging weights, PSF, primary beam, fit of the beam, geometry of a mosaic, PSFs of the regions of an image |
 | `residual_update/` | Model visibilities, residual visibilities, gridding |
-| `model_update/` | Clean mask, fit of the listed point sources, deconvolution, regions of a mosaic, continuum model |
-| `imaging_conclude/` | Restore, primary beam correction |
+| `model_update/` | Clean mask, fit of the listed point sources, deconvolution, regions of an image, continuum model |
+| `imaging_conclude/` | Restore, primary beam correction, spectral index, Q and U relative to north |
 | `gridders/`, `model_update/deconvolvers/` | The gridders and the deconvolvers |
-| `normalization/` | uv to image and image to uv, with the grid correction; the weight matrix, which takes the beams of the antennas out of an image (`weight_matrix.py`) |
+| `normalization/` | uv to image and image to uv, with the grid correction; the weight matrix, which takes the beams of the antennas out of an image (`weight_matrix.py`), and its form for Taylor terms (`taylor_normalization.py`) |
 | `config_check/` | All checks of the parameters |
-| `utils/` | Cycle control, frequency and plane maps, polarization |
+| `utils/` | Cycle control, frequency and plane maps, Taylor terms, polarization |
 | `imaging_cycle.py` | The imaging cycles of a cube channel |
 
 **An imager owns the mode.** A mode is a kind (cube or continuum) and a field
@@ -90,6 +90,48 @@ parameters. `transform_polarization_basis` converts between the two.
   All planes thus have the same uv coverage and the same PSF.
 - The image of a cross hand is complex. Stokes images are real.
 
+## Taylor terms
+
+- `utils/taylor_planes.py::taylor_variable` is the only definition of the variable
+  `x` of the Taylor terms. Call it; do not write the formula again.
+- The image channels of a continuum image are groups of the channels of the data,
+  and `utils/frequency_mapping.py::make_frequency_groups` makes them. A prediction
+  gives each channel of the data its own flux, not that of its group.
+- With beam models `normalization/taylor_normalization.py` has all equations between
+  the images of the channels and the Taylor terms. `x` of an image channel belongs to
+  the mean frequency of its data, not to its centre: take `TAYLOR_VARIABLE` and
+  `CHANNEL_BEAM` from there.
+- A residual image has one of two names: `SKY_RESIDUAL` always has the moments, as they
+  are made and stored, `SKY_RESIDUAL_ORTHONORMAL` always the orthonormal terms, which
+  are cleaned. `turn_taylor_residual` turns one into the other in the same memory. With
+  natural weights all orthonormal terms have the same noise and are not correlated; for
+  other weights take `LARGEST_ORTHONORMAL_NOISE`. The model has Taylor terms:
+  `orthonormal_to_taylor_terms` makes them from what the clean finds.
+- Far from the pointing only the lowest channels see the sky. There a term that the
+  data do not determine is left out of the cycles, and `count_taylor_terms` tells which
+  terms are good enough for the flat sky images. A term counts in whole areas, and an area
+  needs a place where the noise of the term is small, as each pointing has one. So the ring
+  in which only the first sidelobe of the high channels sees the sky does not count.
+  `limit_terms_at_beam_ends` lowers this number where beam models end inside the image:
+  only the primary beam has their ends.
+- The terms of a source whose spectrum is no polynomial are not those of the expansion
+  about the reference frequency. They are the polynomial that fits the spectrum best with
+  the weights of the image channels, which change over the image. Compare a restored image
+  with `taylor_terms_of_sky.py`, which finds these terms for a known sky. It needs the sums
+  of the setup (`WEIGHT_SUMS`), which `combine` drops: keep them before.
+- For the same reason the ratio of the first two terms is not the spectral index.
+  `spectral_index.py` finds the power law whose terms in this image are nearest to the
+  restored ones, and the error of its index from the noise of all terms. A pixel without a
+  good index has NaN: an image of pure noise has no index anywhere.
+- A `restoring_beam` larger than the PSF lowers a source in the residual more in the high
+  channels than in the low ones, so `L` does not give its Taylor terms any more.
+  `normalization_at_restoring_beam` has the matrices for them and for their noise, from the
+  values that the PSFs of the image have at their centre after the same convolution
+  (`peaks_at_restoring_beam`). Without this the index of a source that is only in the
+  residual is wrong by -0.4 for 1.1 times the beam and by -1.7 for 2.2 times. It needs all
+  Taylor orders of these PSFs, of which the setup of an image with regions makes only the
+  first if it gets no `restoring_beam`.
+
 ## The exact PSF subtraction
 
 `exact_psf_subtraction` (cube, Hogbom) subtracts a PSF of twice the image size.
@@ -117,11 +159,15 @@ beam and the restore use the PSF of the image size.
 
 ## Beam models of the antennas
 
-With `beam_models` each antenna of a cube has its own beam, with its own pointing
-and parallactic angle.
+With `beam_models` each antenna has its own beam, with its own pointing and
+parallactic angle. A cube and a continuum image (`ImagerContinuumMvcWideField`, which
+`imager_name` selects) do the following in the same way.
 
 - The setup makes the response of the antennas and the weight matrix once
   (`wide_field_products.py`). They go to the residual update in `setup_products`.
+- `make_weight_sums` can work on parts of a band, whose sums are then added. Give each
+  part the axis of all image channels and the highest frequency of the band
+  (`raster_frequency`), so that all have the same raster.
 - The model visibilities are the exact sum over the pixels of the model
   (`predict_sky_model.py`). If there are more than `n_dft_pixels`, a degridder
   predicts the faint ones (`degrid_sky_model.py`), whatever gridder makes the
@@ -137,6 +183,17 @@ and parallactic angle.
 - These tables are large. They are made, used and dropped for one channel of the
   image after the other, and at most 2 GiB of them are in the memory, unless one
   alone has more (`groups_of_tables`).
+- `predict_taylor_sky.py` predicts a sky with Taylor terms, a list of pixels in the
+  place of an image cube, with the flux densities of each channel of the data. Its
+  degridder (`degrid_taylor_sky.py`) makes the image of the sky at one channel after the
+  other. It has tables at some frequencies only, and a channel takes the two beside it
+  with the weights of a linear interpolation. The beams themselves give these
+  frequencies (`groups_of_tables(..., is_interpolated=True)`): with a fixed distance the
+  error is larger than the tolerance where a beam model has a bend, which is at each of
+  its own frequencies. The two tables of a channel have at most 2 GiB together.
+- The default of `n_dft_pixels` depends on the visibilities of a whole channel
+  (`resolve_visibility_prediction_params`). So the check of the application finds it, and
+  all tasks get the same number.
 - Strong sources outside of the image are subtracted from the data before the
   cycles (`simulation/subtract_sky_components.py`): the model has only the pixels
   of the image, and their sidelobes would stop the cycles.
@@ -241,8 +298,128 @@ and parallactic angle.
   images. For a report `utils/data_effect_rows.py` tells how much each effect changes the
   image of a source if it is not corrected.
 - A small residual does not prove that the model is right. Tests compare the
-  model and the restored image with the true sky (`exact_small_field.py`, and
-  `exact_small_mosaic.py` for several pointings).
+  model and the restored image with the true sky (`exact_small_field.py`,
+  `exact_small_continuum.py`, and `exact_small_mosaic.py` for several pointings).
+
+## Continuum images with beam models
+
+`ImagerContinuumMvcWideField` makes the images of one group of channels after the other
+and adds them to sums:
+
+- `taylor_setup_sums.py` has the sums of the setup, and makes the PSFs, the matrices and
+  `PRIMARY_BEAM` from them; `taylor_sky_sums.py` has those of a residual update. The
+  sums of two tasks are added. Whatever one factor for the whole band changes is applied
+  after that: a task does not know the band. The attribute `taylor_terms` of the sums of
+  the setup has the arguments of `make_taylor_normalization`, which refuses others.
+- `TAYLOR_SKY_SUM` has the moments of the residual times the weights, without a division
+  by the beam. The images of Taylor terms are made from it once, after the sum.
+- A gridder that applies the beams (`aw_projection`, `a_projection`) gets its tables once
+  for each image channel, from all data of it (`make_gridder_tables`), with the size of the
+  uv grid (`keep_uv_grid`). Each residual update of these data, or of a part of them, takes
+  these (`setup_products["gcf_xds"]`). Then the sums of the parts are those of all data to
+  1e-7. With tables from its own data a half of them differs by 2.5e-6: another mean of the
+  antennas gives another round beam, and another grid other errors of the interpolation. The
+  images have this beam already, so the sums over the channels are without it
+  (`applies_beam` of `make_taylor_setup_sums`).
+- The round beams of all image channels end where that of the lowest frequency has its first
+  minimum (`lowest_frequency` of `make_round_beam`). At the edge of the image only the low
+  channels have a source in their main beam, but the data of the high ones have it in their
+  sidelobes. With beams that end at their own first minima the images say nothing about the
+  high channels there: the terms of the source take values that fit the low ones only, and
+  the wrong visibilities of the high ones disturb the other sources. With three terms the
+  cycles then diverge for sources at a primary beam below 0.08. The Jones matrices of the
+  tables with `mueller_selection` reach far enough. Which integrations a channel uses is
+  still decided by the first minimum at its own frequency: data that are left out disturb
+  nothing.
+- `CHI_SQUARED`, `CHI_SQUARED_IMAGING` and `N_VALID` count the samples that the gridder
+  uses, of all correlations, for each image channel. For the right sky model and right
+  weights the first one is twice the number.
+- A sample that one correlation cannot use is left out in all of them, before the
+  weighting (`leave_out_unusable_samples`): the matrices of the weights need one set of
+  baselines for all correlations.
+- One mask holds for all Taylor terms of a plane. `make_auto_mask_taylor_terms` makes it
+  from the first term in Stokes I and from all in Q, U and V: with a rotation measure
+  their mean over the band can be 0. The sidelobe level comes from the largest term.
+- A Stokes plane is cleaned where, and as long as, the size of all orthonormal terms
+  together (`size_of_terms`) is above its level. The steps of `model_update_levels` see all
+  of them at once, too, and the flux of the components in the same terms.
+- `update_taylor_sky.py` cleans each region of the image with the PSFs of a source in it
+  (`clean_terms_by_regions`) if the products of the setup have `regions_xds` and `read_region`.
+  Without them it takes those of a source at the centre for the whole image. The PSFs of other
+  places differ from them the more the farther out they are, by 0.05 of the peak at 0.76 of the
+  primary beam and by 0.3 at 0.1. The next residual updates take away most of what this leaves,
+  but a source far out can get false components around it. More updates do not remove them, and
+  the residual does not show them: tests count the pixels of the model. In a test ten fields
+  with 20 sources, three terms, no noise and 3.4 pixels in the major axis of the clean beam
+  ended at 1e-8 to 6e-8 of the brightest source after 16 updates with boxes about the sources.
+  With half of the integrations nine of them ended below 1e-6 and one at 4e-5, with 30 false
+  components. With regions of half the width of the beam all 20 ended at 1e-9 to 4e-8, with one
+  component pixel for each source. With boxes, ten fields with 6.7 pixels ended at 3e-9 to 4e-8
+  and four with 10 pixels at 4e-9 to 6e-8, and nine of these with the automatic mask at 3e-11
+  to 5e-10.
+- Such fine pixels need `merge_components.py`. The sidelobes of other sources move the peak of
+  a faint one, and its first component can be a pixel beside it. What that leaves puts the next
+  ones on the other side, and the deep level leaves such pixels out. So a model update with two
+  levels first gathers the components around a point source at its pixel. Without that four of
+  the ten fields with 6.7 pixels and all with 10 ended above 1e-6, with up to 523 component
+  pixels. So did four with a beam of 9 x 4 pixels, as fields low above the horizon have it, and
+  with it they ended at 9e-9 to 5e-8. More than four component pixels within one clean beam
+  count as extended emission, so two sources in one clean beam can keep false components. An
+  image cube does not have this step.
+- Each region drops the components beside it and has one turn for a level, so extended emission
+  goes down more slowly in the first updates than with one set of PSFs. More turns help only
+  these updates. Near the centre, where one set is right, it stays as good or better: a
+  Gaussian of 9 x 6 pixels at 0.96 of the primary beam, cleaned with two terms and scales, had
+  2e-4 to 3e-4 of its brightest pixel left after 14 updates, and 1e-4 without regions. At 0.8
+  of the primary beam it had 3e-4 left with regions, and 2e-3 without, with errors of 3e-3 and
+  2e-3 in the first restored term. A Gaussian of 20 x 14 pixels, which covers most of the beam,
+  converges only with regions. Allow ten updates for 1e-3 of the peak of the image.
+- `taylor_region_functions.py` makes the PSFs of a region, one for each order of the Taylor
+  Hessian, without visibilities: from the weights of all image channels
+  (`make_region_weights`, one number for each integration, baseline and part of a channel,
+  about 0.1 GB for a large observation) and from what the beams leave of them at the place of
+  the region (`TAYLOR_FIT_WEIGHT`). At a source they are 1, 0 and 1 for the orders 0, 1 and 2.
+  The factor beside them turns the orthonormal terms of the residual into the moments that a
+  deconvolver takes.
+- All Stokes planes clean the regions in one order, and only the PSFs of one region are in
+  memory. `read_region(region)` gives them. The caller makes this function, so no processing
+  function knows where the PSFs are kept.
+- The PSFs of a small continuum image are whole, up to 2.5 GB for all regions. For one
+  channel the window follows the cube limit of 32 MB. In a larger image the PSFs are
+  three regions wide, but reach at least eight clean beams to each side. With few channels and
+  integrations the sidelobes are strong farther away, too, and what bright sources leave there
+  can become false components. `make_regions` measures them in the PSF of the image, and warns.
+- A point source is wider than the clean beam where the antennas see it at the low
+  frequencies only, or if its spectrum falls. What tells it from other components needs this
+  width (`point_source_width`).
+- The sky model is `sky_xds`, a list of pixels with the Taylor terms of the true sky.
+  `update_taylor_sky.py` adds to it, `predict_taylor_sky.py` predicts from it, and
+  `install_taylor_sky` makes an image from it at the end. After a model update it also has
+  what the next call needs to judge the change: the change in the terms of the residual,
+  and the sky model of before.
+- `model_update_continuum_wide_field` has all that follows a residual update: how much of
+  the last change stays, whether the best sky model comes back, mask, statistics, stop
+  test, model update. The two rules for a sky model that gets worse are those of a cube
+  (`take_taylor_model_step`, `return_to_best_taylor_sky`). All image channels have one sky
+  model, so here they are one channel, and all Taylor terms of a Stokes plane keep the
+  same part of a change.
+- Each imaging cycle is a graph of its own. So this function cannot make a residual update
+  once more, as `imaging_cycle` does. It returns the `outcome` `"repeat"`, and its caller
+  makes it. The caller also keeps the residual image of before: this one is as large as the
+  image, while the states that go from call to call are small.
+- It changes only the image and leaves the states of its caller as they were, so that a task
+  that failed can run again.
+- `imaging_conclude_continuum_wide_field` makes all images after the last residual update:
+  that of the sky model, then the restored Taylor terms and the spectral index
+  (`restore_taylor_sky.py`), at the end the moments of the residual, and Q and U of all of
+  them relative to north. Call it once: only here are Q and U turned. For I, V, and Q with U
+  one after the other it needs half of the memory, and every bit is the same.
+  `restore_continuum_image` refuses these images.
+- The imagers without beam models refuse the products of those with them
+  (`refuse_beam_model_products`), and take any other argument as before.
+- `ImagerContinuumMvcMosaic` has the same stages for several pointings: see the next section.
+  The functions of a continuum image take the mode from the imager
+  (`config_check/common.py::continuum_imaging_mode`).
 
 ## Several pointings in one image
 
@@ -272,6 +449,19 @@ FFTs and the factor of the layer.
   setup first makes the data group `tangent_plane`, from the group of the user, and its
   residual updates grid this group. So the data group of the user keeps its variables.
   Its setup also makes the PSFs of the regions, and its model updates clean with them.
+- `ImagerContinuumMvcMosaic` makes a continuum image of all pointings, with one
+  `PRIMARY_BEAM` for the whole band. Its setup and its residual updates also make the data
+  group first, with the same function (`add_mosaic_data_group`), and then run those of one
+  field. The parts of the data that a graph gives to its tasks can lack a Measurement Set,
+  and then a beam. So the setup, which has all data of an image channel, finds the radius of
+  the beams that decides which integrations reach the image (`LARGEST_POINTING_DISTANCE` in
+  the tables of the gridder), and every residual update takes it (`beam_radius` of
+  `find_times_that_reach_image`). A part of which nothing reaches the image is left out.
+- The PSFs of the regions of a continuum mosaic come from the weights, as those of one
+  field. A gridder with a beam multiplies the image of each pointing by its beam at the
+  pixels. With one phase centre the normalization takes this factor out again. With several
+  it stays in the side lobes: `make_taylor_region_functions` gets the round beams of all
+  image channels for it (`join_round_beams`).
 - The prediction needs the baselines about the phase centre of each time. The group
   `tangent_plane` has them under the role `uvw_phase_center`.
 - The prediction holds the direction of each pixel from each phase centre, except in
@@ -311,7 +501,8 @@ FFTs and the factor of the layer.
   source had 0.9 of the peak: with windows of three regions the first model update made chi
   squared larger, with whole PSFs four times smaller.
 - `model_update_by_regions.py` cleans the regions one after the other, each in a window
-  that is half a region larger on each side. Three rules keep the errors small, and the
+  that is half a region larger on each side. A continuum image with beam models takes the
+  same turns (`clean_terms_by_regions`). Three rules keep the errors small, and the
   tests at the corner of four regions need them. The deconvolver cleans the whole window,
   but only the components inside the region stay. All regions of a plane have one level,
   from the largest side lobe of all their PSFs (`MAX_SIDELOBE_ALL_REGIONS`). And the
@@ -388,10 +579,12 @@ FFTs and the factor of the layer.
   (`distributed_applications/imaging/task_memory.py`). `aw_projection_sizes` gives the
   size of the uv grid, for `gridder_bytes`, and that of the tables; `degridder_bytes`
   all that the degridder needs. `region_psf_bytes` and `model_update_by_regions_bytes`
-  are for the regions of a mosaic, `deconvolver_bytes` for another model update,
-  `fit_point_sources_bytes` for the fit of the point sources, and `auto_mask_bytes` for an
-  automatic mask. When one of these steps gets a new array, count it there, too: the tests
-  compare the numbers with measured peaks.
+  are for the regions of a mosaic. For those of a continuum image the first one needs
+  `n_taylor_terms`, and `clean_terms_by_regions_bytes` takes the place of the second.
+  `deconvolver_bytes` is for another model update, `fit_point_sources_bytes` for the fit of the
+  listed point sources, and `auto_mask_bytes` for an automatic
+  mask. When one of these steps gets a new array, count it there, too: the tests compare the
+  numbers with measured peaks.
 - `aw_projection_grid` and `aw_projection_degrid` call the kernel `aw` of `kernels`:
   the C++ reference, or its fast version, which is 3 to 7 times as fast.
   `aw_projection_grid_numpy` and `aw_projection_degrid_numpy` are the oracle of the C++ one:
@@ -432,8 +625,8 @@ FFTs and the factor of the layer.
   it calls. Pass it only with parameters that did not change.
 - `input_checked` is for the configuration only. Checks of data, shapes and
   results always run.
-- The mode of a continuum mosaic has its place in the checks and raises
-  `NotImplementedError`.
+- A mosaic needs `beam_models`, for a cube and for a continuum image. Its rules are in
+  `config_check/mosaic.py`.
 
 ## Names in the loop
 

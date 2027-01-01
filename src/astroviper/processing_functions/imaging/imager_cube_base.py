@@ -144,9 +144,9 @@ class ImagerCube(Imager):
             datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
             Times must be finite and nonempty; validation preserves the supplied values.
             ``direction_reference``, the frame of ``phase_direction`` and of the image, is
-            ``"fk5"`` (default) or ``"icrs"``. The application ``image_cube_single_field``
-            with ``beam_models`` takes that of the phase centre of the data by default, and
-            its node task needs it.
+            ``"fk5"`` (default) or ``"icrs"``. With ``beam_models`` the applications
+            ``image_cube_single_field`` and ``image_continuum_single_field`` take that of the
+            phase centre of the data by default, and their node tasks need it.
             Distributed single-field imagers require exactly one image time plane and
             an explicit ``fft_padding``. Designed kernels, including the default,
             require padding at least 1.05; CASA's fixed kernel permits 1.0.
@@ -376,11 +376,14 @@ class ImagerCube(Imager):
               ``(ba, dc)``, and if the tables at one frequency need more than 2 GiB: for
               many beam models, or for a beam that ends with an edge, as beam polynomials
               do, with a small tolerance.
-            - ``n_dft_pixels`` (default 1000000): with fewer pixels the degridder is not
-              used. For one channel of the VLASS (303000 visibilities, an image of 7200 x
-              7200 pixels, 4 threads) the sum with its fast kernel takes about as long for
-              this number as the degridder. With the reference kernel this is so for 60000
-              pixels, and in a smaller image for fewer, too. 0: no sum.
+            - ``n_dft_pixels``: with fewer pixels the degridder is not used. ``None``
+              (default): 1000000, or fewer if these pixels times the visibilities of a
+              channel of the data are more than 3.1e11. For one channel of the VLASS
+              (303000 visibilities, an image of 7200 x 7200 pixels, 4 threads) the sum with
+              its fast kernel takes about as long for 1000000 pixels as the degridder. With
+              the reference kernel this is so for 60000 pixels, and in a smaller image for
+              fewer, too. 0: no sum. The attribute ``measurement_equation`` of the image
+              has the number.
             - ``convolution_function_tolerance`` (default 1e-4, 3e-5 to 1e-2): the error
               of the degridder, rms, in units of the visibilities of its pixels. It sets
               the steps, the support and the radius of the tables of the beams, and their

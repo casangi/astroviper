@@ -22,14 +22,15 @@ module, inserts defaults, or modifies supplied configuration or arrays.
 | `cube` | `single_field` | Supported |
 | `continuum` | `single_field` | Supported |
 | `cube` | `mosaic` | Supported, with `beam_models` |
-| `continuum` | `mosaic` | Raises `NotImplementedError` |
+| `continuum` | `mosaic` | Supported, with `beam_models` |
 
 Every validator takes `ImagingMode(imaging_kind, field_layout)`. Continuum
 `mvc`/`mfs` specifies how continuum products are formed, independently of these
 axes. The default of the continuum entry points is `mvc`. The checks have no
 default: a configuration without `continuum_mode` and `imager`, as that of a
-function that both modes use, gets no check of a mode. What a mosaic needs is
-checked by the validator that owns the parameter, after a look at
+function that both modes use, gets no check of a mode. The functions of a continuum image
+with `beam_models` take the mode from the imager (`continuum_imaging_mode`). What a mosaic
+needs is checked by the validator that owns the parameter, after a look at
 `mode.field_layout`.
 
 ## Configuration boundaries
@@ -65,7 +66,7 @@ Python entry points that have no schema decorator. These non-mutating checks
 use `require_*` predicates. The three validators cover geometry, frequencies,
 weighting, algorithm compatibility, scales, gain, stopping controls, memory
 policies, backend capabilities, restoration, and output compatibility.
-Unsupported requested features raise, including the continuum of a mosaic,
+Unsupported requested features raise, including
 continuum MPI, continuum graph visualization, and cube global
 weighting. The cube Dask graph visualization and cube MPI setup remain supported.
 `field_name` is retained as a string or `None` in all driver interfaces. Delphi
@@ -76,8 +77,8 @@ A mosaic images all fields of its input and refuses a name.
 backend. `primary_beam_limit` accepts the inclusive interval `[0.0, 1.0]`.
 
 A gridder that applies a beam to the data (`applies_beam`: `aw_projection`,
-`a_projection`) needs `beam_models`. Functions without this parameter (the
-continuum, the PSF alone) refuse it. `check_wide_field_params` compares the
+`a_projection`) needs `beam_models`. A function without this parameter, such as that
+of the PSF alone, refuses it. `check_wide_field_params` compares the
 `mueller_selection` of its `gridding_kernel_params` with the receptors: linear
 ones need all 16 elements. `check_wide_field_data` refuses Jones matrices that
 depend on the elevation, a selection without the elements that take each
@@ -133,10 +134,11 @@ right after its PSF fit.
 
 Output requests must match the selected workflow and restoration products.
 Restored images and spectral products require `restore=True`; alpha products
-need at least two Taylor terms and beta at least three. Continuum-only keys are
-refused by cube imaging, and a continuum keep list cannot override
-`restoration_output`. All these relationships are checked before graph or output
-creation without changing the supplied configuration.
+need at least two Taylor terms and beta at least three. `n_taylor_terms` is a
+product of the setup with `beam_models`: it needs these, but no restoration.
+Continuum-only keys are refused by cube imaging, and a continuum keep list
+cannot override `restoration_output`. All these relationships are checked before
+graph or output creation without changing the supplied configuration.
 
 Numerical spectral and Hessian diagnostics use warning-level ToolVIPER log
 messages, so worker diagnostics follow the software stack's logging controls.
@@ -163,12 +165,20 @@ image (`check_max_point_sources`). Only a number that the caller gives is refuse
 100 where a list is possible and 0 elsewhere (`complete_cycle_control_params`,
 `can_have_point_sources`).
 
+Regions with their own PSFs (`psf_region_size`, at least one pixel and at most pi rad) are
+for a mosaic and for a continuum image with `beam_models`. The applications make them there
+if the key is absent. A processing function of the continuum has no such default: it gets the
+size, or the regions themselves in `setup_products`, where `regions_xds` and `read_region` need
+each other. A model update cleans them one after the other, so `clean_box` and
+`record_iteration_history` need `psf_region_size=None`. In another image all sources have the
+same PSF: it refuses a size.
+
 ## Beam models of the antennas
 
-`wide_field.py` has the checks for `beam_models`, in two parts:
+`wide_field.py` has the checks for `beam_models`, those of the parameters and those of
+the data:
 
-- `check_wide_field_params` belongs to `check_residual_update` and runs for cubes
-  only. `beam_params`, `beam_model_map`, `pointing`, `parallactic_angle_site`,
+- `check_wide_field_params` belongs to `check_residual_update`. `beam_params`, `beam_model_map`, `pointing`, `parallactic_angle_site`,
   `data_effects`, `sky_components` and `visibility_prediction_params` need
   `beam_models`. An unknown name in `data_effects` is refused, and `"channel_width"`
   together with `"hanning_smoothing"`.
@@ -178,6 +188,12 @@ image (`check_max_point_sources`). Only a number that the caller gives is refuse
   task needs `direction_reference`, because it makes its image before it loads the
   data. The image must not be larger than the sky, which finds a `cell_size` in
   degrees.
+- `check_wide_field_continuum_params` adds what only a continuum image has. The imager
+  must fit: `configured_imager` takes `imager` if it is there, else `continuum_mode`
+  and whether there are `beam_models`. `image_params['taylor_variable']` can be other
+  than `'frequency'` only with beam models. What has no use with them must have its
+  default: the model update approximation and the memory modes of MVC, the cache, the
+  acceleration, the keys of the round primary beam in `image_params`.
 - `check_wide_field_data` compares the data with the image, before anything
   changes. It needs one phase centre, at the centre of the image to 0.01 cell. A
   gridder with `applies_w_term = False` is refused if it leaves out more than 0.16
@@ -190,29 +206,44 @@ image (`check_max_point_sources`). Only a number that the caller gives is refuse
   Before the first write the application calls `check_data_effects`, which refuses an
   effect for which the data have no metadata. The check returns the attribute
   `measurement_equation` of the image, which tells how the image was made.
+- `check_image_channel_width` refuses an image channel of a continuum image whose data
+  cover more than 6.5 % of its frequency: the matrices of the weights have the beams of
+  one frequency for each image channel. The application makes these image channels itself
+  (`make_frequency_groups`). `check_spectral_sampling` counts them, not the channels of the
+  data: those with data before the first write, and those with weights after the setup. Then
+  a `restoring_beam` that does not contain the clean beam is refused, too, because this beam
+  is not known before. The other checks come before the first write, also the one of the
+  memory (`continuum_task_memory.py` of the application).
 
-Both call `resolve_visibility_prediction_params`, which has the defaults of the
-prediction of the sky model. The degridder needs a table of the Jones matrices, as a
+`check_wide_field_params` and `check_wide_field_data` call
+`resolve_visibility_prediction_params`, which has the defaults of the prediction of the
+sky model. The degridder needs a table of the Jones matrices, as a
 gridder with `mueller_selection`: `predict="gridded"` is refused where there can be
-none, and `None` takes the exact sum there. The second check also computes how large
+none, and `None` takes the exact sum there. The check of the data also computes how large
 the table would be, with the beams at the lowest frequency of the image. If the model
 can have more than `n_dft_pixels` (`most_model_pixels`) and there can be no table, a
-warning says why. The record says which prediction it is (`prediction`).
+warning says why. The record says which prediction it is (`prediction`), and with how many
+pixels in the exact sum (`n_dft_pixels`). The default of this number depends on the
+visibilities of a whole channel, which only this check knows: `prediction_params_of_tasks`
+takes it from the record for all tasks. A continuum image needs two tables at a time, at the
+frequency of each of its channels. If one channel can have none, the whole run takes the
+exact sum.
 
-A mosaic (`mosaic.py`, called from the two parts) has other rules:
+A mosaic (`mosaic.py`, called from these two checks) has other rules:
 
 - `beam_models` must be given, the gridder must apply a beam and the weighting must
   be natural. `exact_psf_subtraction` is refused, because each source has its own PSF,
   and so is `find_continuum_first_round`.
-- Only a mosaic has regions with their own PSFs (`psf_region_size`, at least one pixel and
-  at most pi rad). They are the default. A model update cleans them one after the other, so
-  `clean_box` and `record_iteration_history` need `psf_region_size=None`.
 - The phase centres can be anywhere. But in each channel the beam of at least one
   pointing must reach the image, or `phase_direction` is wrong.
   `find_times_that_reach_image` finds the integrations that a channel uses. Those that
   no channel uses are only counted: they are not a part of the check.
 - The w term is that of the baselines about the tangent point, at the distance from a
   phase centre.
+- In a graph of a continuum image a task can have a part of the data, without a beam that
+  others have. `find_times_that_reach_image` then takes the `beam_radius` that the setup has
+  found with all data of the image channel. A part of which nothing reaches the image is no
+  error.
 
 `check_input_storage` refuses to switch off the pointing table of a Measurement Set v2
 (`msv2_open_options`) that is to be used.

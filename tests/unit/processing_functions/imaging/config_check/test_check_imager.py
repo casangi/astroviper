@@ -3,27 +3,20 @@
 import pytest
 
 from astroviper.processing_functions.imaging.config_check import (
+    CONTINUUM_MOSAIC,
     CONTINUUM_SINGLE_FIELD,
     CUBE_MOSAIC,
     CUBE_SINGLE_FIELD,
-    ImagingMode,
 )
 from astroviper.processing_functions.imaging.config_check.common import (
     configured_imager,
+    continuum_imaging_mode,
     makes_channel_images,
 )
 from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
     check_imager,
 )
-from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
-    ImagerContinuumMvcSingleField,
-)
 from astroviper.processing_functions.imaging.imager_registry import IMAGERS
-
-
-class _ImagerContinuumMosaic(ImagerContinuumMvcSingleField):
-    name = "continuum_mvc_mosaic"
-    field_layout = "mosaic"
 
 
 @pytest.mark.parametrize(
@@ -38,7 +31,8 @@ class _ImagerContinuumMosaic(ImagerContinuumMvcSingleField):
             "cube_single_field",
             "continuum",
             "imager must be one of ('continuum_single_field', "
-            "'continuum_mvc_single_field').",
+            "'continuum_mvc_single_field', 'continuum_mvc_wide_field', "
+            "'continuum_mvc_mosaic').",
         ),
     ],
 )
@@ -49,14 +43,17 @@ def test_an_imager_of_another_kind_is_refused(imager, imaging_kind, message):
 
 
 def test_a_mode_is_supported_when_an_imager_of_it_is_registered(monkeypatch):
-    mosaic = ImagingMode("continuum", "mosaic")
+    CONTINUUM_MOSAIC.require_supported()
+    monkeypatch.delitem(IMAGERS, "continuum_mvc_mosaic")
     with pytest.raises(NotImplementedError, match="continuum mosaic imaging"):
-        mosaic.require_supported()
-    monkeypatch.setitem(IMAGERS, "continuum_mvc_mosaic", _ImagerContinuumMosaic)
-    mosaic.require_supported()
-    check_imager("continuum_mvc_mosaic", imaging_kind="continuum")
-    config = {"continuum_mode": "mvc"}
-    assert configured_imager(config, mode=mosaic) is _ImagerContinuumMosaic
+        CONTINUUM_MOSAIC.require_supported()
+
+
+def test_the_mode_of_a_continuum_imager():
+    assert continuum_imaging_mode("continuum_mvc_mosaic") == CONTINUUM_MOSAIC
+    assert continuum_imaging_mode("continuum_mvc_wide_field") == CONTINUUM_SINGLE_FIELD
+    with pytest.raises(ValueError, match="imager must be one of"):
+        continuum_imaging_mode("cube_mosaic")
 
 
 @pytest.mark.parametrize(
@@ -78,6 +75,11 @@ def test_a_mode_is_supported_when_an_imager_of_it_is_registered(monkeypatch):
             {"imager": "continuum_mvc_single_field"},
             CONTINUUM_SINGLE_FIELD,
             "continuum_mvc_single_field",
+        ),
+        (
+            {"continuum_mode": "mvc", "beam_models": []},
+            CONTINUUM_MOSAIC,
+            "continuum_mvc_mosaic",
         ),
     ],
 )

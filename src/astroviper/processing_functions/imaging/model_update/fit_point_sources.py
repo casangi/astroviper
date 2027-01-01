@@ -897,7 +897,7 @@ def _new_places(residual, model, mask, known, levels, is_active, n_free, channel
                 continue
             found, _, offset = look_for_point_sources(
                 whole[None],
-                np.zeros((1, *whole.shape)),
+                np.zeros((1, 1)),
                 np.ravel_multi_index(top[:, None], whole.shape),
                 channel.ring,
             )

@@ -435,6 +435,21 @@ class TestMaskOfOnePlane:
         assert xds.MASK.values[0, 0, :, 40, 60].tolist() == [True, False]
         assert xds.MASK.values[0, 0, :, 70, 20].tolist() == [False, True]
 
+    def test_the_peak_that_the_caller_gives(self):
+        """That of the plane changes nothing. With a higher one, as that of another Taylor
+        term, the source is only as high as a sidelobe."""
+        residual = noise_plane() + gaussian((40, 40), 50.0)
+        masks = []
+        for peak in (None, np.abs(residual).max(), 500.0):
+            xds = image(residual)
+            make_auto_mask(
+                xds, {}, peak=None if peak is None else np.full((1, 1, 1), peak)
+            )
+            masks.append(plane_mask(xds))
+        np.testing.assert_array_equal(masks[0], masks[1])
+        assert masks[0][40, 40]
+        assert not masks[2].any()
+
     def test_a_plane_without_finite_pixels_stays_empty(self):
         xds = image(np.full((N, N), np.nan))
         stopped = make_auto_mask(xds, {})

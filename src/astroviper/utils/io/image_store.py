@@ -98,6 +98,12 @@ imaging_data_variables_and_dims_double_precision = {
         "dtype": "<f8",
         "name": "BETA",
     },
+    # How many Taylor terms are good enough at a pixel. XRADIO has no schema for it.
+    "n_taylor_terms": {
+        "dims": continuum_spectral_product_dims,
+        "dtype": "|u1",
+        "name": "N_TAYLOR_TERMS",
+    },
     "sky": {"dims": full_dims_lm, "dtype": "<f8", "name": "SKY"},
     "mask": {
         "dims": full_dims_lm,
@@ -203,6 +209,7 @@ imaging_data_variable_data_group_roles = {
     "point_spread_function": ("residual", "point_spread_function"),
     "primary_beam": ("residual", "primary_beam"),
     "mask": ("residual", "mask"),
+    "n_taylor_terms": ("residual", "n_taylor_terms"),
     "uv_sampling": ("residual", "uv_sampling"),
     "uv_sampling_normalization": ("residual", "uv_sampling_normalization"),
     "visibility": ("residual", "visibility"),
@@ -882,3 +889,72 @@ def create_empty_data_variables_on_disk(
             import toolviper.utils.logger as logger
 
             logger.warning(f"record_shard_ost_map failed ({exc}); continuing.")
+
+
+def write_image_planes(
+    image_store, img_xds, names, stokes, compressor=None, io_engine="chunk"
+):
+    """Write some Stokes planes of a continuum image, each term and plane as one chunk.
+
+    So an image can be made and written plane after plane, and another plane never has to be
+    read. One node at a time writes a variable: the array is made with its first planes and
+    has the attributes of the variable.
+
+    Parameters
+    ----------
+    image_store : str
+        A Zarr store.
+    img_xds : xarray.Dataset
+        With Stokes parameters that are neighbours in ``stokes``.
+    names : sequence of str
+        Variables that end in ``(l, m)`` and have the axis ``polarization``.
+    stokes : list of str
+        All Stokes parameters of the image store.
+    compressor : object, optional
+        As for :func:`create_empty_data_variables_on_disk`.
+    io_engine : {"chunk", "xradio"}, optional
+        As for :func:`write_result_chunk`.
+    """
+    import numpy as np
+    import xarray as xr
+    import zarr
+
+    first = stokes.index(img_xds.polarization.values[0])
+    found = zarr.open_group(image_store, mode="r", use_consolidated=False)
+    definitions, sizes = {}, {}
+    for name in names:
+        variable = img_xds[name]
+        if name not in found:
+            is_bool = variable.dtype.kind == "b"
+            definitions[name] = {
+                "dims": list(variable.dims),
+                "dtype": "|i1" if is_bool else variable.dtype.str,
+                "name": name,
+                "attrs": {**variable.attrs, **({"dtype": "bool"} if is_bool else {})},
+            }
+            sizes |= variable.sizes
+    if definitions:
+        sizes["polarization"] = len(stokes)
+        create_empty_data_variables_on_disk(
+            image_store,
+            list(definitions),
+            sizes,
+            None,
+            compressor,
+            None,
+            definitions,
+            image_chunking=dict.fromkeys(set(sizes) - {"l", "m"}, 1),
+        )
+    for name in names:
+        axes = img_xds[name].dims[:-2]
+        for index in np.ndindex(img_xds[name].shape[:-2]):
+            place = dict(zip(axes, index, strict=True))
+            plane = img_xds[name].isel({axis: [n] for axis, n in place.items()})
+            place["polarization"] += first
+            write_result_chunk(
+                io_engine,
+                image_store,
+                [name],
+                {axis: {"slice": slice(n, n + 1)} for axis, n in place.items()},
+                xr.Dataset({name: plane.variable}),
+            )

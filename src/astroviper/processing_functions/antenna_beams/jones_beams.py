@@ -5,7 +5,8 @@ Beam models are described in
 
 * :func:`pack_beam_models` flattens a list of models into the plain arrays that
   the visibility kernels take, resolved to the channels of the data;
-  :func:`beam_without_end` takes the end from such a model, and
+  :func:`beam_at_frequencies` takes such a model to other frequencies,
+  :func:`beam_without_end` takes the end from it, and
   :func:`aperture_diameters` gives the diameters of its aperture;
 * :func:`sample_jones` gives the Jones matrix of a packed model in the basis of
   the receptors, at directions in the frame of the antenna, and
@@ -35,7 +36,9 @@ from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 from astroviper.processing_functions.antenna_beams.aperture_models import (
     FREQUENCY_INTERPOLATIONS,
+    aperture_model_at_frequencies,
     aperture_model_response,
+    ellipse_diameters,
     pack_aperture_model,
 )
 from astroviper.processing_functions.antenna_beams.beam_models import beam_model_kind
@@ -43,6 +46,7 @@ from astroviper.processing_functions.antenna_beams.jones_beams_cpp import (
     sample_jones_cpp,
 )
 from astroviper.processing_functions.antenna_beams.symmetric_beams import (
+    nearest_frequency_index,
     outside_beam_cut,
     pack_symmetric_beam_model,
     symmetric_beam_response,
@@ -290,26 +294,58 @@ def join_packed_models(packed_models: Sequence[dict], frequency: np.ndarray) -> 
     return joined
 
 
-def aperture_diameters(packed_model: dict) -> tuple[float, float]:
+def beam_at_frequencies(packed_model: dict, frequency: np.ndarray) -> dict:
+    """A packed beam model at other frequencies than those that it was packed for.
+
+    Parameters
+    ----------
+    packed_model : dict
+        One element of :func:`pack_beam_models`.
+    frequency : np.ndarray, [n_frequency], Hz
+        Between the channels of ``packed_model``.
+
+    Returns
+    -------
+    dict
+        An aperture model is interpolated linearly between its channels
+        (:func:`~astroviper.processing_functions.antenna_beams.aperture_models.aperture_model_at_frequencies`),
+        a beam polynomial takes the coefficients of the nearest channel, and an analytic
+        model holds for every frequency.
+    """
+    frequency = np.atleast_1d(np.asarray(frequency, dtype=np.float64))
+    if packed_model["kind"] == "aperture":
+        return aperture_model_at_frequencies(packed_model, frequency)
+    if packed_model["kind"] == "polynomial":
+        nearest = nearest_frequency_index(frequency, packed_model["frequency"])
+        return join_packed_models(
+            [packed_model_at_channels(packed_model, nearest)], frequency
+        )
+    return packed_model
+
+
+def aperture_diameters(
+    packed_model: dict, at_all_frequencies: bool = False
+) -> tuple[float, float]:
     """The smallest and the largest diameter of the aperture of an antenna.
 
     Parameters
     ----------
     packed_model : dict
         One element of :func:`pack_beam_models`.
+    at_all_frequencies : bool, optional
+        True: over all frequencies of the beam model, the same numbers whatever channels
+        it was packed for. False (default): over these channels.
 
     Returns
     -------
     tuple of float, m
-        Over the channels, elevations and directions of an aperture model.
+        Over the elevations and directions of an aperture model, too.
     """
     if packed_model["kind"] != "aperture":
         return packed_model["dish_diameter"], packed_model["dish_diameter"]
-    radius, axis_ratio = packed_model["radius"], packed_model["axis_ratio"]
-    return (
-        2.0 * float(np.min(radius * np.minimum(axis_ratio, 1.0))),
-        2.0 * float(np.max(radius * np.maximum(axis_ratio, 1.0))),
-    )
+    if at_all_frequencies:
+        return packed_model["diameters"]
+    return ellipse_diameters(packed_model["radius"], packed_model["axis_ratio"])
 
 
 def sample_jones(

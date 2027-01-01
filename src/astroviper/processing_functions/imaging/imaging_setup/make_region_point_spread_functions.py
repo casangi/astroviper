@@ -1,4 +1,4 @@
-"""The point spread function of each region of a mosaic."""
+"""The regions of an image, and the point spread function of each region of a mosaic."""
 
 from itertools import pairwise
 
@@ -27,6 +27,9 @@ from astroviper.processing_functions.imaging.config_check.param_check_model_upda
 from astroviper.processing_functions.imaging.model_update.subtract_response import (
     cut_psf,
 )
+from astroviper.processing_functions.imaging.normalization.taylor_normalization import (
+    count_orthonormal_terms,
+)
 from astroviper.processing_functions.imaging.normalization.weight_matrix import (
     flat_noise_stokes_i,
 )
@@ -36,6 +39,7 @@ from astroviper.processing_functions.imaging.residual_update.make_residual_image
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     get_frequency_map,
 )
+from astroviper.processing_functions.imaging.utils.taylor_planes import plane_zero
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     image_reference_direction,
 )
@@ -61,6 +65,17 @@ _WINDOW_MAJOR_AXES = 8
 # source can be as strong as its main lobe: a model update that cleans below them takes them
 # for sources if the window does not hold them.
 _WHOLE_PSF_PIXELS = 2**23
+# With more than one channel the Taylor functions are stored one region at a time. So
+# they stay whole up to this many bytes for all regions and orders, less than half of what the
+# windows of an image of 7200 x 7200 pixels take with two Taylor terms. An image of 745 x 745
+# pixels with 56 regions and three terms is just below it.
+_WHOLE_FUNCTIONS_BYTES = 2_500_000_000
+# A PSF whose RMS beyond the window is larger than this part of its peak has strong side lobes
+# there. In tests with 20 sources without noise a snapshot of the VLA in its D configuration, two
+# integrations of 8 channels, had 0.023. With windows two of ten fields ended above 1e-6 of the
+# brightest source and six had false components, with whole functions none. Arrays and times with
+# 0.012 or less had neither.
+_LARGEST_RMS_BEYOND_WINDOW = 0.02
 # The main lobe is fitted and subtracted in this many pixels.
 _MAIN_LOBE_PIXELS = 256
 
@@ -131,8 +146,166 @@ def region_squares(img_xds, psf_region_size):
     )
 
 
+def make_regions(
+    img_xds,
+    psf_region_size,
+    primary_beam_limit,
+    taylor_normalization_xds=None,
+    processing_function_threads=1,
+    *,
+    image_data_group_name="residual",
+):
+    """Divide an image into the regions that a model update cleans with their own PSFs.
+
+    The image is divided into squares. A square in which ``PRIMARY_BEAM`` reaches
+    ``primary_beam_limit`` is a region with the PSF of a source at one place in it: at the
+    pixel nearest to the mean place of these pixels, weighted with ``PRIMARY_BEAM``. At the
+    edge of a mosaic the middle of a square may see nothing. Another square takes the PSF of
+    the nearest region.
+
+    In a continuum image the source is at the nearest of the pixels with the most Taylor
+    terms. Otherwise a model update could not clean the last terms of the others.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image with one time, ``PRIMARY_BEAM`` and the clean beam. It stays as it is.
+    psf_region_size : float, rad
+        Largest side of a square, before it is rounded to pixels.
+    primary_beam_limit : float
+        The smallest ``PRIMARY_BEAM`` where a pixel can be cleaned, as for the clean mask.
+    taylor_normalization_xds : xarray.Dataset, optional
+        For a continuum image with Taylor terms: from
+        :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`.
+    processing_function_threads : int, optional
+        Threads that count the Taylor terms.
+    image_data_group_name : str, optional
+        Data group of the image with the primary beam and the clean beam.
+
+    Returns
+    -------
+    xarray.Dataset
+        - ``SQUARE_PIXELS`` ``(square, 4)``: the squares that cover the image, each with its
+          first pixel and the one after its last along ``l``, and the same along ``m``.
+        - ``SQUARE_OF_REGION`` ``(region)``: the square of each region.
+        - ``REGION_CENTER_PIXEL`` ``(frequency, region, 2)``: the pixel of the source along
+          ``l`` and ``m``, -1 in a channel in which the region has no PSF. A continuum image
+          has one channel.
+        - ``REGION_OF_SQUARE`` ``(frequency, square)``: the region whose PSF a square takes.
+        - ``HALF_WINDOW_PIXELS`` ``(frequency, 2)``: half of the pixels of the window of a
+          PSF along ``l`` and ``m``. The window is three regions wide, or 16 major axes of
+          the clean beam if that is more. It holds the whole PSF, which is twice as wide as
+          the image, if all regions take at most 32 MB per channel. With several channels
+          in a continuum image the limit is 2.5 GB for all Taylor orders. If its PSF
+          has strong side lobes beyond its window, a warning tells how strong they are.
+
+        The coordinates ``l_window`` and ``m_window`` of the PSFs are the offsets from their
+        peak in rad, for the largest window. The peak is at the pixel ``n // 2``.
+
+    Raises
+    ------
+    ValueError
+        If ``psf_region_size`` is smaller than a pixel.
+    """
+    data_group = img_xds.attrs["data_groups"][image_data_group_name]
+
+    def of_channels(role):
+        """``[frequency, polarization, ...]`` of a role of the data group."""
+        product = img_xds[data_group[role]].isel(time=0)
+        if "frequency" not in product.dims:
+            # A continuum image has the axis of the Taylor orders instead.
+            product = plane_zero(product).expand_dims("frequency")
+        return product.transpose("frequency", "polarization", ...)
+
+    squares = region_squares(img_xds, psf_region_size)
+    n_taylor_terms = n_terms_of_pixels = None
+    if taylor_normalization_xds is not None:
+        n_taylor_terms = taylor_normalization_xds.sizes["taylor_term"]
+        n_terms_of_pixels = count_orthonormal_terms(
+            taylor_normalization_xds, img_xds, processing_function_threads
+        )
+    # The primary beam is the same in all polarization planes.
+    primary_beam = of_channels("primary_beam")[:, 0].transpose("frequency", "l", "m")
+    center = _source_pixels(
+        primary_beam.values, squares, primary_beam_limit, n_terms_of_pixels
+    )
+    has_source = center[..., 0] >= 0
+    # An image without any data keeps one region, whose PSF is 0.
+    kept = np.flatnonzero(has_source.any(axis=0)) if has_source.any() else [0]
+    center, has_source = center[:, kept], has_source[:, kept]
+
+    step = np.array([np.diff(img_xds[axis].values[:2]).item() for axis in ("l", "m")])
+    clean_beam = of_channels("beam_fit_params_point_spread_function").values
+    # A fit that failed gives no number.
+    major = np.nan_to_num(clean_beam[..., 0]).max(axis=1)
+    n_channels = (
+        None
+        if taylor_normalization_xds is None
+        else taylor_normalization_xds.sizes["image_channel"]
+    )
+    n_half = np.array(
+        [
+            _half_window(squares, beam / np.abs(step), n_taylor_terms, n_channels)
+            for beam in major
+        ]
+    )
+    if n_taylor_terms is not None:
+        psf = of_channels("point_spread_function")[0, 0].transpose("l", "m")
+        _warn_of_side_lobes_beyond(psf.values, n_half[0])
+    n_l, n_m = n_half.max(axis=0)
+    return xr.Dataset(
+        {
+            "SQUARE_PIXELS": (("square", "l_m_limit"), squares),
+            "SQUARE_OF_REGION": ("region", kept),
+            "REGION_CENTER_PIXEL": (("frequency", "region", "lm"), center),
+            "REGION_OF_SQUARE": (
+                ("frequency", "square"),
+                _nearest_region(squares, center, has_source),
+            ),
+            "HALF_WINDOW_PIXELS": (("frequency", "lm"), n_half),
+        },
+        coords={
+            "frequency": img_xds.frequency.values,
+            "l_window": step[0] * np.arange(-n_l, n_l),
+            "m_window": step[1] * np.arange(-n_m, n_m),
+        },
+    )
+
+
+def _warn_of_side_lobes_beyond(psf, n_half):
+    """One warning if the side lobes of a PSF ``[l, m]`` of the image are strong beyond the
+    window of the regions, which has ``n_half`` ``[2]`` pixels on each side of the peak. Without
+    pixels of the PSF there nothing is known of them."""
+    middle = np.array(psf.shape) // 2
+    peak = abs(psf[tuple(middle)])
+    first, last = np.maximum(middle - n_half, 0), np.minimum(middle + n_half, psf.shape)
+    rows = psf[first[0] : last[0]]
+    beyond = psf[: first[0]], psf[last[0] :], rows[:, : first[1]], rows[:, last[1] :]
+    n_beyond = sum(part.size for part in beyond)
+    if not n_beyond or not peak > 0:
+        return
+    # In double precision, and without a copy of the PSF.
+    squares = sum(np.einsum("lm,lm->", part, part, dtype=np.float64) for part in beyond)
+    rms = np.sqrt(squares / n_beyond) / peak
+    if rms > _LARGEST_RMS_BEYOND_WINDOW:
+        logger.warning(
+            f"The point spread function of this image has an RMS of {rms:.3f} of its peak "
+            f"farther than {n_half[0]} pixels along l or {n_half[1]} along m from it, where "
+            "the functions of the regions end. Model updates can take what bright sources "
+            "leave there for sources. More channels or integrations make it smaller. A "
+            "smaller image or fewer regions (a larger psf_region_size) can keep the whole "
+            "functions."
+        )
+
+
 def region_psf_bytes(
-    img_xds, psf_region_size, beam_radius, pointing_lm, beam_major_pixels=10.0
+    img_xds,
+    psf_region_size,
+    beam_radius,
+    pointing_lm,
+    beam_major_pixels=10.0,
+    *,
+    n_taylor_terms=None,
 ):
     """The size of the PSFs of the regions, before they are made. An application needs it for
     the number of its tasks.
@@ -149,12 +322,15 @@ def region_psf_bytes(
     beam_major_pixels : float, optional
         Major axis (FWHM) of the clean beam in pixels, which is not known before the run. It
         counts only for regions of a few beams.
+    n_taylor_terms : int or None, optional
+        For a continuum image. Its regions have functions of all orders of the Taylor terms,
+        and larger ones stay whole. ``None`` for an image cube.
 
     Returns
     -------
     n_bytes : int
-        Bytes for one channel, with a PSF for each square that a beam reaches. The limit of
-        the primary beam can leave out some of them.
+        Bytes for one channel, or for all orders of a continuum image, with a PSF for each
+        square that a beam reaches. The limit of the primary beam can leave out some of them.
     psf_shape : tuple of int
         Pixels of the window of a PSF along ``l`` and ``m``.
     """
@@ -166,18 +342,31 @@ def region_psf_bytes(
     beyond = np.abs(pointing_lm[:, None] - middle) - 0.5 * (last - first) * abs(cell)
     distance = np.hypot(*np.moveaxis(np.maximum(beyond, 0.0), -1, 0))
     n_region = np.count_nonzero((distance < beam_radius).any(axis=0))
-    psf_shape = tuple(2 * _half_window(squares, beam_major_pixels))
-    n_bytes = n_region * np.prod(psf_shape) * np.dtype(np.float32).itemsize
+    psf_shape = tuple(
+        2
+        * _half_window(
+            squares, beam_major_pixels, n_taylor_terms, img_xds.sizes.get("frequency")
+        )
+    )
+    n_order = 1 if n_taylor_terms is None else 2 * n_taylor_terms - 1
+    n_bytes = n_region * n_order * np.prod(psf_shape) * np.dtype(np.float32).itemsize
     return int(n_bytes), psf_shape
 
 
-def _half_window(squares, beam_major_pixels):
+def _half_window(squares, beam_major_pixels, n_taylor_terms=None, n_channels=None):
     """``[2]`` half of the pixels of the window of a PSF along ``l`` and ``m``. The major axis
-    (FWHM) of the clean beam in pixels is one number, or one for each axis."""
+    (FWHM) of the clean beam in pixels is one number, or one for each axis. A continuum image
+    has a number of Taylor terms."""
     first, last = squares[:, ::2], squares[:, 1::2]
     # No two pixels of the image are farther from each other.
     whole = np.max(last, axis=0)
-    if len(squares) * np.prod(2 * whole) <= _WHOLE_PSF_PIXELS:
+    n_most = _WHOLE_PSF_PIXELS
+    # A single channel with one term has the same PSF extent as a plane of a cube.
+    if n_taylor_terms is not None and (n_channels, n_taylor_terms) != (1, 1):
+        # The functions of all orders, in single precision.
+        n_most = _WHOLE_FUNCTIONS_BYTES / (4 * (2 * n_taylor_terms - 1))
+    # An application knows the number of squares before the run, but not that of the regions.
+    if len(squares) * np.prod(2 * whole) <= n_most:
         return whole
     n_half = np.maximum(
         0.5 * _WINDOW_REGIONS * np.max(last - first, axis=0),
@@ -211,11 +400,7 @@ def make_region_point_spread_functions(
     like the data, so this PSF has what the residual image has. Only what the beams take from
     Stokes I into the cross-hands and back is not in it: the square of the leakage.
 
-    The image is divided into squares. A square in which ``PRIMARY_BEAM`` reaches
-    ``primary_beam_limit`` is a region with its own PSF, and its source is at the pixel
-    nearest to the mean place of these pixels, weighted with ``PRIMARY_BEAM``: at the edge
-    of a mosaic the middle of a square may see nothing. Another square takes the PSF of the
-    nearest region.
+    The regions and the places of their sources are those of :func:`make_regions`.
 
     Parameters
     ----------
@@ -223,7 +408,7 @@ def make_region_point_spread_functions(
         Measurement Sets ``{name: node}`` as they are imaged, with the imaging weights and
         ``tangent_plane_geometry_xds``. They stay as they are.
     img_xds : xarray.Dataset
-        Image with one time, ``PRIMARY_BEAM`` and the clean beam. It stays as it is.
+        As for :func:`make_regions`.
     image_params : dict
         ``fft_padding`` for the gridder.
     setup_products : dict
@@ -231,9 +416,8 @@ def make_region_point_spread_functions(
         :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`
         with the ``margin`` from :func:`region_margin`.
     psf_region_size : float, rad
-        Largest side of a square, before it is rounded to pixels.
     primary_beam_limit : float
-        The smallest ``PRIMARY_BEAM`` where a pixel can be cleaned, as for the clean mask.
+        As for :func:`make_regions`.
     ms_data_group_in_name : str
         Data group of the Measurement Sets that is imaged.
     processing_function_threads : int, optional
@@ -256,6 +440,8 @@ def make_region_point_spread_functions(
     Returns
     -------
     xarray.Dataset
+        That of :func:`make_regions`, with
+
         - ``POINT_SPREAD_FUNCTION`` ``(time, frequency, region, l_window, m_window)``,
           float32: 1 at its peak, the pixel ``n // 2`` of both axes. The coordinates
           ``l_window`` and ``m_window`` are the offsets from it in rad. The window is three
@@ -265,11 +451,6 @@ def make_region_point_spread_functions(
           the image.
         - ``MAX_SIDELOBE_POINT_SPREAD_FUNCTION`` ``(time, frequency, region)``, a part of
           the peak.
-        - ``REGION_CENTER_PIXEL`` ``(frequency, region, 2)``: the pixel of the source along
-          ``l`` and ``m``, -1 in a channel in which the region has no PSF (it is 0 then).
-        - ``SQUARE_PIXELS`` ``(square, 4)``: the squares that cover the image, each with its
-          first pixel and the one after its last along ``l``, and the same along ``m``.
-        - ``REGION_OF_SQUARE`` ``(frequency, square)``: the region whose PSF a square takes.
 
     Raises
     ------
@@ -277,28 +458,26 @@ def make_region_point_spread_functions(
         If ``psf_region_size`` is smaller than a pixel.
     """
     axes = [img_xds[axis].values for axis in ("l", "m")]
-    squares = region_squares(img_xds, psf_region_size)
-    data_group = img_xds.attrs["data_groups"][image_data_group_name]
-    # The primary beam is the same in all polarization planes.
-    primary_beam = img_xds[data_group["primary_beam"]].isel(time=0, polarization=0)
-    primary_beam = primary_beam.transpose("frequency", "l", "m").values
-    center = _source_pixels(primary_beam, squares, primary_beam_limit)
+    n_pixel = np.array([axis.size for axis in axes])
+    regions_xds = make_regions(
+        img_xds,
+        psf_region_size,
+        primary_beam_limit,
+        image_data_group_name=image_data_group_name,
+    )
+    center, n_half = (
+        regions_xds[name].values
+        for name in ("REGION_CENTER_PIXEL", "HALF_WINDOW_PIXELS")
+    )
     has_source = center[..., 0] >= 0
-    # An image without any data keeps one region, whose PSF is 0.
-    kept = np.flatnonzero(has_source.any(axis=0)) if has_source.any() else [0]
-    center, has_source = center[:, kept], has_source[:, kept]
     n_channel, n_region = has_source.shape
     logger.debug(f"PSFs of {n_region} regions in {n_channel} channels of the image")
 
-    # An even number of pixels for each channel; the array has the largest one.
-    n_pixel = np.array([axis.size for axis in axes])
-    cell = np.array([abs(axis[1] - axis[0]) for axis in axes])
-    clean_beam = img_xds[data_group["beam_fit_params_point_spread_function"]].values
-    # A fit that failed gives no number.
-    major = np.nan_to_num(clean_beam[0, :, :, 0]).max(axis=1)
-    n_half = np.array(
-        [_half_window(squares, of_channel / cell) for of_channel in major]
-    )
+    square_of_region = regions_xds.SQUARE_PIXELS.values[
+        regions_xds.SQUARE_OF_REGION.values
+    ]
+
+    # The array has the largest window of the channels.
     n_l, n_m = n_center = n_half.max(axis=0)
     psf = np.zeros((1, n_channel, n_region, 2 * n_l, 2 * n_m), np.float32)
     side_lobe = np.zeros((1, n_channel, n_region))
@@ -337,7 +516,7 @@ def make_region_point_spread_functions(
             place, half = center[channel, region], n_half[channel]
             # The first pixel of the window and the one after its last: from the first
             # pixel of the image, seen from the last one of the region, to the reverse.
-            first_in_region, after_region = squares[kept[region]].reshape(2, 2).T
+            first_in_region, after_region = square_of_region[region].reshape(2, 2).T
             first = place - np.minimum(half, after_region - 1)
             last = place + np.minimum(half, n_pixel - first_in_region)
             window = tuple(
@@ -366,36 +545,22 @@ def make_region_point_spread_functions(
                 kernels=kernels,
             )
             _release(of_channel)
-            side_lobe[0, channel, region] = _largest_side_lobe(
+            _, side_lobe[0, channel, region] = fit_main_lobe(
                 psf[0, channel, region],
                 [axis[1] - axis[0] for axis in axes],
                 psf_fitting_method,
             )
     _release(ps_xdt)
 
-    return xr.Dataset(
-        {
-            "POINT_SPREAD_FUNCTION": (
-                ("time", "frequency", "region", "l_window", "m_window"),
-                psf,
-            ),
-            "MAX_SIDELOBE_POINT_SPREAD_FUNCTION": (
-                ("time", "frequency", "region"),
-                side_lobe,
-            ),
-            "REGION_CENTER_PIXEL": (("frequency", "region", "lm"), center),
-            "SQUARE_PIXELS": (("square", "l_m_limit"), squares),
-            "REGION_OF_SQUARE": (
-                ("frequency", "square"),
-                _nearest_region(squares, center, has_source),
-            ),
-        },
-        coords={
-            "time": img_xds.time.values,
-            "frequency": img_xds.frequency.values,
-            "l_window": (axes[0][1] - axes[0][0]) * np.arange(-n_l, n_l),
-            "m_window": (axes[1][1] - axes[1][0]) * np.arange(-n_m, n_m),
-        },
+    return regions_xds.assign_coords(time=img_xds.time.values).assign(
+        POINT_SPREAD_FUNCTION=(
+            ("time", "frequency", "region", "l_window", "m_window"),
+            psf,
+        ),
+        MAX_SIDELOBE_POINT_SPREAD_FUNCTION=(
+            ("time", "frequency", "region"),
+            side_lobe,
+        ),
     )
 
 
@@ -414,9 +579,10 @@ def _release(ps_xdt):
         release_data_tree(ms_xdt)
 
 
-def _source_pixels(primary_beam, squares, primary_beam_limit):
+def _source_pixels(primary_beam, squares, primary_beam_limit, n_taylor_terms=None):
     """The pixel of the source of each square in each channel, ``[channel, square, 2]``,
-    -1 where no pixel of the square is above the limit."""
+    -1 where no pixel of the square is above the limit. ``n_taylor_terms`` ``[l, m]`` is the
+    number of Taylor terms at each pixel."""
     center = np.full((len(primary_beam), len(squares), 2), -1)
     for channel, square in np.ndindex(center.shape[:2]):
         first_l, last_l, first_m, last_m = squares[square]
@@ -424,6 +590,9 @@ def _source_pixels(primary_beam, squares, primary_beam_limit):
         pixels = np.argwhere(primary_beam_support(part, primary_beam_limit))
         if len(pixels):
             mean = np.average(pixels, axis=0, weights=part[tuple(pixels.T)])
+            if n_taylor_terms is not None:
+                n_terms = n_taylor_terms[tuple((pixels + (first_l, first_m)).T)]
+                pixels = pixels[n_terms == n_terms.max()]
             nearest = np.argmin(np.sum((pixels - mean) ** 2, axis=1))
             center[channel, square] = pixels[nearest] + (first_l, first_m)
     return center
@@ -584,10 +753,27 @@ def _image_of_source(
     return image
 
 
-def _largest_side_lobe(psf, cell, psf_fitting_method):
-    """The largest side lobe of a PSF ``[l, m]``: the largest absolute value that is left
-    when the fitted main lobe is subtracted, as for the PSF of the image. ``cell`` are the
-    two steps of the pixels in rad."""
+def fit_main_lobe(psf, cell, psf_fitting_method="astroviper"):
+    """The main lobe and the largest side lobe of the PSF of a region.
+
+    Parameters
+    ----------
+    psf : numpy.ndarray, [l, m]
+        With its peak at the pixel ``n // 2`` of each axis.
+    cell : sequence of float, [2], rad
+        The steps of the pixels along ``l`` and ``m``.
+    psf_fitting_method : str, optional
+        ``fitting_method`` of
+        :func:`~astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit.point_spread_function_gaussian_fit`.
+
+    Returns
+    -------
+    beam : numpy.ndarray, [3], rad
+        ``[major, minor, pa]`` of the fitted Gaussian: FWHM and position angle.
+    side_lobe : float
+        The largest absolute value that is left when the Gaussian is subtracted, as for the
+        PSF of the image.
+    """
     n_pixel = np.minimum(_MAIN_LOBE_PIXELS, psf.shape)
     fit_xds = xr.Dataset(
         {
@@ -618,9 +804,10 @@ def _largest_side_lobe(psf, cell, psf_fitting_method):
         psf[:, :first_m],
         psf[:, first_m + n_pixel[1] :],
     )
-    return max(
+    side_lobe = max(
         [
             fit_xds.MAX_SIDELOBE_POINT_SPREAD_FUNCTION.item(),
             *(plane_abs_max(part) for part in beside if part.size),
         ]
     )
+    return fit_xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[0, 0, 0], side_lobe

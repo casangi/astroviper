@@ -920,7 +920,11 @@ def test_the_modules_callers_run_the_gpu_entries_and_feather_holds_its_own(
     ]
     assert {r["shapes"]["0"] == [40, 40] for r in records} == {True}
     module, entries, callers = SELF_HOOKED["fft"]
-    assert entries == (*ENTRIES, "subtract_convolution")
+    assert entries == (
+        *ENTRIES,
+        "subtract_convolution",
+        "subtract_weighted_convolutions",
+    )
     assert callers == ("astroviper.processing_functions.imaging.feather",)
 
 
@@ -1247,3 +1251,41 @@ def test_the_response_of_a_residual_is_that_of_the_cpu(
     assert not np.array_equal(on_gpu[0], by_fft[0])
     np.testing.assert_allclose(on_gpu, direct, rtol=0, atol=3e-5)
     np.testing.assert_allclose(by_fft, direct, rtol=0, atol=3e-5)
+
+
+@pytest.mark.parametrize("dtype, tolerance", [(np.float32, 1e-6), (np.float64, 1e-13)])
+@pytest.mark.parametrize("limit", [None, 4096])
+def test_weighted_convolutions(device, monkeypatch, dtype, tolerance, limit):
+    """Independent sums for three PSFs, including a call that must fall back before any write."""
+    paths = []
+    monkeypatch.setattr(_layers, "report_path", lambda _, path, **f: paths.append(path))
+    data = _convolution_inputs(dtype)
+    rng = np.random.default_rng(398)
+    psfs = rng.normal(size=(3, *data.pop("psf").shape)).astype(dtype)
+    weights = rng.normal(size=(2, 2, 3))
+    weights[:, 1, 0] = 0
+    original = np.array(data["images"], dtype=float)
+    expected = np.zeros_like(original)
+    for i, j, k in np.ndindex(weights.shape):
+        (value,) = _subtract_directly(
+            [np.zeros_like(original[i])], [data["planes"][j]], psfs[k], data["first"]
+        )
+        expected[i] += weights[i, j, k] * value
+    used = device.pool.used_bytes()
+    impl(
+        "fft",
+        "subtract_weighted_convolutions",
+        "gpu",
+        gpu_min_size=0,
+        gpu_memory_limit=limit,
+    )(**data, psfs=psfs, weights=weights)
+    np.testing.assert_allclose(
+        data["images"] - original,
+        expected,
+        rtol=0,
+        atol=tolerance * np.abs(expected).max(),
+    )
+    # A call that reaches the GPU but cannot allocate its buffers then
+    # reports the route taken for the computation.
+    assert paths == (["gpu"] if limit is None else ["gpu", "routed"])
+    assert device.pool.used_bytes() == used

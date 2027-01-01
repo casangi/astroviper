@@ -292,6 +292,104 @@ def subtract_convolution(
             transform, overwrite_x=True, fft_backend=fft_backend, **options
         )
         image[here] -= response[part]
+        # Not beside the arrays of the next plane.
+        del transform, response
+
+
+def subtract_weighted_convolutions(
+    images,
+    planes,
+    psfs,
+    weights,
+    first,
+    processing_function_threads=1,
+    fft_backend="scipy",
+):
+    """Subtract a weighted sum of linear convolutions from each image.
+
+    Parameters
+    ----------
+    images : sequence of numpy.ndarray, [l, m]
+        Real arrays of one shape and dtype. Changed in place.
+    planes : sequence of numpy.ndarray, [n_l, n_m]
+        Real inputs of one shape and the dtype of the images.
+    psfs : numpy.ndarray, [n_psf, n_psf_l, n_psf_m]
+        Real point spread functions.
+    weights : numpy.ndarray, [n_image, n_plane, n_psf]
+        Real coefficient of the convolution of plane j with PSF k in image i.
+    first : numpy.ndarray of int, [2]
+        Image pixel at which the convolution starts. It can lie outside the image.
+    processing_function_threads : int, optional
+    fft_backend : {"numpy", "scipy", "pyfftw"}, optional
+
+    Notes
+    -----
+    Each plane and each PSF is transformed once. The sum in Fourier space needs
+    just one inverse transform per image.
+    """
+    shape = np.add(planes[0].shape, psfs.shape[1:]) - 1
+    here, part = part_in_image(first, shape, images[0].shape)
+    if any(axis.start == axis.stop for axis in here):
+        return
+    options = {
+        "s": transform_shape_for_part(planes[0].shape, psfs.shape[1:], part),
+        "processing_function_threads": max(1, processing_function_threads),
+        "fft_backend": fft_backend,
+    }
+    spectra = [fft.rfft2(plane, **options) for plane in planes]
+    sums = [np.zeros_like(spectra[0]) for _ in images]
+    for k, psf in enumerate(psfs):
+        transform = fft.rfft2(psf.astype(images[0].dtype, copy=False), **options)
+        _add_products(
+            sums, spectra, transform, weights[:, :, k], processing_function_threads
+        )
+        del transform
+    del spectra
+    for image, total in zip(images, sums, strict=True):
+        response = fft.irfft2(total, overwrite_x=True, **options)
+        image[here] -= response[part]
+        del response
+
+
+def transform_shape_for_part(plane_shape, psf_shape, part):
+    """FFT lengths for a rectangle of a linear convolution.
+
+    Parameters
+    ----------
+    plane_shape, psf_shape : tuple of int
+        The two input shapes.
+    part : tuple of slice
+        The pixels of the convolution needed in the output image.
+
+    Returns
+    -------
+    tuple of int
+        Lengths that fit the inputs and the requested pixels. The tail can
+        wrap only onto pixels before the start of the requested interval.
+    """
+    return tuple(
+        fft.next_fast_len(int(max(n, m, axis.stop, n + m - 1 - axis.start)))
+        for n, m, axis in zip(plane_shape, psf_shape, part, strict=True)
+    )
+
+
+def _add_products(sums, spectra, transform, weights, threads):
+    """Sum one order in blocks so neither product takes a whole image."""
+    from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
+
+    used = [
+        (spectra[j], [(sums[i], float(column[i])) for i in np.flatnonzero(column)])
+        for j, column in enumerate(weights.T)
+        if column.any()
+    ]
+
+    def add(rows):
+        for spectrum, outputs in used:
+            product = spectrum[rows] * transform[rows]
+            for total, coefficient in outputs:
+                total[rows] += product * coefficient
+
+    for_row_blocks(add, transform.shape, threads, 1 << 17)
 
 
 def part_in_image(first, shape, image_shape):

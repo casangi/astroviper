@@ -204,9 +204,11 @@ def observe(
     vertical_spread=0.1,
     phase_center=None,
     image_size=IMAGE_SIZE,
+    cell=CELL,
     longest_hour_angle=1.1,
     time=None,
     scan_rate=None,
+    ground=None,
     **effects,
 ):
     """A Measurement Set v4 with the visibilities of the exact interferometer.
@@ -215,10 +217,12 @@ def observe(
     others. The baselines are those of antennas on the ground, 20 to 370 m long, and no two
     weights are equal. ``pointing_error`` is the rms (rad) along each axis. The verticals of
     the antennas are up to ``vertical_spread`` (rad) from that of the array in each
-    coordinate: 0.1 is an array of 1300 km. ``center`` is the centre of the image, whose
-    pixels have the sources, and ``phase_center`` ``[n_time, 2]`` (rad) that of each time, by
-    default the same. ``longest_hour_angle`` (rad) is that of the first and of the last time,
-    at the latitude 0.6.
+    coordinate: 0.1 is an array of 1300 km. ``center`` is the centre of the image of
+    ``image_size`` pixels of the size ``cell`` (rad) that have the sources, and
+    ``phase_center`` ``[n_time, 2]`` (rad) is that of each time, by default the same.
+    ``longest_hour_angle`` (rad) is that of the first and of the last time, at the latitude
+    0.6. ``ground`` ``[n_antenna, 2]`` (m) are the places of the antennas to the north and to
+    the east, by default those of :func:`spiral`.
 
     By default the array is at rest. With ``time`` ``[n_time]`` (unix seconds, UTC) it has the
     velocity of the VLA at these times, and the frequencies are those that it measures.
@@ -243,10 +247,7 @@ def observe(
         ),
         axis=-1,
     )
-    # On a spiral with the golden angle.
-    number = np.arange(n_antenna)
-    radius = 15.0 + 200.0 * (number / (n_antenna - 1)) ** 1.5
-    ground = radius[:, None] * np.stack([np.cos(2.4 * number), np.sin(2.4 * number)], 1)
+    ground = spiral(n_antenna) if ground is None else ground
     antenna1, antenna2 = np.triu_indices(n_antenna, 1)
     uvw = np.empty((n_time, antenna1.size, 3))
     for t in range(n_time):
@@ -287,8 +288,12 @@ def observe(
         antenna2,
         frequency,
         basis == "circular",
-        np.array([TO_CORRELATIONS[basis] @ stokes for _, stokes in sources]),
-        np.array([source_ra_dec(center, pixel, image_size) for pixel, _ in sources]),
+        # The shapes are right without sources, too. Then the visibilities are 0.
+        np.reshape([TO_CORRELATIONS[basis] @ stokes for _, stokes in sources], (-1, 4)),
+        np.reshape(
+            [source_ra_dec(center, pixel, image_size, cell) for pixel, _ in sources],
+            (-1, 2),
+        ),
         models=models,
         **geometry,
         **effects,
@@ -374,6 +379,22 @@ def observe(
     return ms_xdt
 
 
+def spiral(n_antenna=9):
+    """Places on the ground (m) up to 215 m from the centre, with the golden angle."""
+    number = np.arange(n_antenna)
+    radius = 15.0 + 200.0 * (number / (n_antenna - 1)) ** 1.5
+    return radius[:, None] * np.stack([np.cos(2.4 * number), np.sin(2.4 * number)], 1)
+
+
+def three_arms():
+    """Places on the ground (m) of 27 antennas on three arms of 215 m, spaced as those of the
+    VLA. The point spread function of such an array has a wide foot."""
+    radius = 215.0 * (np.arange(1, 10) / 9.0) ** 1.716
+    angle = np.deg2rad([-5.0, 115.0, 236.0])[:, None]
+    places = np.stack([radius * np.cos(angle), radius * np.sin(angle)], axis=-1)
+    return places.reshape(-1, 2)
+
+
 def with_spread_weights(ms_xdt, spread=1.5, seed=3):
     """A copy of a Measurement Set whose weights have a factor for each time and baseline, with
     a log-normal distribution of the width ``spread``. Briggs weights are far from natural
@@ -444,6 +465,19 @@ def image_params(
     }
 
 
+def write_beam_models(folder, models, **options):
+    """Write beam models for circular receptors, and return their paths. ``options`` are those
+    of :func:`beam_dataset`."""
+    paths = []
+    for number, model in enumerate(models):
+        path = str(folder / f"dish_{number}.arm.zarr")
+        beam_dataset(model, "circular", **options).to_zarr(
+            path, group="model", consolidated=False
+        )
+        paths.append(f"{path}/model")
+    return paths
+
+
 def application_arguments(
     folder,
     ps_store,
@@ -455,11 +489,7 @@ def application_arguments(
     """Write the beam models, and return the arguments that image a stored field without its
     first source."""
     zarr.consolidate_metadata(ps_store)
-    beam_models = []
-    for number, model in enumerate(models):
-        path = str(folder / f"dish_{number}.arm.zarr")
-        beam_dataset(model, "circular").to_zarr(path, group="model", consolidated=False)
-        beam_models.append(f"{path}/model")
+    beam_models = write_beam_models(folder, models)
     pixel, stokes = sources[0]
     flux = TO_CORRELATIONS["circular"] @ stokes
     return {
@@ -496,12 +526,27 @@ def write_measurement_set(
     sources=SOURCES,
     image_size=IMAGE_SIZE,
     models=BEAM_MODELS,
+    cell=CELL,
+    sources_at=None,
+    effects=None,
+    stretch=1.0,
 ):
     """One Measurement Set v4 of a stored field. ``beam_model_map`` has the names of its
     antennas, and ``phase_center`` ``[n_time, 2]`` (rad) is that of each time. All antennas
-    point ``pointing_offset`` ``[n_time, 2]`` (rad on the sky) beside it."""
+    point ``pointing_offset`` ``[n_time, 2]`` (rad on the sky) beside it. ``sources_at``, a
+    function of the frequency, takes the place of ``sources``, whose flux densities are those
+    of the two image channels. ``effects``, the options ``channel_width`` and
+    ``integration_time`` of :func:`exact_interferometer.mueller_terms`, are those of an array
+    with the velocity of the VLA. Without them it is at rest. The antennas stand ``stretch``
+    times as far from each other as in the configuration D."""
     antenna_xds = read_telescope_layout("vla.d", polarization_type=["R", "L"])
     antenna_xds = antenna_xds.sel(antenna_name=list(beam_model_map))
+    if stretch != 1.0:
+        position = antenna_xds.ANTENNA_POSITION
+        middle = position.mean("antenna_name")
+        antenna_xds["ANTENNA_POSITION"] = position.copy(
+            data=(middle + stretch * (position - middle)).transpose(*position.dims)
+        )
     n_antenna = len(beam_model_map)
     numbers = np.array(list(beam_model_map.values()))
     receptor_angle = np.array([0.7, -1.2])[numbers]
@@ -553,8 +598,16 @@ def write_measurement_set(
     antenna1, antenna2 = baseline_antennas(ms_xdt)
     uvw = uvw[:, antenna1] - uvw[:, antenna2]
     zenith = calculate_observation_geometry(ms_xdt, "base", "icrs")["zenith_direction"]
+    of_moving_array = {}
+    if effects is not None:
+        times = ms_xdt.time.values
+        of_moving_array = {
+            **effects,
+            "velocity": velocity_of_the_vla(times),
+            "pole": pole_of_date(times[0]),
+        }
 
-    def visibilities(sources):
+    def visibilities(sources, frequency=frequency):
         return exact.mueller_terms(
             uvw,
             antenna1,
@@ -563,7 +616,10 @@ def write_measurement_set(
             True,
             np.array([TO_CORRELATIONS["circular"] @ stokes for _, stokes in sources]),
             np.array(
-                [source_ra_dec(VLA_CENTER, pixel, image_size) for pixel, _ in sources]
+                [
+                    source_ra_dec(VLA_CENTER, pixel, image_size, cell)
+                    for pixel, _ in sources
+                ]
             ),
             phase_center,
             pointing,
@@ -571,11 +627,17 @@ def write_measurement_set(
             receptor_angle,
             models,
             numbers,
+            **of_moving_array,
         ).sum(axis=-1)
 
-    image_channel = np.abs(frequency[:, None] - STORED_FREQUENCY).argmin(axis=1)
-    visibility = SPECTRUM[image_channel][:, None] * visibilities(sources[:1])
-    visibility += visibilities(sources[1:])
+    if sources_at is None:
+        image_channel = np.abs(frequency[:, None] - STORED_FREQUENCY).argmin(axis=1)
+        visibility = SPECTRUM[image_channel][:, None] * visibilities(sources[:1])
+        visibility += visibilities(sources[1:])
+    else:
+        visibility = np.concatenate(
+            [visibilities(sources_at(nu), np.array([nu])) for nu in frequency], axis=2
+        )
     flag = np.zeros(visibility.shape, bool)
     flag[1, 2, 0, 1] = True
     visibility[1, 2, 0] = 100.0
@@ -584,20 +646,28 @@ def write_measurement_set(
     group["UVW"][:] = uvw
     group["WEIGHT"][:] = rng.uniform(1.0, 2.0, visibility.shape)
     group["FLAG"][:] = flag
+    if effects is not None:
+        for axis, name in (
+            ("frequency", "channel_width"),
+            ("time", "integration_time"),
+        ):
+            width = {"attrs": {}, "data": effects[name], "dims": []}
+            group[axis].attrs[name] = width
+        group["frequency"].attrs["observer"] = "TOPO"
 
 
-def source_ra_dec(center, pixel, image_size=IMAGE_SIZE):
+def source_ra_dec(center, pixel, image_size=IMAGE_SIZE, cell=CELL):
     """Right ascension and declination (rad) of a place in the image. The number of a pixel
     is its centre, and other numbers are places between the pixels."""
     direction = exact.unit_vector(center)
     north, east = exact.north_and_east(direction)
-    l = -(pixel[0] - image_size[0] // 2) * CELL  # noqa: E741
-    m = (pixel[1] - image_size[1] // 2) * CELL
+    l = -(pixel[0] - image_size[0] // 2) * cell  # noqa: E741
+    m = (pixel[1] - image_size[1] // 2) * cell
     x, y, z = l * east + m * north + np.sqrt(1.0 - l**2 - m**2) * direction
     return np.array([np.arctan2(y, x), np.arctan2(z, np.hypot(x, y))])
 
 
-def angle_of_axis_m_at(center, pixel, image_size=IMAGE_SIZE):
+def angle_of_axis_m_at(center, pixel, image_size=IMAGE_SIZE, cell=CELL):
     """Position angle (rad, through east) of the axis ``m`` at a place as in
     :func:`source_ra_dec`.
 
@@ -605,18 +675,22 @@ def angle_of_axis_m_at(center, pixel, image_size=IMAGE_SIZE):
     """
     direction = exact.unit_vector(center)
     north, _ = exact.north_and_east(direction)
-    there = exact.unit_vector(source_ra_dec(center, pixel, image_size))
+    there = exact.unit_vector(source_ra_dec(center, pixel, image_size, cell))
     axis = exact.carried(north, direction, there)
     north_there, east_there = exact.north_and_east(there)
     return np.arctan2(axis @ east_there, axis @ north_there)
 
 
 @cache
-def angle_of_axis_m(center, image_size=tuple(IMAGE_SIZE)):
-    """:func:`angle_of_axis_m_at` for each pixel of the image."""
-    angle = np.empty(image_size)
-    for pixel in np.ndindex(*image_size):
-        angle[pixel] = angle_of_axis_m_at(center, pixel, image_size)
+def angle_of_axis_m(center, image_size=tuple(IMAGE_SIZE), cell=CELL, pixels=None):
+    """Position angle (rad, through east) of the axis ``m`` at each pixel of the image. With
+    a tuple of ``pixels`` it is that of these, and NaN elsewhere.
+
+    The axis is north at the tangent point, carried along the great circle to the pixel.
+    """
+    angle = np.full(image_size, np.nan)
+    for pixel in np.ndindex(*image_size) if pixels is None else pixels:
+        angle[pixel] = angle_of_axis_m_at(center, pixel, image_size, cell)
     return angle
 
 
@@ -765,6 +839,17 @@ def list_in_model_updates(
         "Listed", (registered,), {"model_update": staticmethod(model_update)}
     )
     monkeypatch.setitem(IMAGERS, imager, changed)
+
+
+def clean_beam(img_xds, pixel, beam):
+    """The Gaussian ``beam``, ``[major, minor, position angle]`` (rad) or images of them, with
+    its peak at a pixel."""
+    major, minor, angle = beam
+    l = (img_xds.l.values - img_xds.l.values[pixel[0]])[:, None]  # noqa: E741
+    m = img_xds.m.values - img_xds.m.values[pixel[1]]
+    along = (l * np.sin(angle) + m * np.cos(angle)) / major
+    across = (l * np.cos(angle) - m * np.sin(angle)) / minor
+    return np.exp(-4.0 * np.log(2.0) * (along**2 + across**2))
 
 
 def errors(img_xds, sources=SOURCES):

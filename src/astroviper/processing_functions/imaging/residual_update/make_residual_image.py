@@ -79,11 +79,11 @@ def make_residual_image(
     from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
         transform_polarization_basis,
     )
-    from astroviper.processing_functions.imaging.gridders.gridder_base import (
-        LayeredGridder,
-    )
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
+    )
+    from astroviper.processing_functions.imaging.gridders.measurement_sets import (
+        stokes_from_layers,
     )
     from astroviper.processing_functions.imaging.normalization.weight_matrix import (
         apply_flat_noise_matrix,
@@ -103,11 +103,7 @@ def make_residual_image(
     # are gridded, but not if Measurement Sets with other correlations follow, because an
     # image is not complete then; from a uv grid after its transform.
     has_four = is_four_correlation_basis(img_xds.polarization.values)
-    from_layers = (
-        has_four
-        and issubclass(GRIDDERS[gridder], LayeredGridder)
-        and len({tuple(ms_xds.polarization.values) for ms_xds in ps_xdt.values()}) == 1
-    )
+    from_layers = stokes_from_layers(gridder, ps_xdt, img_xds)
     from_uv_grid = has_four and "visibility" in GRIDDERS[gridder].grid_roles
 
     # Only the visibility grid, no grid of the weights.

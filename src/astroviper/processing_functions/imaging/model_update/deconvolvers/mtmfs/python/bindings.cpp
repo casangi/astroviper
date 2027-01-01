@@ -5,8 +5,11 @@
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "../include/mtmfs_clean.hpp"
@@ -112,12 +115,49 @@ py::array_t<double> vector_array(const std::vector<double>& values) {
     return out;
 }
 
+// What prepare_psf() returns, for clean() in the place of the array. It works for one call at a time.
+struct PreparedPsf {
+    template <typename T>
+    using Responses = std::shared_ptr<mtmfs::PsfResponses<T>>;
+    std::variant<Responses<float>, Responses<double>> responses;
+    std::mutex in_use;
+};
+
 template <typename T>
-py::dict clean_impl(py::array residual, py::array psf, py::array model, py::object mask_obj,
+std::unique_ptr<PreparedPsf> prepare_impl(py::array psf, const std::vector<float>& scales, int processing_function_threads,
+                                          PreparedPsf* earlier) {
+    int npsf, ny, nx;
+    stack_dims(psf, "psf", npsf, ny, nx, true);
+    py::buffer_info pi = check_taylor_stack<T>(psf, "psf", {npsf, ny, nx}, false);
+    auto prepared = std::make_unique<PreparedPsf>();
+    py::gil_scoped_release release;
+    PreparedPsf::Responses<T> memory;
+    if (earlier != nullptr) {
+        const std::lock_guard<std::mutex> lock(earlier->in_use);
+        if (auto* responses = std::get_if<PreparedPsf::Responses<T>>(&earlier->responses)) memory = std::move(*responses);
+        earlier->responses = PreparedPsf::Responses<T>();  // empty, and freed if it has another type
+    }
+    prepared->responses = mtmfs::prepare_psf<T>(static_cast<const T*>(pi.ptr), npsf / 2 + 1, nx, ny, scales,
+                                                processing_function_threads, term_stride<T>(pi), std::move(memory));
+    return prepared;
+}
+
+std::unique_ptr<PreparedPsf> prepare_dispatch(py::array psf, const std::vector<float>& scales,
+                                              int processing_function_threads, PreparedPsf* earlier) {
+    if (psf.dtype().equal(py::dtype::of<float>()))
+        return prepare_impl<float>(psf, scales, processing_function_threads, earlier);
+    if (psf.dtype().equal(py::dtype::of<double>()))
+        return prepare_impl<double>(psf, scales, processing_function_threads, earlier);
+    throw std::runtime_error(astroviper::dtype_error(psf, "psf", "float32 or float64"));
+}
+
+template <typename T>
+py::dict clean_impl(py::array residual, py::object psf_obj, py::array model, py::object mask_obj,
                     const std::vector<float>& scales, float small_scale_bias, int max_iter_per_cycle_updated, double gain,
                     double threshold_per_cycle, double mask_threshold, int max_iter_divergence,
                     double divergence_rms_factor, double divergence_peak_factor,
-                    bool record_iteration_history, int processing_function_threads) {
+                    bool record_iteration_history, int processing_function_threads, bool all_terms,
+                    bool update_residual) {
     int nterms, ny, nx;
     stack_dims(residual, "residual", nterms, ny, nx);
     const std::vector<py::ssize_t> stack = {nterms, ny, nx};
@@ -125,7 +165,15 @@ py::dict clean_impl(py::array residual, py::array psf, py::array model, py::obje
 
     py::buffer_info ri = check_taylor_stack<T>(residual, "residual", stack, true);
     py::buffer_info mi = check_taylor_stack<T>(model, "model", stack, true);
-    py::buffer_info pi = check_taylor_stack<T>(psf, "psf", psf_shape, false);
+    PreparedPsf* const prepared = py::isinstance<PreparedPsf>(psf_obj) ? psf_obj.cast<PreparedPsf*>() : nullptr;
+    py::array psf;
+    py::buffer_info pi;
+    if (prepared == nullptr) {
+        // No py::cast, as for the mask.
+        if (!py::isinstance<py::array>(psf_obj)) throw py::type_error("psf must be a numpy.ndarray or a PreparedPsf");
+        psf = py::reinterpret_borrow<py::array>(psf_obj);
+        pi = check_taylor_stack<T>(psf, "psf", psf_shape, false);
+    }
     auto overlaps = [](const py::buffer_info& a, const py::buffer_info& b) {
         const MemoryInterval ai = memory_interval(a);
         const MemoryInterval bi = memory_interval(b);
@@ -133,7 +181,7 @@ py::dict clean_impl(py::array residual, py::array psf, py::array model, py::obje
     };
     if (overlaps(ri, mi))
         throw std::runtime_error("residual and model must be distinct, non-overlapping arrays");
-    if (overlaps(ri, pi) || overlaps(mi, pi))
+    if (prepared == nullptr && (overlaps(ri, pi) || overlaps(mi, pi)))
         throw std::runtime_error("writable residual and model arrays must not overlap psf");
 
     deconvolvers::CleanMask<T> mask;
@@ -159,6 +207,7 @@ py::dict clean_impl(py::array residual, py::array psf, py::array model, py::obje
     T* res = static_cast<T*>(ri.ptr);
     T* mod = static_cast<T*>(mi.ptr);
     const T* psf_ptr = static_cast<const T*>(pi.ptr);
+    const std::ptrdiff_t psf_stride = prepared == nullptr ? term_stride<T>(pi) : 0;
 
     deconvolvers::DivergenceControl<T> divergence;
     divergence.max_iter_divergence = max_iter_divergence;
@@ -167,11 +216,21 @@ py::dict clean_impl(py::array residual, py::array psf, py::array model, py::obje
     mtmfs::CleanResult<T> result;
     {
         py::gil_scoped_release release;
+        std::unique_lock<std::mutex> lock;
+        mtmfs::PsfResponses<T>* responses = nullptr;
+        if (prepared != nullptr) {
+            lock = std::unique_lock<std::mutex>(prepared->in_use);
+            const auto* const of_type = std::get_if<PreparedPsf::Responses<T>>(&prepared->responses);
+            responses = of_type == nullptr ? nullptr : of_type->get();
+            if (responses == nullptr)
+                throw std::invalid_argument("the psf was prepared for another dtype, or given to prepare_psf as earlier");
+        }
         result = mtmfs::clean<T>(res, mod, psf_ptr, mask, nterms, nx, ny, scales, small_scale_bias,
                                  max_iter_per_cycle_updated, static_cast<T>(gain), static_cast<T>(threshold_per_cycle),
                                  static_cast<T>(mask_threshold), divergence,
-                                 {term_stride<T>(ri), term_stride<T>(mi), term_stride<T>(pi)},
-                                 record_iteration_history, processing_function_threads);
+                                 {term_stride<T>(ri), term_stride<T>(mi), psf_stride},
+                                 record_iteration_history, processing_function_threads, all_terms,
+                                 update_residual, responses);
     }
 
     const int nscales = static_cast<int>(result.scales.size());
@@ -201,22 +260,22 @@ py::dict clean_impl(py::array residual, py::array psf, py::array model, py::obje
     return out;
 }
 
-static py::dict clean_dispatch(py::array residual, py::array psf, py::array model, py::object mask,
+static py::dict clean_dispatch(py::array residual, py::object psf, py::array model, py::object mask,
                                const std::vector<float>& scales, float small_scale_bias, int max_iter_per_cycle_updated,
                                double gain, double threshold_per_cycle, double mask_threshold,
                                int max_iter_divergence, double divergence_rms_factor,
                                double divergence_peak_factor, bool record_iteration_history,
-                               int processing_function_threads) {
+                               int processing_function_threads, bool all_terms, bool update_residual) {
     if (residual.dtype().equal(py::dtype::of<float>()))
         return clean_impl<float>(residual, psf, model, mask, scales, small_scale_bias, max_iter_per_cycle_updated, gain,
                                  threshold_per_cycle, mask_threshold, max_iter_divergence,
                                  divergence_rms_factor, divergence_peak_factor, record_iteration_history,
-                                 processing_function_threads);
+                                 processing_function_threads, all_terms, update_residual);
     if (residual.dtype().equal(py::dtype::of<double>()))
         return clean_impl<double>(residual, psf, model, mask, scales, small_scale_bias, max_iter_per_cycle_updated, gain,
                                   threshold_per_cycle, mask_threshold, max_iter_divergence,
                                   divergence_rms_factor, divergence_peak_factor, record_iteration_history,
-                                  processing_function_threads);
+                                  processing_function_threads, all_terms, update_residual);
     throw std::runtime_error(astroviper::dtype_error(residual, "residual", "float32 or float64"));
 }
 
@@ -285,9 +344,23 @@ PYBIND11_MODULE(_mtmfs_ext, m) {
         "CASA SDAlgorithmMSMFS / MultiTermMatrixCleaner as stateless free functions. "
         "Python owns the arrays; residual and model are updated in place with no copies.";
 
+    py::class_<PreparedPsf>(m, "PreparedPsf",
+                            "What prepare_psf() makes of a point spread function and of the scales, for clean() in the "
+                            "place of the array. A call of clean waits until another one with it has ended.");
+
+    m.def("prepare_psf", &prepare_dispatch,
+          "What clean() makes of a (2*nterms-1, ny, nx) PSF stack and of the scales, for several calls with the same "
+          "ones: this is the largest part of the work of a call with few components. Such a call gives the same bits as "
+          "one with the array. scales and the layout of psf are those of clean, and psf is not needed after the call. "
+          "earlier is a PreparedPsf that is no longer needed, or None: its memory is used again where the dtype, the "
+          "shape and the scales are the same, and freed first where they are not.",
+          py::arg("psf"), py::arg("scales") = std::vector<float>{}, py::arg("processing_function_threads") = 1,
+          py::arg("earlier") = py::none());
+
     m.def("clean", &clean_dispatch,
           "One MTMFS model update in place, with 1 <= nterms <= 4. residual and model are (nterms, ny, nx) "
-          "writeable arrays of the same dtype (float32 or float64), and psf is (2*nterms-1, ny, nx), read-only. "
+          "writeable arrays of the same dtype (float32 or float64), and psf is (2*nterms-1, ny, nx), read-only, or a "
+          "PreparedPsf for these pixels and scales, which needs update_residual=False. "
           "Each spatial plane must be C-contiguous; the Taylor-term axis may be strided, so that views into larger "
           "images are used without a copy. mask is an optional (ny, nx) array of the same "
           "dtype or bool, or None. scales are pixel sizes (empty -> [0]; otherwise 0 is required; sorted and de-duplicated; "
@@ -303,9 +376,18 @@ PYBIND11_MODULE(_mtmfs_ext, m) {
           "its RMS above divergence_rms_factor times its lowest value for max_iter_divergence consecutive "
           "components, its peak above divergence_peak_factor times its starting value, or a peak that is "
           "not finite (max_iter_divergence < 0 disables the first two tests). The "
-          "residual is updated at the end of the call by a circular FFT convolution of the new components "
-          "with the PSF. processing_function_threads is the most threads each of its FFTs uses (fewer on small "
-          "images); a count below 1 runs one, and the results do not depend on the count. "
+          "residual is updated at the end of the call: minus the convolution of the new components with the "
+          "PSF, which is 0 beyond its end, so that a component near one edge does not change the opposite edge. "
+          "With update_residual=False this is left out, and residual and peak_residual stay those of the start: "
+          "for a caller that subtracts the components itself. "
+          "processing_function_threads is the most threads each of its FFTs uses, and the update of the searches "
+          "after a component (fewer on small images and masks); a count below 1 runs one, and the results do not "
+          "depend on the count. "
+          "With all_terms the estimate that stops the call is the size of the residual of all Taylor terms at "
+          "a pixel, sqrt(R^T H^-1 R) with the hessian H of scale 0, in place of |residual[0]| / hessian[0, 0, 0]: "
+          "for the threshold, for the divergence test, and in peak_residual, iteration_peak_residual and "
+          "iteration_residual_rms. It is where a component can take most away, and for an emission with a "
+          "spectrum through zero residual[0] does not show it. "
           "Returns a dict with "
           "iterations_performed, peak_residual (max |residual[0]*mask|, not divided by the PSF peak), model_flux "
           "(sum of model[0]), converged (engine stop on threshold_per_cycle or empty search), diverged, "
@@ -323,7 +405,8 @@ PYBIND11_MODULE(_mtmfs_ext, m) {
           py::arg("mask_threshold") = 0.9,
           py::arg("max_iter_divergence") = -1, py::arg("divergence_rms_factor") = 1.0,
           py::arg("divergence_peak_factor") = 1.0, py::arg("record_iteration_history") = false,
-          py::arg("processing_function_threads") = 1);
+          py::arg("processing_function_threads") = 1, py::arg("all_terms") = false,
+          py::arg("update_residual") = true);
 
     m.def("hessian", &hessian_dispatch,
           "Taylor Hessians and inverses for a (2*nterms-1, ny, nx) PSF stack, with 1 <= nterms <= 4, whose "

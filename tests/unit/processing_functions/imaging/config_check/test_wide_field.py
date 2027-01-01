@@ -20,6 +20,8 @@ from astroviper.processing_functions.imaging.config_check import (
 )
 from astroviper.processing_functions.imaging.config_check.wide_field import (
     check_wide_field_data,
+    most_visibilities,
+    prediction_params_of_tasks,
     resolve_imaging_beam_params,
     resolve_visibility_prediction_params,
 )
@@ -337,6 +339,13 @@ def test_the_record_tells_how_the_sky_model_is_predicted(
     assert summed["prediction"] == "direct sum over the pixels of the sky model"
     # The image has fewer pixels than the default number.
     assert by_default["prediction"] == summed["prediction"]
+    assert gridded["n_dft_pixels"] == 100 and by_default["n_dft_pixels"] == 1_000_000
+    assert prediction_params_of_tasks(None, by_default) == {"n_dft_pixels": 1_000_000}
+    assert prediction_params_of_tasks({"predict": "gridded"}, gridded) == {
+        "predict": "gridded",
+        "n_dft_pixels": 100,
+    }
+    assert prediction_params_of_tasks(None, summed) == {"predict": "dft"}
     assert by_deconvolver == [
         summed["prediction"],
         gridded["prediction"],
@@ -345,6 +354,42 @@ def test_the_record_tells_how_the_sky_model_is_predicted(
     with diagnostic_warnings(match=f"predicts all pixels .* up to 3072, .*{why}"):
         record = check(beam_models=models, **predict_with(n_dft_pixels=3071))
     assert record["prediction"] == summed["prediction"]
+
+
+def test_the_number_of_pixels_in_the_direct_sum_follows_from_the_visibilities():
+    """That of the channel with the most of them in all of the data, if the user gives none."""
+
+    def n_dft_pixels(n_visibility, **params):
+        params = resolve_visibility_prediction_params(params, {}, n_visibility)
+        return params["n_dft_pixels"]
+
+    # One channel of the VLASS: 864 times and 351 baselines.
+    assert n_dft_pixels(864 * 351) == 1_000_000
+    assert n_dft_pixels(3_100_000) == 100_000
+    assert n_dft_pixels(3_100_000, n_dft_pixels=7) == 7
+    assert n_dft_pixels(0) == 1_000_000
+    assert n_dft_pixels(None) is None
+
+    ps_xdt = {
+        name: xr.Dataset(
+            coords={
+                "time": np.arange(n_time),
+                "baseline_id": np.arange(n_baseline),
+                "frequency": frequency,
+            }
+        )
+        for name, n_time, n_baseline, frequency in (
+            ("ms_0", 5, 10, [1.0e9, 1.1e9, 1.2e9]),
+            ("ms_1", 2, 6, [1.1e9, 1.3e9]),
+        )
+    }
+    assert most_visibilities(ps_xdt) == 50 + 12
+    image_channel = {"ms_0": np.array([0, 0, -1]), "ms_1": np.array([0, 1])}
+    assert most_visibilities(ps_xdt, image_channel) == 100 + 12
+    n_time = {"ms_0": np.array([1, 2, 5]), "ms_1": np.array([0, 2])}
+    assert most_visibilities(ps_xdt, image_channel, n_time) == 30
+    assert most_visibilities(ps_xdt, n_time=n_time) == 50
+    assert most_visibilities({}) == 0
 
 
 def test_a_model_without_a_table_leaves_no_data_of_a_caller_in_memory():

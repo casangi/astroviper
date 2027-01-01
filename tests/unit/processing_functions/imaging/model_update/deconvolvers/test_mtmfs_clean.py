@@ -25,9 +25,13 @@ import sys
 
 import numpy as np
 import pytest
+from scipy.signal import fftconvolve
 
 try:
     from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.deconvolver_mtmfs import (
+        DeconvolverMtmfs,
+    )
 
     MTMFS_AVAILABLE = True
 except ImportError as e:  # pragma: no cover
@@ -146,6 +150,12 @@ def np_convolve_centered(a, b):
     return np_convolve_origin(a, np.fft.ifftshift(b))
 
 
+def np_convolve_linear(a, b):
+    """The convolution of ``a`` with ``b``, which is centred on the image and 0 beyond it."""
+    (ny, nx), (y, x) = a.shape, (b.shape[0] // 2, b.shape[1] // 2)
+    return fftconvolve(a, b)[y : y + ny, x : x + nx]
+
+
 def np_hessian(psf_stack, nterms, scale_img):
     ny, nx = psf_stack.shape[1:]
     peak = np.unravel_index(np.argmax(np.abs(psf_stack[0])), (ny, nx))
@@ -165,7 +175,7 @@ def expected_residual(residual_in, psf_stack, delta_model):
     out = residual_in.astype(np.float64).copy()
     for t1 in range(nterms):
         for t2 in range(nterms):
-            out[t1] -= np_convolve_centered(
+            out[t1] -= np_convolve_linear(
                 delta_model[t2].astype(np.float64),
                 psf_stack[t1 + t2].astype(np.float64),
             )
@@ -997,16 +1007,22 @@ class TestArrayValidation:
             mtmfs.clean(residual, psf, model, mask=np.ones((40, 48)).tolist())
 
     @pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
-    @pytest.mark.parametrize("target", ["residual", "model", "psf", "mask"])
+    @pytest.mark.parametrize(
+        "target", ["first_pixel", "residual", "model", "psf", "mask"]
+    )
     @pytest.mark.parametrize("dtype", [np.float32, np.float64])
     def test_non_finite_input_raises(self, bad, target, dtype):
         residual = make_dirty_stack(2, 48, 40, dtype=dtype)
         model = np.zeros_like(residual)
         psf = make_psf_stack(2, 48, 40, dtype=dtype)
         mask = np.ones(residual.shape[1:], dtype=residual.dtype)
-        {"residual": residual[1], "model": model[1], "psf": psf[2], "mask": mask}[
-            target
-        ][0, 0] = bad
+        {
+            "first_pixel": residual[0],
+            "residual": residual[1],
+            "model": model[1],
+            "psf": psf[2],
+            "mask": mask,
+        }[target][0, 0] = bad
         residual_in = residual.copy()
         model_in = model.copy()
         with pytest.raises(ValueError, match="must be finite"):
@@ -1222,7 +1238,7 @@ def test_parity_extended_source(shape, dtype, nterms):
     np.testing.assert_allclose(model, true_model * (1.0 - 0.8**5), atol=2e-6, rtol=2e-4)
     np.testing.assert_allclose(
         residual,
-        residual_in - _parity_dirty_from_model(psf, model),
+        expected_residual(residual_in, psf, model),
         atol=2e-6,
         rtol=2e-4,
     )
@@ -1234,10 +1250,10 @@ def test_parity_extended_source(shape, dtype, nterms):
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-@pytest.mark.parametrize("gain", [0.0, -1.0])
+@pytest.mark.parametrize("gain, all_terms", [(0.0, False), (-1.0, False), (0.0, True)])
 @pytest.mark.parametrize("threshold_per_cycle,niter", [(0.0, 6), (1e-4, 50)])
 def test_adaptive_gain_cleans_past_three_iterations(
-    dtype, gain, threshold_per_cycle, niter
+    dtype, gain, all_terms, threshold_per_cycle, niter
 ):
     """A decreasing peak must not be classified as divergence in adaptive mode."""
     psf = np.zeros((1, 32, 32), dtype=dtype)
@@ -1252,6 +1268,7 @@ def test_adaptive_gain_cleans_past_three_iterations(
         gain=gain,
         threshold_per_cycle=threshold_per_cycle,
         max_iter_per_cycle_updated=niter,
+        all_terms=all_terms,
     )
 
     assert result["iterations_performed"] > 3
@@ -1660,7 +1677,7 @@ def test_mask_box_keeps_holes_and_separated_candidates(dtype, nterms, first_sign
     assert model[0, *second] == pytest.approx(-first_sign * 1.75, abs=2e-5)
     assert np.count_nonzero(model[0]) == 2
     np.testing.assert_allclose(
-        residual, original - _parity_dirty_from_model(psf, model), atol=2e-5
+        residual, expected_residual(original, psf, model), atol=2e-5
     )
 
     # Both islands must also be found within one model update, after its
@@ -1932,3 +1949,576 @@ def test_a_bool_mask_is_the_mask_of_zeros_and_ones(dtype, mask_threshold):
     assert out["n_scale_components"] > 0
     for of_bool, of_values in zip(*results, strict=True):
         np.testing.assert_array_equal(of_bool, of_values)
+
+
+def _band_psf(nterms, shape, width=1.0):
+    """``sum_j x_j^k B_j``: the point spread functions ``B_j`` of five channels at ``x_j``."""
+    ny, nx = shape
+    uv = np.random.default_rng(3).normal(scale=0.12 / width, size=(40, 2))
+    y, x = np.arange(ny) - ny // 2, np.arange(nx) - nx // 2
+    psf = np.zeros((2 * nterms - 1, ny, nx))
+    for variable in np.linspace(-0.3, 0.35, 5):
+        u, v = 2 * np.pi * (1 + variable) * uv.T
+        point = np.cos(u[:, None, None] * y[:, None] + v[:, None, None] * x).mean(0)
+        psf += variable ** np.arange(2 * nterms - 1)[:, None, None] * point / 5
+    return psf
+
+
+def _subtract_one_by_one(residual, psf, model):
+    """The residual after the components of ``model``, without a transform."""
+    nterms, ny, nx = residual.shape
+    residual = residual.astype(float)
+    for q, row, column in np.argwhere(model):
+        # The pixels of the image that the PSF at the component covers.
+        rows = np.arange(max(row - ny // 2, 0), min(row - ny // 2 + ny, ny))
+        columns = np.arange(max(column - nx // 2, 0), min(column - nx // 2 + nx, nx))
+        in_psf = np.ix_(rows - row + ny // 2, columns - column + nx // 2)
+        for t in range(nterms):
+            residual[t][np.ix_(rows, columns)] -= (
+                model[q, row, column] * psf[t + q][in_psf]
+            )
+    return residual
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("nterms", [1, 3])
+@pytest.mark.parametrize("shape", [(41, 50), (64, 45)])
+def test_a_component_does_not_change_the_opposite_edge(shape, nterms, dtype):
+    """Sources a few pixels from the four edges, and a PSF with side lobes everywhere."""
+    ny, nx = shape
+    psf = _band_psf(nterms, shape)
+    sky = np.zeros((nterms, *shape))
+    sky[:, 3, nx // 3] = [1.0, -0.6, 0.2][:nterms]
+    sky[:, ny - 4, nx // 2 + 5] = [0.5, 0.3, 0.1][:nterms]
+    sky[:, ny // 2, nx - 3] = [0.3, 0.1, 0.1][:nterms]
+    sky[:, ny // 3, 2] = [0.4, 0.1, -0.1][:nterms]
+    dirty = _subtract_one_by_one(np.zeros(sky.shape), psf, -sky).astype(dtype)
+    psf = psf.astype(dtype)
+    runs = []
+    for update_residual in (True, False):
+        residual, model = dirty.copy(), np.zeros_like(dirty)
+        result = mtmfs.clean(
+            residual,
+            psf,
+            model,
+            gain=0.2,
+            max_iter_per_cycle_updated=60,
+            record_iteration_history=True,
+            update_residual=update_residual,
+        )
+        runs.append((residual, model, result))
+    (residual, model, result), (same, model_too, result_too) = runs
+    assert result["iterations_performed"] == 60
+    expected = _subtract_one_by_one(dirty, psf.astype(float), model)
+    tolerance = 100 * np.finfo(dtype).eps
+    np.testing.assert_allclose(residual, expected, rtol=0, atol=tolerance)
+    assert result["peak_residual"] == pytest.approx(np.abs(residual[0]).max())
+    # The option leaves out the subtraction at the end and nothing else.
+    np.testing.assert_array_equal(same, dirty)
+    np.testing.assert_array_equal(model, model_too)
+    assert result_too.pop("peak_residual") == pytest.approx(np.abs(dirty[0]).max())
+    del result["peak_residual"]
+    np.testing.assert_equal(result, result_too)
+
+
+def _np_clean(
+    residual,
+    psf,
+    mask,
+    scales,
+    gain,
+    threshold,
+    max_iter,
+    *,
+    all_terms=True,
+    mask_threshold=0.9,
+    small_scale_bias=0.0,
+):
+    """The clean on whole images, without FFTs in place and without running sums."""
+    nterms, ny, nx = residual.shape
+    images = [np_make_scale(nx, ny, scale) for scale in scales]
+    weights = []
+    for scale, image in zip(scales, images, strict=True):
+        weight = np.ones((ny, nx))
+        if mask is not None:
+            weight = np_convolve_centered(mask, image)
+            if mask_threshold > 0:
+                weight = weight > 0.1
+        if scale > 0:
+            border = int(1.5 * scale)
+            edge = np.zeros((ny, nx), dtype=bool)
+            edge[border + 1 : ny - border - 1, border + 1 : nx - border - 1] = True
+            weight = weight * edge
+        weights.append(weight)
+    smooth = [
+        np.stack([np_convolve_centered(plane, image) for plane in residual])
+        for image in images
+    ]
+    response = [
+        [
+            np.stack([np_convolve_centered(np_convolve_centered(q, a), b) for q in psf])
+            for b in images
+        ]
+        for a in images
+    ]
+    order = np.add.outer(np.arange(nterms), np.arange(nterms))
+    inverse = [
+        np.linalg.inv(response[s][s][:, ny // 2, nx // 2][order])
+        for s in range(len(scales))
+    ]
+    bias = 1 - small_scale_bias * np.array(scales) / max(scales[-1], 1)
+    # Half of the pixels around a component that it changes: 20 beams of 4 pixels and the
+    # largest scale, or a PSF at its place.
+    half_l, half_m = (min(int(20 * np.hypot(4, scales[-1])), n) // 2 for n in (ny, nx))
+    model = np.zeros_like(residual)
+    record, best = [], []
+    # Without a fixed gain it grows while the best score falls.
+    gain_now = gain if gain > 0 else 0.5
+    while True:
+        solution = [
+            np.einsum("tq,qlm->tlm", inverse[s], smooth[s]) for s in range(len(scales))
+        ]
+        score = [
+            np.sum(solution[s] * smooth[s], axis=0) * weights[s]
+            for s in range(len(scales))
+        ]
+        if all_terms:
+            peak, squares = np.sqrt(score[0].max()), score[0]
+        else:
+            of_peak = response[0][0][0, ny // 2, nx // 2]
+            tested = smooth[0][0] * weights[0] / of_peak
+            peak, squares = tested.flat[np.abs(tested).argmax()], tested**2
+        if record:
+            record[-1]["rms"] = np.sqrt(squares.sum() / np.count_nonzero(weights[0]))
+            record[-1]["peak_after"] = peak
+        if len(best) > 2 and gain <= 0:
+            gain_now = min(0.6, gain_now * (1.5 if best[-1] < best[-2] else 1 / 1.5))
+        if abs(peak) < threshold or len(record) == max_iter:
+            return model, record
+        s = int(np.argmax([values.max() for values in score] * bias))
+        best.append(score[s].max() * bias[s])
+        row, column = np.unravel_index(score[s].argmax(), (ny, nx))
+        flux = gain_now * solution[s][:, row, column]
+        record.append({"peak": peak, "l": row, "m": column, "scale": scales[s]})
+        # A component changes the part of the image that a PSF at its place covers.
+        rows = np.arange(max(row - half_l, 0), min(row + half_l, ny))
+        columns = np.arange(max(column - half_m, 0), min(column + half_m, nx))
+        there = np.ix_(rows, columns)
+        in_psf = np.ix_(rows - row + ny // 2, columns - column + nx // 2)
+        record[-1]["flux"] = flux[0] * images[s][in_psf].sum()
+        for t in range(nterms):
+            model[t][there] += flux[t] * images[s][in_psf]
+            for other in range(len(scales)):
+                for q in range(nterms):
+                    smooth[other][t][there] -= (
+                        flux[q] * response[other][s][t + q][in_psf]
+                    )
+
+
+@pytest.mark.parametrize(
+    "max_iter, stop_code", [(60, mtmfs.STOP_THRESHOLD), (10, mtmfs.STOP_MAX_ITER)]
+)
+@pytest.mark.parametrize("scales", [[0.0], [0.0, 3.0, 6.0]])
+@pytest.mark.parametrize("nterms", [1, 2, 3, 4])
+def test_all_terms_stops_at_the_size_of_the_residual(
+    nterms, scales, max_iter, stop_code
+):
+    """A source, one whose Taylor term 0 has no residual, and a wide one, in two boxes. One
+    between the boxes is not cleaned, and its residual does not count."""
+    psf = _band_psf(nterms, (48, 40))
+    y, x = np.mgrid[:48, :40]
+    sky = np.zeros((nterms, 48, 40))
+    sky[:, 14, 12] = [1.0, -0.7, 0.4, 0.3][:nterms]
+    sky[:, 31, 27] = [0.0, 1.2, 0.0, 0.5][:nterms]
+    sky[0] += 0.05 * np.exp(-((y - 30) ** 2 + (x - 12) ** 2) / 8)
+    sky[0, 23, 34] = 0.8
+    mask = np.zeros((48, 40))
+    mask[8:20, 5:36] = mask[26:42, 5:36] = 1.0
+    dirty = _dirty_from_model(psf, sky)
+    controls = dict(gain=0.2, threshold=0.2)
+    expected, record = _np_clean(
+        dirty, psf, mask, scales, max_iter=max_iter, **controls
+    )
+    runs = []
+    for threads in (1, 3):
+        residual, model = dirty.copy(), np.zeros_like(dirty)
+        result = mtmfs.clean(
+            residual,
+            psf,
+            model,
+            mask,
+            scales=scales,
+            gain=controls["gain"],
+            threshold_per_cycle=controls["threshold"],
+            max_iter_per_cycle_updated=max_iter,
+            record_iteration_history=True,
+            processing_function_threads=threads,
+            all_terms=True,
+        )
+        runs.append((residual, model, result))
+    for one, three in zip(runs[0][:2], runs[1][:2], strict=True):
+        np.testing.assert_array_equal(one, three)
+    assert result["stop_code"] == stop_code
+    assert result["iterations_performed"] == len(record) >= 10
+    for name, field in (
+        ("l", "iteration_component_l"),
+        ("m", "iteration_component_m"),
+        ("scale", "iteration_component_scale"),
+        ("peak", "iteration_peak_residual"),
+        ("rms", "iteration_residual_rms"),
+    ):
+        np.testing.assert_allclose(
+            result[field], [entry[name] for entry in record], rtol=1e-9
+        )
+    np.testing.assert_allclose(model, expected, rtol=0, atol=1e-10)
+    hessian = psf[np.add.outer(np.arange(nterms), np.arange(nterms)), 24, 20]
+    size = np.einsum("tlm,tq,qlm->lm", residual, np.linalg.inv(hessian), residual)
+    np.testing.assert_allclose(
+        result["peak_residual"], np.sqrt((size * mask).max()), rtol=1e-9
+    )
+
+
+def _mask(name, shape):
+    """The mask ``[l, m]`` of this name, or ``None``."""
+    mask = np.zeros(shape, dtype=bool)
+    if name == "pixels":
+        mask[[0, 9, 10, 26, -1], [0, 31, 29, 14, -1]] = True
+    elif name == "gaps":
+        mask[5:-7] = np.arange(shape[1]) % 11 < 7
+        mask[17] = False
+        mask[20, 1::2] = True
+    elif name == "edge":
+        mask[:2] = mask[:, -3:] = True
+    return None if name == "absent" else mask
+
+
+def _noise(nterms, shape, dtype, seed=7):
+    """A residual with peaks of several widths, no two of which are equal, and a PSF."""
+    noise = np.random.default_rng(seed).normal(size=(2, nterms, *shape))
+    wide = np_make_scale(*shape[::-1], 5.0)
+    residual = noise[0] + 30 * np.array(
+        [np_convolve_centered(n, wide) for n in noise[1]]
+    )
+    return residual.astype(dtype), _band_psf(nterms, shape).astype(dtype)
+
+
+def _clean(residual, psf, mask, options, threads=1):
+    """The model and what ``clean`` returns, with the record of the components."""
+    model = np.zeros_like(residual)
+    results = mtmfs.clean(
+        residual,
+        psf,
+        model,
+        mask,
+        record_iteration_history=True,
+        processing_function_threads=threads,
+        update_residual=False,
+        **options,
+    )
+    return model, results
+
+
+def _assert_same_bits(run, other):
+    np.testing.assert_array_equal(other[0], run[0])
+    np.testing.assert_equal(other[1], run[1])
+
+
+def _plain_clean(residual, psf, mask, options, **others):
+    """What :func:`_np_clean` finds with the options of ``clean``."""
+    names = {
+        "threshold_per_cycle": "threshold",
+        "max_iter_per_cycle_updated": "max_iter",
+    }
+    options = {"all_terms": False} | options | others
+    options = {names.get(name, name): value for name, value in options.items()}
+    return _np_clean(residual.astype(float), psf.astype(float), mask, **options)
+
+
+def _assert_is_the_plain_clean(run, plain, options, has_rms=True):
+    (model, results), (expected, record) = run, plain
+    is_at_threshold = (
+        not record or abs(record[-1]["peak_after"]) < options["threshold_per_cycle"]
+    )
+    assert results["stop_code"] == (
+        mtmfs.STOP_THRESHOLD if is_at_threshold else mtmfs.STOP_MAX_ITER
+    )
+    assert results["iterations_performed"] == len(record)
+    tolerance = 1e-9 if model.dtype == np.float64 else 2e-3
+    for name, field in (
+        ("l", "iteration_component_l"),
+        ("m", "iteration_component_m"),
+        ("scale", "iteration_component_scale"),
+        ("peak", "iteration_peak_residual"),
+        ("flux", "iteration_component_flux"),
+        ("rms", "iteration_residual_rms"),
+    ):
+        if name != "rms" or has_rms:
+            wanted = [component[name] for component in record]
+            np.testing.assert_allclose(results[field], wanted, tolerance, err_msg=name)
+    largest = np.abs(expected).max()
+    np.testing.assert_allclose(model, expected, rtol=0, atol=tolerance * largest)
+
+
+@pytest.mark.parametrize("mask_name", ["pixels", "gaps", "edge", "empty", "absent"])
+@pytest.mark.parametrize(
+    "nterms, dtype, options, level",
+    [
+        (1, np.float32, {}, 0.6),
+        (1, np.float64, {"all_terms": True, "gain": 0.0}, 0.5),
+        (3, np.float32, {"all_terms": True}, 0.6),
+        (3, np.float64, {"gain": -1.0, "small_scale_bias": 0.6}, 0.01),
+        (3, np.float64, {"all_terms": True, "mask_threshold": 0.0}, 0.01),
+        (4, np.float32, {"mask_threshold": 0.0}, 0.01),
+        (4, np.float64, {"all_terms": True, "small_scale_bias": -0.4}, 0.6),
+    ],
+)
+def test_the_components_are_those_of_a_plain_clean(
+    mask_name, nterms, dtype, options, level
+):
+    """The kernel works only on the pixels at which a component may be found. Its mask is of
+    bools, or of values that are weights. The clean stops at this part of its first peak."""
+    shape = (38, 51)
+    residual, psf = _noise(nterms, shape, dtype)
+    mask = _mask(mask_name, shape)
+    is_weight = options.get("mask_threshold") == 0.0 and mask is not None
+    if is_weight:
+        mask = mask * np.random.default_rng(8).uniform(0.3, 1.0, shape).astype(dtype)
+        if mask_name == "edge":
+            mask[mask == 0] = 0.01
+    scales = [0.0, 2.0, 5.0]
+    options = {
+        "scales": scales,
+        "gain": 0.2,
+        "threshold_per_cycle": 1e-3,
+        "max_iter_per_cycle_updated": 40,
+        **options,
+    }
+    _, first = _plain_clean(residual, psf, mask, options, max_iter=1)
+    assert len(first) == (mask_name != "empty")
+    if first:
+        options["threshold_per_cycle"] = level * abs(first[0]["peak"])
+    plain = _plain_clean(residual, psf, mask, options)
+    run = _clean(residual, psf, mask, options)
+    # Rounding decides whether a pixel far from the pixels of the mask has a weight, too.
+    has_rms = not is_weight or mask.all()
+    _assert_is_the_plain_clean(run, plain, options, has_rms)
+    prepared = mtmfs.prepare_psf(psf, scales)
+    for threads in (1, 2, 5):
+        _assert_same_bits(run, _clean(residual, psf, mask, options, threads))
+        _assert_same_bits(run, _clean(residual, prepared, mask, options, threads))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_several_threads_update_a_large_mask(dtype):
+    """Each of five threads has some thousand pixels of the searches."""
+    shape = (170, 131)
+    images = (*_noise(3, shape, dtype), _mask("gaps", shape))
+    options = {
+        "scales": [0.0, 2.0, 5.0],
+        "gain": 0.2,
+        "threshold_per_cycle": 0.1,
+        "max_iter_per_cycle_updated": 25,
+        "all_terms": True,
+    }
+    run = _clean(*images, options)
+    _assert_is_the_plain_clean(run, _plain_clean(*images, options), options)
+    for threads in (2, 5):
+        _assert_same_bits(run, _clean(*images, options, threads))
+
+
+def test_a_prepared_psf_serves_several_cleans():
+    """One PSF after the other, and each for cleans at the same time. A PSF gets the memory of
+    the one before it, also where the images are others. The array is not needed any more."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    options = {"scales": [0.0, 3.0, 6.0], "max_iter_per_cycle_updated": 30}
+    prepared = None
+    for nterms, dtype, shape, width in [
+        (3, np.float32, (38, 51), 1.0),
+        (3, np.float32, (38, 51), 1.4),
+        (2, np.float32, (38, 51), 1.0),
+        (2, np.float64, (33, 40), 1.0),
+        (2, np.float64, (33, 40), 1.4),
+    ]:
+        psf = _band_psf(nterms, shape, width).astype(dtype)
+        before = psf.copy()
+        prepared = mtmfs.prepare_psf(before, options["scales"], 2, prepared)
+        before[:] = np.nan
+        masks = [_mask(name, shape) for name in ("pixels", "gaps", "absent")]
+        residuals = [_noise(nterms, shape, dtype, seed)[0] for seed in range(3)]
+        runs = [_clean(residuals[k], psf, masks[k], options) for k in range(3)]
+        assert all(results["n_scale_components"] for _, results in runs)
+        with ThreadPoolExecutor(3) as pool:
+            again = [
+                pool.submit(_clean, residuals[k], prepared, masks[k], options)
+                for k in range(3)
+            ]
+        for run, other in zip(runs, again, strict=True):
+            _assert_same_bits(run, other.result())
+
+
+def test_a_prepared_psf_that_does_not_fit_is_refused():
+    psf = _band_psf(2, (38, 51))
+    prepared = mtmfs.prepare_psf(psf, [0.0, 3.0])
+    residual = np.random.default_rng(7).normal(size=(2, 38, 51))
+
+    def clean(given, message, residual=residual, error=ValueError, **options):
+        options = {"scales": [0.0, 3.0], "update_residual": False} | options
+        before, model = residual.copy(), np.zeros_like(residual)
+        with pytest.raises(error, match=message):
+            mtmfs.clean(residual, given, model, **options)
+        np.testing.assert_array_equal(residual, before)
+        assert not model.any()
+
+    clean(prepared, "update of the residual needs the psf", update_residual=True)
+    clean(prepared, "other images or scales", scales=[0.0, 4.0])
+    clean(prepared, "other images or scales", residual[:, :36].copy())
+    clean(prepared, "other images or scales", residual[:1].copy())
+    clean(prepared, "another dtype", residual.astype(np.float32))
+    clean(psf.tolist(), "psf must be", error=TypeError)
+    with pytest.raises(ValueError, match="psf must be finite"):
+        mtmfs.prepare_psf(np.full_like(psf, np.nan), [0.0, 3.0], earlier=prepared)
+    clean(prepared, "given to prepare_psf as earlier")
+
+
+@pytest.mark.parametrize("max_iter", [0, 50])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_all_terms_below_the_level_changes_nothing(dtype, max_iter):
+    psf = _band_psf(3, (32, 32)).astype(dtype)
+    sky = np.zeros((3, 32, 32), dtype)
+    sky[1, 12, 20] = 1.0
+    dirty = _dirty_from_model(psf, sky)
+    size = float(np.sqrt(psf[2, 16, 16]))
+    for level, codes in (
+        (1.001 * size, {0: mtmfs.STOP_THRESHOLD, 50: mtmfs.STOP_THRESHOLD}),
+        (0.999 * size, {0: mtmfs.STOP_NONE, 50: mtmfs.STOP_THRESHOLD}),
+    ):
+        residual, model = dirty.copy(), np.zeros_like(dirty)
+        result = mtmfs.clean(
+            residual,
+            psf,
+            model,
+            threshold_per_cycle=level,
+            max_iter_per_cycle_updated=max_iter,
+            all_terms=True,
+        )
+        assert result["stop_code"] == codes[max_iter]
+        assert (result["iterations_performed"] > 0) == (max_iter > 0 and level < size)
+        if not result["iterations_performed"]:
+            np.testing.assert_array_equal(residual, dirty)
+            assert not model.any()
+            np.testing.assert_allclose(result["peak_residual"], size, rtol=1e-5)
+
+
+def test_all_terms_tests_the_size_for_divergence():
+    """A loop gain that is too large for a PSF that is not that of the residual."""
+    psf = _band_psf(2, (32, 32))
+    sky = np.zeros((2, 32, 32))
+    sky[1, 16, 16] = 1.0
+    residual = _dirty_from_model(psf, sky)
+    # The clean subtracts with the other sign, and the peak of term 0 stays below its start.
+    psf[1:] *= 0.25
+    result = mtmfs.clean(
+        residual,
+        psf,
+        np.zeros_like(residual),
+        gain=0.9,
+        max_iter_per_cycle_updated=100,
+        max_iter_divergence=1,
+        divergence_rms_factor=1.1,
+        divergence_peak_factor=1.1,
+        record_iteration_history=True,
+        all_terms=True,
+    )
+    assert result["stop_code"] == mtmfs.STOP_DIVERGED
+    sizes = result["iteration_peak_residual"]
+    assert result["iterations_performed"] == len(sizes) < 20
+
+
+@pytest.mark.parametrize("scales, n_l", [([0.0], 24), ([0.0, 3.0, 5.0], 150)])
+def test_a_part_of_an_image_in_a_window_of_its_own(scales, n_l):
+    """The components are those of a clean of the whole image. The first mask is as long as the
+    distance of a side lobe, and the second one is longer than the patch that an iteration
+    changes. Extended sources lie at both ends of it."""
+    # The part, and an image with 100 pixels more on each side.
+    n_box, around = np.array([n_l, 7]), 100
+    shape = n_box + 2 * around
+    l, m = np.indices(shape) - shape[:, None, None] // 2  # noqa: E741
+    psf = np.exp(-(l**2 + m**2) / 4.0)
+    for side in (1, -1):
+        psf += 0.2 * np.exp(-((l - side * 20) ** 2 + (m - side * 3) ** 2) / 4.0)
+    sky, rng = np.zeros((1, *shape)), np.random.default_rng(1)
+    for row, flux in ((around + 1, 1.0), (around + n_l - 3, 0.77)):
+        # No two places are alike: rounding would decide between them.
+        sky[0, row - 3 : row + 4, around : around + 7] = rng.uniform(0.0, 0.05, (7, 7))
+        sky[0, row, around + 3] += flux
+    dirty = _dirty_from_model(psf[None], sky)
+
+    params = {"scales": scales, "gain": 0.2}
+    size = DeconvolverMtmfs.window_size(n_box, params)
+    assert np.all(size < n_box + around)
+    runs = []
+    for n_pixel in (shape, size):
+        # The pixels of the image and of the PSF that the window has.
+        first = around - (n_pixel - n_box) // 2
+        window = tuple(map(slice, first, first + n_pixel))
+        center = shape // 2 - n_pixel // 2
+        of_window = tuple(map(slice, center, center + n_pixel))
+        mask = np.zeros(shape, dtype=bool)
+        mask[around : around + n_l, around : around + 7] = True
+        model = np.zeros((1, *n_pixel))
+        results = DeconvolverMtmfs.clean_plane(
+            dirty[(0, *window)][None].copy(),
+            psf[of_window][None].copy(),
+            model,
+            mask[window].copy(),
+            200,
+            0.05,
+            params,
+        )
+        of_image = np.zeros(shape)
+        of_image[window] = model[0]
+        runs.append((results["iterations_performed"], of_image))
+    (n_iter, model), (n_iter_of_window, model_of_window) = runs
+    assert n_iter == n_iter_of_window > 10
+    np.testing.assert_allclose(model_of_window, model, rtol=0, atol=1e-9)
+    # A scale puts flux on the pixels around the mask, too.
+    assert model[:around].any() == (len(scales) > 1)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("threads", [1, 3])
+def test_equal_scores_choose_the_first_pixel_and_scale(dtype, threads):
+    """All blocks have the same peak and both scales have the kernel of a point."""
+    residual = np.ones((1, 64, 64), dtype=dtype)
+    psf = np.zeros_like(residual)
+    psf[0, 32, 32] = 1
+    mask = np.zeros((64, 64), bool)
+    mask[5:, 7:] = True
+    options = dict(
+        scales=[0.0, 0.4],
+        small_scale_bias=0.0,
+        gain=0.5,
+        threshold_per_cycle=0.0,
+        max_iter_per_cycle_updated=1,
+    )
+    _, results = _clean(residual, psf, mask, options, threads)
+    for key, value in (("l", 5), ("m", 7), ("scale", 0)):
+        np.testing.assert_array_equal(results[f"iteration_component_{key}"], [value])
+
+
+def test_a_prepared_psf_with_new_zero_rows():
+    """Reuse a buffer after moving the PSF to rows that were previously zero."""
+    shape = (80, 94)
+    options = {"scales": [0.0, 3.0], "max_iter_per_cycle_updated": 9}
+    psf = _band_psf(2, shape)
+    psf[:, :19] = psf[:, -19:] = 0
+    residual, mask = _noise(2, shape, np.float64)[0], _mask("pixels", shape)
+    prepared = mtmfs.prepare_psf(psf, options["scales"])
+    _clean(residual, prepared, mask, options)
+    shifted = np.roll(psf, 7, axis=1)
+    prepared = mtmfs.prepare_psf(shifted, options["scales"], earlier=prepared)
+    _assert_same_bits(
+        _clean(residual, shifted, mask, options),
+        _clean(residual, prepared, mask, options),
+    )

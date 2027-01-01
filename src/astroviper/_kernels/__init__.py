@@ -18,7 +18,8 @@ kernel         entries                           implementations
 ``asp``        ``clean``, ``clean_cube``         ``ref``, ``fast``, ``gpu``
 ``fft``        ``ifft_uv_to_lm``,                ``ref``, ``gpu``
                ``fft_lm_to_uv``,
-               ``subtract_convolution``
+               ``subtract_convolution``,
+               ``subtract_weighted_convolutions``
 ``grid``       ``anti_alias_grid``,              ``ref``, ``fast``, ``gpu``, ``ref1``
                ``anti_alias_grid_uv_sampling``,
                ``anti_alias_degrid``
@@ -59,7 +60,8 @@ entries are the uv <-> lm transforms of
 callers in ``normalization/normalize_image.py`` (the image, PSF and model
 transforms) and in ``feather.py`` call them by these names. With
 ``subtract_convolution``, from the same module, ``model_update/subtract_response.py``
-subtracts the response to many components from a residual image. The ``grid``
+subtracts the response to many components from a residual image. For Taylor terms,
+``subtract_weighted_convolutions`` sums the responses in Fourier space. The ``grid``
 entries are those of the gridder shim,
 ``gridders/anti_alias/anti_alias_grid_cpp``, the ``weights`` entries those
 of the imaging-weight shim,
