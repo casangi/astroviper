@@ -339,6 +339,9 @@ def test_noise_of_the_terms(weighting):
         moments = normalization.TAYLOR_NOISE_MOMENTS, normalization.TAYLOR_MOMENTS
         same = np.allclose(*moments, rtol=0, atol=1e-6)
         assert same == natural
+        weight = normalization.WEIGHT_AT_BEST_PLACE.item()
+        of_noise = weight * normalization.SENSITIVITY.values[0, 0] ** 2
+        assert (abs(of_noise - 1.0) < 2e-3) == natural
     nodes = np.meshgrid(normalization.l_raster, normalization.m_raster)
     at_nodes = taylor_term_noise(normalization, *map(np.ravel, nodes))
     np.testing.assert_allclose(
@@ -407,15 +410,17 @@ def test_largest_noise_of_the_orthonormal_terms():
     assert largest[0] == pytest.approx(1.0, abs=1e-6) and largest[1:].min() > 1.05
 
 
-def test_one_channel_and_one_term_are_the_image_of_a_cube():
+@pytest.mark.parametrize("applies_beam", [False, True])
+def test_one_channel_and_one_term_are_the_image_of_a_cube(applies_beam):
     """Also if there are more channels, but only one of them has data."""
     sums = _sums()
     one = sums.isel(frequency=[2])
     only_one = sums.where(sums.frequency == BAND[2], 0.0)
-    expected = make_normalization(one, n_power=1)
+    expected = make_normalization(one, n_power=1, applies_beam=applies_beam)
+    names = "FLAT_NOISE_MATRIX", "PRIMARY_BEAM", "SENSITIVITY", "WEIGHT_AT_BEST_PLACE"
     for case in (one, only_one):
-        found = _normalization(case, REFERENCE_FREQUENCY, 1, n_power=1)
-        for name in ("FLAT_NOISE_MATRIX", "PRIMARY_BEAM", "SENSITIVITY"):
+        found = _normalization(case, REFERENCE_FREQUENCY, 1, applies_beam, n_power=1)
+        for name in names:
             np.testing.assert_array_equal(found[name], expected[name])
         # The sums are not divided by their weights.
         values = np.ones((1, 4, 1, 1)) * float(sums.SUM_OF_WEIGHTS[0, 2, 0])

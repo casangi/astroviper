@@ -284,9 +284,9 @@ and adds them to sums:
   the setup has the arguments of `make_taylor_normalization`, which refuses others.
 - `TAYLOR_SKY_SUM` has the moments of the residual times the weights, without a division
   by the beam. The images of Taylor terms are made from it once, after the sum.
-- `CHI_SQUARED` and `N_VALID` count the samples that the gridder uses, of all
-  correlations. For the right sky model and right weights chi squared is twice the
-  number.
+- `CHI_SQUARED`, `CHI_SQUARED_IMAGING` and `N_VALID` count the samples that the gridder
+  uses, of all correlations, for each image channel. For the right sky model and right
+  weights the first one is twice the number.
 - A sample that one correlation cannot use is left out in all of them, before the
   weighting (`leave_out_unusable_samples`): the matrices of the weights need one set of
   baselines for all correlations.
@@ -346,11 +346,21 @@ and adds them to sums:
   width (`point_source_width`).
 - The sky model is `sky_xds`, a list of pixels with the Taylor terms of the true sky.
   `update_taylor_sky.py` adds to it, `predict_taylor_sky.py` predicts from it, and
-  `install_taylor_sky` makes an image from it at the end.
-- `model_update_continuum_wide_field` has all that follows a residual update: mask,
-  statistics, stop test, model update. It leaves the state of its caller as it was, so
-  that a residual update can be made again from there. Only `imaging_cycle` shortens a
-  change of the model (`take_model_step`) and gives the best one back.
+  `install_taylor_sky` makes an image from it at the end. After a model update it also has
+  what the next call needs to judge the change: the change in the terms of the residual,
+  and the sky model of before.
+- `model_update_continuum_wide_field` has all that follows a residual update: how much of
+  the last change stays, whether the best sky model comes back, mask, statistics, stop
+  test, model update. The two rules for a sky model that gets worse are those of a cube
+  (`take_taylor_model_step`, `return_to_best_taylor_sky`). All image channels have one sky
+  model, so here they are one channel, and all Taylor terms of a Stokes plane keep the
+  same part of a change.
+- Each imaging cycle is a graph of its own. So this function cannot make a residual update
+  once more, as `imaging_cycle` does. It returns the `outcome` `"repeat"`, and its caller
+  makes it. The caller also keeps the residual image of before: this one is as large as the
+  image, while the states that go from call to call are small.
+- It changes only the image and leaves the states of its caller as they were, so that a task
+  that failed can run again.
 - `restore_taylor_sky.py` convolves the sky model, and turns the residual back to Taylor
   terms. `restore_continuum_image` refuses these images.
 - The imagers without beam models refuse the products of those with them

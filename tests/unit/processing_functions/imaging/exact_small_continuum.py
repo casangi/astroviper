@@ -5,9 +5,9 @@ The sources of :mod:`.exact_small_field` get Taylor terms: ``S(nu) = sum_t S_t x
 the frequency, with squint and leakage, and their own pointing errors.
 
 :func:`prepare` and :func:`update_residual` call the processing functions as a graph does: one
-image channel after the other, in one task or more. :func:`clean` runs whole imaging cycles,
-for which :data:`WIDE_FIELD` has room for sources beside each other out to the edge of the
-beams.
+image channel after the other, in one task or more. :func:`imaging_cycle` makes one imaging
+cycle and :func:`clean` all of them, for which :data:`WIDE_FIELD` has room for sources beside
+each other out to the edge of the beams.
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ from astroviper.processing_functions.imaging.utils.clean_mask import install_cle
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     calculate_frequency_boundaries,
 )
+from astroviper.utils.data_group_tools import set_data_group_roles_xds
 from tests.unit.processing_functions.imaging import exact_small_field as field
 
 REFERENCE_FREQUENCY = 3.0e9
@@ -345,39 +346,70 @@ def add_residual(img_xds, prepared, sky_xds=None):
     sums_xds = update_residual(prepared, sky_xds)
     for name in sums_xds.data_vars:
         img_xds[name] = sums_xds[name]
+    roles = sums_xds.attrs["data_groups"]["residual"]
+    set_data_group_roles_xds(img_xds, "residual", roles)
     IMAGER.combine(img_xds, prepared["config"], {}, initialize_static_products=False)
 
 
+def keep_in_memory():
+    """The two functions of ``model_update_continuum_wide_field`` that keep the residual of
+    before, for a run without files."""
+    kept = {}
+    return {
+        "read_previous_residual": lambda rows: kept["residual"][..., rows, :],
+        "write_previous_residual": lambda residual: kept.update(
+            residual=residual.copy()
+        ),
+    }
+
+
+def imaging_cycle(
+    img_xds,
+    prepared,
+    before=None,
+    cycle_controls=None,
+    clean_mask=None,
+    **options,
+):
+    """A residual update and what follows it, in the order of the graph of the application.
+
+    ``before`` is what the call before has returned, ``None`` for the first one, and
+    ``options`` are arguments of ``model_update_continuum_wide_field``, with the two of
+    :func:`keep_in_memory`, the same ones in all calls.
+    """
+    before = before or {}
+    setup_products = prepared["config"]["setup_products"]
+    normalization = setup_products["taylor_normalization_xds"]
+    states = ("cycle_control_state", "imaging_dict", "auto_mask_state", "model_history")
+    add_residual(img_xds, prepared, before.get("sky_xds"))
+    if clean_mask is not None:
+        install_clean_mask(img_xds, clean_mask)
+    turn_taylor_residual(img_xds, normalization, True)
+    return model_update_continuum_wide_field(
+        img_xds,
+        setup_products,
+        before.get("sky_xds"),
+        {**CYCLE_CONTROLS, **(cycle_controls or {})},
+        **{name: before.get(name) for name in states},
+        **options,
+    )
+
+
 def clean(img_xds, prepared, cycle_controls=None, clean_mask=None, **options):
-    """Whole imaging cycles, in the order of the graph of the application.
+    """Whole imaging cycles.
 
     ``img_xds`` and ``prepared`` are those of :func:`prepare` with the fit of the beam
     (``point_spread_function_gaussian_fit_continuum``), and ``options`` are arguments of
     ``model_update_continuum_wide_field``. Returns the last sky model, which belongs to the
-    residual in ``img_xds``, and what the last model update has returned.
+    residual in ``img_xds``, and what the last call of :func:`imaging_cycle` has returned.
     """
-    setup_products = prepared["config"]["setup_products"]
-    normalization = setup_products["taylor_normalization_xds"]
-    result = dict.fromkeys(
-        ["sky_xds", "cycle_control_state", "imaging_dict", "auto_mask_state"]
-    )
-    while True:
-        add_residual(img_xds, prepared, result["sky_xds"])
-        if clean_mask is not None:
-            install_clean_mask(img_xds, clean_mask)
-        turn_taylor_residual(img_xds, normalization, True)
-        result = model_update_continuum_wide_field(
-            img_xds,
-            setup_products,
-            result["sky_xds"],
-            {**CYCLE_CONTROLS, **(cycle_controls or {})},
-            result["cycle_control_state"],
-            result["imaging_dict"],
-            auto_mask_state=result["auto_mask_state"],
-            **options,
+    options |= keep_in_memory()
+    result = {"outcome": None}
+    while result["outcome"] != "converged":
+        result = imaging_cycle(
+            img_xds, prepared, result, cycle_controls, clean_mask, **options
         )
-        if result["stopcode"].imaging != 0:
-            break
+    normalization = prepared["config"]["setup_products"]["taylor_normalization_xds"]
     turn_taylor_residual(img_xds, normalization, False)
     return result["sky_xds"], result
 

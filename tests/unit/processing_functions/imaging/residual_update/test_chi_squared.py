@@ -237,6 +237,65 @@ def test_a_channel_gets_its_best_sky_model_back():
             assert fields.get("n_model_updates_kept") == best
 
 
+@pytest.mark.parametrize("values, codes, returned", CHANNELS)
+def test_a_continuum_image_gets_its_best_sky_model_back(
+    values, codes, returned, monkeypatch
+):
+    """Each of the channels above as a continuum image with three image channels. Its sky
+    model is an object that is given back as it is, ``None`` before the first model update. A
+    warning names the update once, and only if the best one comes back."""
+    warnings = []
+    monkeypatch.setattr(chi_squared.logger, "warning", warnings.append)
+    residual = {"chi_squared_imaging": "CHI_SQUARED_IMAGING"}
+    img_xds = xr.Dataset(
+        {"CHI_SQUARED_IMAGING": (("time", "image_channel"), np.zeros((1, 3)))},
+        attrs={"data_groups": {"residual": residual}},
+    )
+    history, sky_xds, come_back = {}, None, []
+
+    def return_to_best(n, stop_codes=None):
+        found, has_returned = chi_squared.return_to_best_taylor_sky(
+            sky_xds, history, stop_codes
+        )
+        if has_returned:
+            come_back.append((n, found))
+        else:
+            assert found is sky_xds
+
+    for n, value in enumerate(values.split()):
+        whole, _, left = value.strip("=").partition(">")
+        img_xds.CHI_SQUARED_IMAGING.values[0] = float(whole) * np.array([0.5, 0.2, 0.3])
+        is_new = n > 0 and not value.startswith("=")
+        if is_new:
+            sky_xds = xr.Dataset(attrs={"update": n})
+        chi_squared.remember_best_taylor_sky(
+            img_xds,
+            sky_xds,
+            history,
+            min(n, 5),
+            float(whole) - float(left or whole),
+            has_changed=is_new,
+        )
+        return_to_best(n)
+    return_to_best(6, np.array([[codes]]))
+
+    if returned is None:
+        assert come_back == [] and warnings == []
+        return
+    best, after, stop_code = returned
+    ((n, found),) = come_back
+    assert n == (after if stop_code == 5 else 6)
+    assert found is None if best == 0 else found.attrs["update"] == best
+    (warning,) = warnings
+    assert f"with the sky model of {best} model updates" in warning
+    state = make_cycle_control_state(threshold=0.1)
+    ensure_planes(state, 1, 1, 2)
+    record = {Key(0, pol, 0): {} for pol in range(2)}
+    chi_squared.record_best_model(state, record, history)
+    assert np.all(state["stop_code_of_channel"] == stop_code)
+    assert record[Key(0, 1, 0)] == {"n_model_updates_kept": best}
+
+
 def test_a_channel_with_two_levels_goes_on_with_one_before_it_stops():
     """Chi squared of the first channel grows twice, and then twice again. That of the second
     one falls all the time. The sky models have pixels and listed point sources."""

@@ -136,10 +136,12 @@ def update_taylor_sky(
     sky_xds : xarray.Dataset
         The sky model with the new components: ``SKY`` ``(pixel, taylor_term,
         polarization)`` float64, the Taylor terms of the true sky in Jy, Q and U relative
-        to the axis ``m``, with ``L_INDEX`` and ``M_INDEX``. ``ORTHONORMAL_STEP``, of the
-        same shape, is what this update has added, in the orthonormal terms of the
-        residual. A component that went to another pixel is 0, and its pixel stays until
-        the next model update.
+        to the axis ``m``, with ``L_INDEX`` and ``M_INDEX``. Two more variables of the same
+        shape are for
+        :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_taylor_model_step`:
+        ``ORTHONORMAL_STEP``, what this update has added, in the orthonormal terms of the
+        residual, and ``PREVIOUS_SKY``, ``SKY`` without it. A moved component leaves
+        a zero at its former pixel until the next model update.
     imaging_dict : dict
         The record of the model update, keyed by ``Key(time, pol, chan)``. A residual in it
         is the size of all orthonormal terms
@@ -331,7 +333,9 @@ def update_taylor_sky(
     T_deconvolve = time.time() - start_deconvolve
 
     steps = [of_plane[1:] for of_plane in components]
-    pixels, step, sky = _add_components(normalization_at, old_pixels, old_sky, steps)
+    pixels, step, previous_sky, sky = _add_components(
+        normalization_at, old_pixels, old_sky, steps
+    )
     for pol, (where, _) in enumerate(merged):
         # A component that went to another pixel is 0, and not a rounding error.
         with_component, left = _sum_of(components[pol])
@@ -340,10 +344,11 @@ def update_taylor_sky(
     l_index, m_index = np.divmod(pixels, n_m)
     new_sky_xds = make_sky_xds(img_xds, l_index, m_index, sky)
     new_sky_xds["ORTHONORMAL_STEP"] = (new_sky_xds.SKY.dims, step)
+    new_sky_xds["PREVIOUS_SKY"] = (new_sky_xds.SKY.dims, previous_sky)
 
     inside = primary_beam[l_index, m_index] >= params["primary_beam_limit"]
     flux = sky[inside]
-    start_flux = old_sky[inside[np.searchsorted(pixels, old_pixels)]].sum(axis=0)
+    start_flux = previous_sky[inside].sum(axis=0)
     imaging_dict, diverged = {}, []
     for pol in range(n_pol):
         record = _record_of_plane(
@@ -454,8 +459,8 @@ def _add_components(normalization_at, old_pixels, old_sky, steps):
         The pixels that hold a component in one of the Stokes parameters.
     step : numpy.ndarray
         ``[pixel, taylor_term, polarization]``, the orthonormal terms of ``steps``.
-    sky : numpy.ndarray
-        The same shape, the Taylor terms of the sky after the model update.
+    previous_sky, sky : numpy.ndarray
+        The same shape, the Taylor terms of the sky before and after the model update.
     """
     pixels = np.unique(
         np.concatenate([old_pixels, *(where for found in steps for where, _ in found)])
@@ -471,8 +476,11 @@ def _add_components(normalization_at, old_pixels, old_sky, steps):
     # A wide component can reach over the end of the beams, where nothing is seen.
     beam = np.where(beam > 0, beam, np.inf)
     sky /= beam[:, None, None]
-    sky[np.searchsorted(pixels, old_pixels)] += old_sky
-    return pixels, step, sky
+    of_old = np.searchsorted(pixels, old_pixels)
+    sky[of_old] += old_sky
+    previous_sky = np.zeros_like(sky)
+    previous_sky[of_old] = old_sky
+    return pixels, step, previous_sky, sky
 
 
 def _factor_of_the_center(psf_at_center, n_terms):

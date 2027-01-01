@@ -819,7 +819,8 @@ def weight_at_best_place(
     Parameters
     ----------
     weight_sums_xds : xarray.Dataset
-        From :func:`make_weight_sums`, for the channels of the two arrays.
+        ``SUM_OF_WEIGHTS`` from :func:`make_weight_sums`, for the channels of the two arrays:
+        for a continuum image their sum over all channels.
     flat_noise_matrix : numpy.ndarray, [n_time, n_frequency, n_l, n_m, n_stokes, n_stokes]
     primary_beam : numpy.ndarray, [n_time, n_frequency, n_l, n_m]
     has_squared_beams : bool

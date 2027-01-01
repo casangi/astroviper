@@ -26,12 +26,17 @@ def test_the_size_of_all_terms(with_regions):
         "sky": "RESIDUAL",
         "mask": "MASK",
         "max_sidelobe_point_spread_function": "SIDELOBE",
+        "chi_squared": "CHI_SQUARED",
+        "n_valid": "N_VALID",
     }
+    channels = ("time", "image_channel")
     img_xds = xr.Dataset(
         {
             "RESIDUAL": (("time", "taylor_term", "polarization", "l", "m"), residual),
             "MASK": (("time", "polarization", "l", "m"), mask),
             "SIDELOBE": (("time", "polarization"), [[0.1, 0.2]]),
+            "CHI_SQUARED": (channels, [[5.0, 7.0, 6.0]]),
+            "N_VALID": (channels, [[30.0, 0.0, 40.0]]),
         },
         attrs={"data_groups": {"residual": group}},
     )
@@ -55,6 +60,9 @@ def test_the_size_of_all_terms(with_regions):
         pytest.approx(size[1].max(where=mask[0, 1], initial=0))
     ]
     assert fields["max_psf_sidelobe"] == (0.4 if with_regions else 0.2)
+    for fields in statistics.values():
+        assert [list(values) for values in fields["chi_squared"]] == [[5.0, 7.0, 6.0]]
+        assert [list(values) for values in fields["n_valid"]] == [[30.0, 0.0, 40.0]]
     xr.testing.assert_identical(img_xds, before)
 
 
@@ -77,12 +85,16 @@ def test_noise_in_the_same_primary_beam_at_two_image_sizes(all_terms):
             "mask": "MASK",
             "max_sidelobe_point_spread_function": "SIDELOBE",
             "primary_beam": "BEAM",
+            "chi_squared": "CHI_SQUARED",
+            "n_valid": "N_VALID",
         }
         image = xr.Dataset(
             {
                 "RESIDUAL": (("time", "taylor_term", "polarization", "l", "m"), sky),
                 "MASK": (("time", "polarization", "l", "m"), mask[:, 0]),
                 "SIDELOBE": (("time", "polarization"), [[0.1]]),
+                "CHI_SQUARED": (("time", "image_channel"), [[1.0]]),
+                "N_VALID": (("time", "image_channel"), [[63.0]]),
                 "BEAM": (
                     ("time", "frequency", "polarization", "l", "m"),
                     beam,

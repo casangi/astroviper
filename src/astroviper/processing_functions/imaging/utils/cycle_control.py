@@ -3324,7 +3324,8 @@ def record_model_step(
     imaging_dict : dict
         Statistics of the residual after the change
         (:func:`build_residual_imaging_dict`). Modified in place: ``model_step`` and
-        ``chi_squared_kept``.
+        ``chi_squared_kept``. In a continuum image ``chi_squared`` has a value for each of
+        its image channels, which are one sum here.
     part : numpy.ndarray, [n_time, n_frequency, n_polarization]
         From :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`.
     chi_squared_excess : numpy.ndarray, [n_time, n_frequency]
@@ -3344,7 +3345,8 @@ def record_model_step(
     cycle_control_state["divergence_stopped"][is_stopped] = True
     for key, fields in imaging_dict.items():
         fields["model_step"] = [float(part[_key_index(key)])]
-        kept = fields["chi_squared"][-1] - chi_squared_excess[key.time, key.chan]
+        chi_squared = np.sum(fields["chi_squared"][-1])
+        kept = chi_squared - chi_squared_excess[key.time, key.chan]
         fields["chi_squared_kept"] = [float(kept)]
 
 

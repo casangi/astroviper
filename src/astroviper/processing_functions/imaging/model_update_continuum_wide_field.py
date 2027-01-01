@@ -1,10 +1,22 @@
 """The decision after a residual update of a continuum image with beam models, and its model update.
 
-The stop test compares a residual with the limits of the imaging cycles, not with the residual
-of the update before. So nothing stops a sky model that gets worse, and no warning says it. With
-a source that had no pixel in the mask, for example, the residual grew by a factor of 1.7 in
-each cycle. A caller that compares the residuals can repeat the last update from the state of
-before.
+The steps are those of a cube with beam models
+(:func:`~astroviper.processing_functions.imaging.imaging_cycle.imaging_cycle`). A caller makes a
+residual update and calls :func:`model_update_continuum_wide_field`, again and again, until the
+``outcome`` is ``"converged"``:
+
+1. Of the last change of the sky model only the best part stays, if it was too long
+   (:func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_taylor_model_step`).
+2. If chi squared has grown in two model updates one after the other, the best sky model comes
+   back (:mod:`~astroviper.processing_functions.imaging.residual_update.chi_squared`).
+3. The automatic mask and the statistics of the residual.
+4. The stop test.
+5. The model update, if a plane goes on.
+
+A run does not end with a shortened change, because its residual image is a mixture of two. Nor
+does it end with a sky model that fits the data worse than an earlier one, if a limit ends it.
+The ``outcome`` is ``"repeat"`` then: the residual update of the sky model that comes back is
+still missing. This one is not a new imaging cycle.
 """
 
 from astroviper.utils.param_docs import shares_param_docs
@@ -26,16 +38,17 @@ def model_update_continuum_wide_field(
     processing_function_threads=1,
     fft_backend="scipy",
     *,
+    model_history,
+    read_previous_residual,
+    write_previous_residual,
     n_planes_at_once: int | None = None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """Test whether the imaging cycles go on, and clean the residual if they do.
 
-    In this order: the automatic mask, the statistics of the residual, the stop test and,
-    if a plane goes on, the model update. Only ``img_xds`` changes in place. A caller that has
-    to repeat the residual update thus still has the sky model, the states and the record of
-    before.
+    The steps are those of the module docstring. Only ``img_xds`` changes in place. So a task
+    that failed can read the image again and run with the same other arguments.
 
     With ``regions_xds`` in ``setup_products`` the clean knows the point spread functions of
     each region of the image. Without them it takes those of a source at the centre for the
@@ -629,6 +642,18 @@ def model_update_continuum_wide_field(
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
+    model_history : dict or None
+        What this function returned after the preceding residual update, with the best sky
+        model until then; ``None`` after the first one.
+    read_previous_residual : callable
+        Takes a slice of rows and returns there what ``write_previous_residual`` got in the
+        call of the last model update, ``[n_time, n_taylor_terms, n_polarization, n_rows,
+        n_m]``. It is called only after a model update.
+    write_previous_residual : callable
+        Takes ``SKY_RESIDUAL_ORTHONORMAL``, ``[n_time, n_taylor_terms, n_polarization, n_l,
+        n_m]``, before the model update changes this array in place, and keeps the values, in
+        memory or in a file. A file must not take the place of the one that
+        ``read_previous_residual`` reads: a task that failed runs again.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -671,14 +696,34 @@ def model_update_continuum_wide_field(
     Returns
     -------
     dict
-        - ``stopcode``, ``stopdesc`` : the result of the stop test. A model update has run if
-          ``stopcode.imaging`` is 0.
-        - ``sky_xds`` : the sky model. After a model update it is a new dataset, and has
-          what this update has added in ``ORTHONORMAL_STEP``.
-        - ``cycle_control_state``, ``auto_mask_state`` : for the next call.
-        - ``imaging_dict`` : the record with this model update.
-        - ``residual_statistics`` : the statistics of the residual before it.
-        - ``timing_model_update`` : pandas.DataFrame, one row.
+        - ``outcome`` : ``"continue"``, a model update has run; ``"repeat"``, none has run, and
+          the residual image is not that of ``sky_xds``; ``"converged"``, the imaging cycles
+          have ended, and it is that of ``sky_xds``. After the first two the caller makes
+          the residual update of ``sky_xds`` and calls this function again.
+        - ``stopcode``, ``stopdesc`` : why the imaging cycles have ended, and 0 as
+          ``stopcode.imaging`` before that.
+        - ``sky_xds`` : the sky model. The argument has not changed. After a model update it
+          also has what
+          :func:`~astroviper.processing_functions.imaging.model_update.update_taylor_sky.update_taylor_sky`
+          adds for the next call, which the residual update does not need.
+        - ``cycle_control_state``, ``auto_mask_state``, ``model_history`` : for the next call.
+        - ``imaging_dict`` : the record with this model update and the statistics of the
+          residual before it.
+        - ``residual_statistics`` : the statistics of the residual before the model update, ``{}``
+          if the best sky model came back before they were made. ``model_step`` is the part of
+          its last change that a plane has kept: 0 stops it as diverged. ``chi_squared``, the
+          sum of ``WEIGHT`` times the squared residual visibility, and ``n_valid``, the
+          number of samples in it, have a value for each image channel, and noise alone gives
+          2 ``n_valid`` if ``WEIGHT`` is 1 / sigma^2. ``chi_squared_kept`` is the sum over
+          the channels for the part of the change that stays. After a shortened change this is
+          an estimate from the images, which is good only if the imaging weights are nearly
+          natural. ``one_level_after`` is the number of model updates after which this sum,
+          with the imaging weights, had grown and the second level (``refinement_fraction``)
+          was left out.
+          ``n_model_updates_kept`` is the number of those in the sky model that came back at
+          the end.
+        - ``timing_model_update`` : pandas.DataFrame, one row. ``T_model_step`` has both rules
+          for a sky model that gets worse, and the call of ``write_previous_residual``.
     """
     import copy
     import time
@@ -687,6 +732,16 @@ def model_update_continuum_wide_field(
     import pandas as pd
 
     from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+    from astroviper.processing_functions.imaging.residual_update.chi_squared import (
+        chi_squared_excess,
+        record_best_model,
+        remember_best_taylor_sky,
+        return_to_best_taylor_sky,
+    )
+    from astroviper.processing_functions.imaging.residual_update.take_model_step import (
+        find_changed_taylor_planes,
+        take_taylor_model_step,
+    )
     from astroviper.processing_functions.imaging.utils import (
         check_convergence,
         complete_cycle_control_params,
@@ -696,6 +751,7 @@ def model_update_continuum_wide_field(
         make_cycle_control_state_from_params,
         merge_imaging_dicts,
         record_cycle_time,
+        record_model_step,
         record_model_update,
         refinement_threshold_per_cycle,
         resolve_max_cycles,
@@ -723,64 +779,136 @@ def model_update_continuum_wide_field(
     imager = IMAGERS[imager]
     taylor_normalization_xds = setup_products["taylor_normalization_xds"]
     planes = (img_xds.sizes["time"], 1, img_xds.sizes["polarization"])
-    # The caller keeps the record and the state of before.
+    sensitivity = np.broadcast_to(
+        taylor_normalization_xds.SENSITIVITY.isel(taylor_term=0).values, planes
+    )
+    # The caller keeps the record and the states of before.
     imaging_dict = {
         plane: dict(fields) for plane, fields in (imaging_dict or {}).items()
     }
-    timing = {}
-    start = time.time()
     cycle_control_state = (
         make_cycle_control_state_from_params(cycle_control_params)
         if cycle_control_state is None
         else copy.deepcopy(cycle_control_state)
     )
     ensure_planes(cycle_control_state, *planes)
-
-    if auto_mask_params is not None:
-        threshold_per_cycle = np.full(planes, np.inf)
-        for key, fields in imaging_dict.items():
-            threshold_per_cycle[key.time, key.chan, key.pol] = fields[
-                "threshold_per_cycle"
-            ][-1]
-        threshold = np.asarray(cycle_control_params["threshold"], dtype=float)
-        planes_without_model = None
-        if cycle_control_state["polarization_threshold_fraction"] > 0:
-            planes_without_model = np.ones(planes, dtype=bool)
-            if sky_xds is not None:
-                planes_without_model &= (
-                    ~(sky_xds.SKY != 0).any(("pixel", "taylor_term")).values
-                )
-        auto_mask_state = imager.auto_mask(
-            img_xds,
-            auto_mask_params,
-            auto_mask_state=auto_mask_state,
-            primary_beam_limit=cycle_control_params["primary_beam_limit"],
-            threshold_reached=(threshold > 0) & (threshold_per_cycle <= threshold),
-            processing_function_threads=processing_function_threads,
-            image_data_group_in_name=image_data_group_in_name,
-            image_data_group_out_name=image_data_group_in_name,
-            fft_backend=fft_backend,
-            planes_without_model=planes_without_model,
-            input_checked=True,
-        )
-    timing["T_auto_mask"] = time.time() - start
+    model_step, best_models = np.ones(planes), {}
+    if model_history is not None:
+        model_step = model_history["model_step"]
+        best_models = {
+            channel: dict(kept)
+            for channel, kept in model_history["best_models"].items()
+        }
+    timing = dict.fromkeys(["T_model_step", "T_auto_mask", "T_cycle_control"], 0.0)
 
     start = time.time()
-    residual_statistics = imager.residual_imaging_dict(
-        img_xds, image_data_group_in_name, cycle_control_params
+    part, has_changed = np.ones(planes), False
+    excess_imaging, excess = np.zeros((2, *planes[:2]))
+    if sky_xds is not None and "ORTHONORMAL_STEP" in sky_xds:
+        changed_planes = find_changed_taylor_planes(sky_xds)
+        sky_xds, part, slopes = take_taylor_model_step(
+            img_xds,
+            sky_xds,
+            read_previous_residual,
+            image_data_group_in_name,
+            processing_function_threads,
+        )
+        excess_imaging, excess = chi_squared_excess(
+            img_xds,
+            best_models,
+            part,
+            slopes,
+            taylor_normalization_xds,
+            image_data_group_in_name,
+        )
+        has_changed = bool(np.any(changed_planes & (part > 0.0)))
+        # The model update did not change the planes that had stopped before it.
+        is_running = cycle_control_state["stop_code_imaging"] == 0
+        model_step = np.where(is_running, part, model_step)
+    remember_best_taylor_sky(
+        img_xds,
+        sky_xds,
+        best_models,
+        cycle_control_state["cycles_done"],
+        excess_imaging.item(),
+        has_changed,
+        image_data_group_in_name,
     )
-    resolve_max_cycles(
-        cycle_control_state,
-        residual_statistics,
-        sensitivity=np.broadcast_to(
-            taylor_normalization_xds.SENSITIVITY.isel(taylor_term=0).values, planes
-        ),
-        noise_is_threshold=imager.noise_is_threshold,
+    sky_xds, has_returned = return_to_best_taylor_sky(
+        sky_xds,
+        best_models,
+        has_two_levels=cycle_control_state["refinement_fraction"] is not None,
     )
-    stopcode, stopdesc = check_convergence(cycle_control_state, residual_statistics)
-    timing["T_cycle_control"] = time.time() - start
+    timing["T_model_step"] = time.time() - start
 
-    if stopcode.imaging == 0:
+    outcome, residual_statistics = "repeat", {}
+    if not has_returned:
+        start = time.time()
+        if auto_mask_params is not None:
+            threshold_per_cycle = np.full(planes, np.inf)
+            for key, fields in imaging_dict.items():
+                threshold_per_cycle[key.time, key.chan, key.pol] = fields[
+                    "threshold_per_cycle"
+                ][-1]
+            threshold = np.asarray(cycle_control_params["threshold"], dtype=float)
+            planes_without_model = None
+            if cycle_control_state["polarization_threshold_fraction"] > 0:
+                planes_without_model = np.ones(planes, dtype=bool)
+                if sky_xds is not None:
+                    planes_without_model &= (
+                        ~(sky_xds.SKY != 0).any(("pixel", "taylor_term")).values
+                    )
+            auto_mask_state = imager.auto_mask(
+                img_xds,
+                auto_mask_params,
+                auto_mask_state=auto_mask_state,
+                primary_beam_limit=cycle_control_params["primary_beam_limit"],
+                threshold_reached=(threshold > 0) & (threshold_per_cycle <= threshold),
+                processing_function_threads=processing_function_threads,
+                image_data_group_in_name=image_data_group_in_name,
+                image_data_group_out_name=image_data_group_in_name,
+                fft_backend=fft_backend,
+                planes_without_model=planes_without_model,
+                input_checked=True,
+            )
+        timing["T_auto_mask"] = time.time() - start
+
+        start = time.time()
+        residual_statistics = imager.residual_imaging_dict(
+            img_xds, image_data_group_in_name, cycle_control_params
+        )
+        record_model_step(cycle_control_state, residual_statistics, model_step, excess)
+        record_best_model(cycle_control_state, residual_statistics, best_models)
+        resolve_max_cycles(
+            cycle_control_state,
+            residual_statistics,
+            sensitivity=sensitivity,
+            noise_is_threshold=imager.noise_is_threshold,
+        )
+        # A run does not end here with a mixture of two residual images, nor with a sky model
+        # that is worse than an earlier one. So the stop test gets a copy of the state: no
+        # residual counts twice.
+        next_state = copy.deepcopy(cycle_control_state)
+        stopcode, _ = check_convergence(next_state, residual_statistics)
+        if stopcode.imaging == 0:
+            outcome = "continue"
+        elif np.all(part == 1.0):
+            sky_xds, has_returned = return_to_best_taylor_sky(
+                sky_xds, best_models, next_state["stop_code_imaging"]
+            )
+            outcome = "repeat" if has_returned else "converged"
+        if outcome != "repeat":
+            cycle_control_state = next_state
+        timing["T_cycle_control"] = time.time() - start
+
+    if outcome == "continue":
+        start = time.time()
+        residual = img_xds[
+            img_xds.attrs["data_groups"][image_data_group_in_name]["sky"]
+        ]
+        dims = ("time", "taylor_term", "polarization", "l", "m")
+        write_previous_residual(residual.transpose(*dims).values)
+        timing["T_model_step"] += time.time() - start
         max_iter_per_cycle_updated, threshold_per_cycle = get_per_cycle_limits(
             cycle_control_state, residual_statistics
         )
@@ -812,15 +940,21 @@ def model_update_continuum_wide_field(
         copy_residual_statistics(update_dict, residual_statistics)
         record_cycle_time(update_dict, "t_model_update", timing["T_model_update"])
         update_counts(cycle_control_state, update_dict)
-        record_model_update(cycle_control_state, update_dict)
+        record_model_update(
+            cycle_control_state,
+            update_dict,
+            has_changed=find_changed_taylor_planes(sky_xds),
+        )
         imaging_dict = merge_imaging_dicts([imaging_dict, update_dict])
 
     return {
-        "stopcode": stopcode,
-        "stopdesc": stopdesc,
+        "outcome": outcome,
+        "stopcode": cycle_control_state["stopcode"],
+        "stopdesc": cycle_control_state["stopdescription"],
         "sky_xds": sky_xds,
         "cycle_control_state": cycle_control_state,
         "auto_mask_state": auto_mask_state,
+        "model_history": {"model_step": model_step, "best_models": best_models},
         "imaging_dict": imaging_dict,
         "residual_statistics": residual_statistics,
         "timing_model_update": pd.DataFrame([timing]),

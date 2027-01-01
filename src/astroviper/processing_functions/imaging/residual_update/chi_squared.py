@@ -10,9 +10,14 @@ There are two of these sums. That with the weights of the data is for the record
 compared with the noise. The rule here takes the one with the imaging weights, because the
 images have these weights, too: it is what a model update makes smaller. With natural weights
 both are the same.
+
+A continuum image has one sky model for all its channels, so here it is one channel, with
+their chi squared together. Its sky model is a list of pixels, for which there are the
+functions with ``taylor_sky`` in their names. The rule is the same.
 """
 
 import numpy as np
+import toolviper.utils.logger as logger
 
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
@@ -54,6 +59,9 @@ _ROUNDING = 1e-12
 _N_GROWN = 2
 # The stop codes of a plane that has reached what it was cleaned for.
 _REACHED = (IMAGING_ZERO_MASK, IMAGING_THRESHOLD, IMAGING_ENTROPY)
+
+# The channel ``(time, frequency)`` that a continuum image is.
+_CONTINUUM_CHANNEL = (0, 0)
 
 # The roles of the sums of :func:`add_chi_squared` and their variables.
 SUMS_OF_SQUARES = {
@@ -167,17 +175,21 @@ def chi_squared_excess(
     Parameters
     ----------
     img_xds : xarray.Dataset
-        Image after :func:`add_chi_squared`.
+        Image after :func:`add_chi_squared`, or continuum image after a residual update.
     history : dict
-        From :func:`remember_best_model` after the last residual update: chi squared before
-        the change.
+        From :func:`remember_best_model` or :func:`remember_best_taylor_sky` after the last
+        residual update: chi squared before the change.
     part, slopes : numpy.ndarray
         ``[n_time, n_frequency, n_polarization]`` and ``[2, ...]``, from
-        :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`.
+        :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_model_step`
+        or, with one frequency, from
+        :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_taylor_model_step`.
     normalization_xds : xarray.Dataset
-        With ``WEIGHT_AT_BEST_PLACE``
-        (:func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.make_normalization`),
-        which makes slopes of chi squared out of those in the images.
+        With ``WEIGHT_AT_BEST_PLACE``, which makes slopes of chi squared out of those in the
+        images: from
+        :func:`~astroviper.processing_functions.imaging.normalization.weight_matrix.make_normalization`
+        or
+        :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`.
     image_data_group_residual_name : str, optional
 
     Returns
@@ -188,9 +200,14 @@ def chi_squared_excess(
     """
     data_group = img_xds.attrs["data_groups"][image_data_group_residual_name]
     of_weights, of_imaging_weights = (
-        img_xds[data_group[role]].values
-        for role in ("chi_squared", "chi_squared_imaging")
+        img_xds[data_group[role]] for role in ("chi_squared", "chi_squared_imaging")
     )
+    if "image_channel" in of_weights.dims:
+        of_weights, of_imaging_weights = (
+            values.sum("image_channel").expand_dims("frequency", axis=1)
+            for values in (of_weights, of_imaging_weights)
+        )
+    of_weights, of_imaging_weights = of_weights.values, of_imaging_weights.values
     weight = normalization_xds.WEIGHT_AT_BEST_PLACE.values
     excess = np.zeros((2, *of_weights.shape))
     for channel, after in np.ndenumerate(of_imaging_weights):
@@ -252,19 +269,7 @@ def remember_best_model(
     data_group = img_xds.attrs["data_groups"][image_data_group_residual_name]
     name = data_group["chi_squared_imaging"]
     for channel, value in np.ndenumerate(img_xds[name].values - chi_squared_excess):
-        kept = history.setdefault(
-            channel,
-            {
-                "start": value,
-                "last": value,
-                "n_last": n_model_updates,
-                "smallest": np.inf,
-                "n_best": None,
-                "n_grown": 0,
-                "one_level_after": None,
-                "stop_code": None,
-            },
-        )
+        kept = history.setdefault(channel, _new_channel(value, n_model_updates))
         if kept["stop_code"] is not None:
             continue
         model = [
@@ -274,21 +279,52 @@ def remember_best_model(
         point_sources = point_sources_of_channel(
             img_xds, channel, image_data_group_model_name
         )
-        if previous is not None and _has_changed(
+        changed = previous is not None and _has_changed(
             model, point_sources, previous, channel
-        ):
-            has_grown = _is_larger(value, kept["last"], kept["start"])
-            kept["n_grown"] = kept["n_grown"] + 1 if has_grown else 0
-            kept["n_last"] = n_model_updates
-        kept["last"] = value
-        # The value of the best sky model can become exact.
-        if value < kept["smallest"] or kept["n_best"] == kept["n_last"]:
-            kept.update(
-                smallest=value,
-                n_best=kept["n_last"],
-                model=model,
-                point_sources=point_sources,
-            )
+        )
+        _follow_channel(kept, value, n_model_updates, model, changed, point_sources)
+
+
+def remember_best_taylor_sky(
+    img_xds,
+    sky_xds,
+    history,
+    n_model_updates,
+    chi_squared_excess,
+    has_changed=False,
+    image_data_group_residual_name="residual",
+):
+    """:func:`remember_best_model` for the sky model of a continuum image.
+
+    To be called after each residual update, when
+    :func:`~astroviper.processing_functions.imaging.residual_update.take_model_step.take_taylor_model_step`
+    has judged the last change of the sky model.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Continuum image after a residual update. The data group has ``CHI_SQUARED_IMAGING``
+        ``(time, image_channel)`` in the role ``chi_squared_imaging``.
+    sky_xds : xarray.Dataset or None
+        The sky model as a list of pixels
+        (:func:`~astroviper.processing_functions.imaging.residual_update.predict_taylor_sky.make_sky_xds`);
+        ``None`` for none.
+    history : dict
+        Empty before the first residual update. Changed in place, as by
+        :func:`remember_best_model`. It keeps ``sky_xds`` itself, not a copy.
+    n_model_updates : int
+        The number of model updates until now.
+    chi_squared_excess : float
+        The number in the first array of :func:`chi_squared_excess`.
+    has_changed : bool, optional
+        Whether ``sky_xds`` is another one than in the last call, after a model update.
+    image_data_group_residual_name : str, optional
+    """
+    data_group = img_xds.attrs["data_groups"][image_data_group_residual_name]
+    value = float(img_xds[data_group["chi_squared_imaging"]].sum()) - chi_squared_excess
+    kept = history.setdefault(_CONTINUUM_CHANNEL, _new_channel(value, n_model_updates))
+    if kept["stop_code"] is None:
+        _follow_channel(kept, value, n_model_updates, sky_xds, has_changed)
 
 
 def return_to_best_model(
@@ -336,7 +372,98 @@ def return_to_best_model(
         before, so another residual update must follow. :func:`record_best_model` stops the
         channel or takes its second level away.
     """
-    has_returned = False
+    channels = _channels_that_return(history, stop_codes, has_two_levels)
+    for channel in channels:
+        kept = history[channel]
+        data_group = img_xds.attrs["data_groups"][image_data_group_model_name]
+        planes = image_planes(img_xds, data_group)[channel]
+        planes[...] = 0.0
+        for polarization, pixels in enumerate(kept["model"]):
+            pixels.write(planes[polarization])
+            model_pixels[*channel, polarization] = pixels
+        if has_point_source_list(img_xds, image_data_group_model_name):
+            set_point_sources_of_channel(
+                img_xds,
+                channel,
+                kept["point_sources"],
+                image_data_group_model_name,
+            )
+    return len(channels) > 0
+
+
+def return_to_best_taylor_sky(sky_xds, history, stop_codes=None, has_two_levels=False):
+    """:func:`return_to_best_model` for the sky model of a continuum image.
+
+    A warning says so if the imaging cycles end with the best sky model for this reason.
+
+    Parameters
+    ----------
+    sky_xds : xarray.Dataset or None
+        The sky model.
+    history : dict
+        From :func:`remember_best_taylor_sky`. Changed in place.
+    stop_codes : numpy.ndarray of int, [1, 1, n_polarization], optional
+        At the end of a run, when chi squared is exact: the stop code of each plane.
+    has_two_levels : bool, optional
+        Whether the run cleans known point sources deeper than the rest.
+
+    Returns
+    -------
+    sky_xds : xarray.Dataset or None
+        The sky model to go on with: the best one if it has to come back.
+    has_returned : bool
+        Whether it is the best one. The residual image does not belong to it then, so another
+        residual update must follow.
+    """
+    if not _channels_that_return(history, stop_codes, has_two_levels):
+        return sky_xds, False
+    kept = history[_CONTINUUM_CHANNEL]
+    if kept["stop_code"] is not None:
+        logger.warning(
+            f"The imaging cycles end with the sky model of {kept['n_best']} model updates, "
+            f"because the residual visibilities got larger after that: their chi squared, "
+            f"with the imaging weights, was {kept['smallest']:.6g} then, and is "
+            f"{kept['last']:.6g} after {kept['n_last']}."
+        )
+    return kept["model"], True
+
+
+def _new_channel(chi_squared, n_model_updates):
+    """What ``history`` has of a channel at its first residual update."""
+    return {
+        "start": chi_squared,
+        "last": chi_squared,
+        "n_last": n_model_updates,
+        "smallest": np.inf,
+        "n_best": None,
+        "n_grown": 0,
+        "one_level_after": None,
+        "stop_code": None,
+    }
+
+
+def _follow_channel(
+    kept, chi_squared, n_model_updates, model, has_changed, point_sources=None
+):
+    """Compare chi squared of a residual update with the last and the smallest one of the
+    channel, and keep its sky model if it is the best one. ``has_changed``: a model update
+    has made another sky model of it."""
+    if has_changed:
+        has_grown = _is_larger(chi_squared, kept["last"], kept["start"])
+        kept["n_grown"] = kept["n_grown"] + 1 if has_grown else 0
+        kept["n_last"] = n_model_updates
+    kept["last"] = chi_squared
+    # The value of the best sky model can become exact.
+    if chi_squared < kept["smallest"] or kept["n_best"] == kept["n_last"]:
+        kept.update(smallest=chi_squared, n_best=kept["n_last"], model=model)
+        if point_sources is not None:
+            kept["point_sources"] = point_sources
+
+
+def _channels_that_return(history, stop_codes, has_two_levels):
+    """The channels that have to get their best sky model back. ``history`` is changed: each
+    of them stops with a code, or goes on with one level."""
+    channels = []
     for channel, kept in history.items():
         if kept["stop_code"] is not None:
             continue
@@ -347,19 +474,7 @@ def return_to_best_model(
         elif _is_larger(kept["last"], kept["smallest"], kept["start"]):
             codes = [int(c) for c in stop_codes[channel] if c not in _REACHED]
         if codes:
-            data_group = img_xds.attrs["data_groups"][image_data_group_model_name]
-            planes = image_planes(img_xds, data_group)[channel]
-            planes[...] = 0.0
-            for polarization, pixels in enumerate(kept["model"]):
-                pixels.write(planes[polarization])
-                model_pixels[*channel, polarization] = pixels
-            if has_point_source_list(img_xds, image_data_group_model_name):
-                set_point_sources_of_channel(
-                    img_xds,
-                    channel,
-                    kept["point_sources"],
-                    image_data_group_model_name,
-                )
+            channels.append(channel)
             if (
                 has_two_levels
                 and stop_codes is None
@@ -369,8 +484,7 @@ def return_to_best_model(
                 kept.update(last=kept["smallest"], n_last=kept["n_best"])
             else:
                 kept["stop_code"] = max(codes)
-            has_returned = True
-    return has_returned
+    return channels
 
 
 def _is_larger(value, other, start):
@@ -405,7 +519,8 @@ def record_best_model(cycle_control_state, imaging_dict, history):
         model changes again, and from then on only ``one_level_after``, the number of its
         model updates with two levels.
     history : dict
-        From :func:`remember_best_model` and :func:`return_to_best_model`.
+        From :func:`remember_best_model` and :func:`return_to_best_model`, or from the two
+        functions for a continuum image.
     """
     for key, fields in imaging_dict.items():
         kept = history[key.time, key.chan]

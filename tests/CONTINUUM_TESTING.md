@@ -112,6 +112,17 @@ Paths below are relative to `tests/`.
   pixels too many. The other one ended at 2e-4: two of its sources are only one clean beam
   apart.
 
+  A change made
+  2 to 40 times too long is shortened to the best length of the change itself, in each
+  Stokes plane alone, and chi squared of what is left is estimated to 5 per cent. A step in
+  the wrong direction is taken back and stops only its plane. Changes that stay too long
+  end with the sky model that had the smallest chi squared. Runs with Briggs weights and
+  long changes go on to their end.
+- `unit/processing_functions/imaging/residual_update/test_take_model_step.py` and
+  `.../test_chi_squared.py`: these two rules on numbers made by hand, for a cube and for
+  Taylor terms. The residual comes from a random matrix, so the best part of each change is
+  known.
+
 The component comparisons are within each algorithm configuration. They do
 **not** require MFS and MVC, local and global weighting, or native and CASA
 weighting to produce identical images. They protect equivalence of execution

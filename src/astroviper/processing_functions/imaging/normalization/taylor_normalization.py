@@ -55,6 +55,7 @@ from astroviper.processing_functions.imaging.normalization.weight_matrix import 
     multiply_stokes_planes,
     splines_at_pixels,
     values_at_points,
+    weight_at_best_place,
 )
 from astroviper.processing_functions.imaging.utils import taylor_planes
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
@@ -142,7 +143,11 @@ def make_taylor_normalization(weight_sums_xds, applies_beam=False):
           ``c_t`` in Stokes I on the raster: that of ``r_0`` with natural weights, 0 for a
           term that is left out everywhere. This is for a threshold of the clean in units
           of the noise when the weights are not natural;
-        * ``SUM_OF_WEIGHTS`` ``(time, correlation)`` of all channels.
+        * ``SUM_OF_WEIGHTS`` ``(time, correlation)`` of all channels, and
+          ``WEIGHT_AT_BEST_PLACE`` ``(time, frequency)``, ``B`` of
+          :mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix` for
+          them together: a small change ``z`` of the sky model in orthonormal terms lowers
+          the sum of the squares by ``2 B sum_t z_t c_t``.
 
         The attribute ``taylor_variable`` is the name of the variable. Without data ``F``
         and ``P`` are 0 and the noise is infinite.
@@ -245,6 +250,15 @@ def make_taylor_normalization(weight_sums_xds, applies_beam=False):
             "SUM_OF_WEIGHTS": (
                 ("time", "correlation"),
                 weight_sums_xds.SUM_OF_WEIGHTS.values.sum(axis=1),
+            ),
+            "WEIGHT_AT_BEST_PLACE": (
+                planes,
+                weight_at_best_place(
+                    weight_sums_xds[["SUM_OF_WEIGHTS"]].sum("frequency", keepdims=True),
+                    flat_noise_matrix,
+                    primary_beam,
+                    applies_beam or channel_part is not None,
+                ),
             ),
         },
         coords={
