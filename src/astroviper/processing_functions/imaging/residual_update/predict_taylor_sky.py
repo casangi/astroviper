@@ -3,6 +3,10 @@
 As in :mod:`~astroviper.processing_functions.imaging.residual_update.predict_sky_model`, the
 direct sum predicts the brightest pixels and a degridder the others
 (:mod:`~astroviper.processing_functions.imaging.residual_update.degrid_taylor_sky`).
+
+Flagged visibilities enter no sum of a residual update, and of many observations they are
+half of the data. So the prediction leaves out the integrations, baselines and channels that
+have nothing else.
 """
 
 import time
@@ -17,8 +21,12 @@ from astroviper.processing_functions.imaging.config_check.wide_field import (
 from astroviper.processing_functions.imaging.normalization.weight_matrix import (
     values_at_points,
 )
+from astroviper.processing_functions.imaging.residual_update.chi_squared import (
+    valid_samples_in_blocks,
+)
 from astroviper.processing_functions.imaging.residual_update.predict_sky_model import (
     PREDICTION_STAGES,
+    VISIBILITY_DIMS,
     add_point_sources,
     data_of_ms,
     empty_model_visibilities,
@@ -26,6 +34,10 @@ from astroviper.processing_functions.imaging.residual_update.predict_sky_model i
     n_phase_center_in_memory,
 )
 from astroviper.processing_functions.imaging.utils import taylor_planes
+from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
+from astroviper.processing_functions.visibility_prediction.antenna_response import (
+    select_antenna_response,
+)
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     STOKES,
     brightest_pixels,
@@ -34,6 +46,10 @@ from astroviper.processing_functions.visibility_prediction.image_point_sources i
     taylor_point_sources,
 )
 from astroviper.utils.data_group_tools import modify_data_groups_xds
+from astroviper.utils.data_tree import release_data_tree
+
+# Where more than this part of the samples would be left, all are predicted.
+_MOST_TO_SELECT = 0.9
 
 
 def predict_taylor_sky(
@@ -64,7 +80,11 @@ def predict_taylor_sky(
     ----------
     ps_xdt : xarray.DataTree or dict
         Measurement Sets ``{name: node}`` with ``antenna_xds``. Changed in place: each
-        gets ``VISIBILITY_CYCLE_MODEL``, in the data group ``"cycle_model"``.
+        gets ``VISIBILITY_CYCLE_MODEL``, in the data group ``"cycle_model"``. If the data
+        group has imaging weights, it is NaN in the integrations, baselines and channels
+        where no sample is valid
+        (:func:`~astroviper.processing_functions.imaging.weight_statistics.valid_sample_mask`),
+        unless these are few.
     sky_xds : xarray.Dataset
         The pixels that are not 0, from the model update
         (:func:`~astroviper.processing_functions.imaging.model_update.update_taylor_sky.update_taylor_sky`)
@@ -141,12 +161,24 @@ def predict_taylor_sky(
         visibility_prediction_params, antenna_responses, most_visibilities(ps_xdt)
     )
     sky = _taylor_sky(sky_xds, reference_frequency, taylor_variable)
+    parts, numbers = _parts_with_valid_samples(ps_xdt, ms_data_group_in_name)
     data = {
-        ms_name: data_of_ms(ms_xdt, antenna_responses[ms_name], ms_data_group_in_name)
-        for ms_name, ms_xdt in ps_xdt.items()
+        ms_name: data_of_ms(
+            part,
+            antenna_responses[ms_name]
+            if numbers[ms_name] is None
+            else select_antenna_response(
+                antenna_responses[ms_name],
+                numbers[ms_name]["time"],
+                channels=numbers[ms_name]["frequency"],
+            ),
+            ms_data_group_in_name,
+        )
+        for ms_name, part in parts.items()
     }
     is_gridded, degridder = np.zeros(len(sky.flux), dtype=bool), None
-    if params["predict"] == "gridded" and len(sky.flux) > params["n_dft_pixels"]:
+    is_large = len(sky.flux) > params["n_dft_pixels"]
+    if params["predict"] == "gridded" and is_large and parts:
         # It takes the direct sum from predict_sky_model.
         from astroviper.processing_functions.imaging.residual_update.degrid_taylor_sky import (
             make_taylor_degridder,
@@ -154,7 +186,7 @@ def predict_taylor_sky(
 
         primary_beam, brightness = _brightness_of_pixels(sky, setup_products)
         degridder = make_taylor_degridder(
-            ps_xdt,
+            parts,
             sky_xds,
             sky,
             data,
@@ -197,7 +229,12 @@ def predict_taylor_sky(
 
         timing = dict.fromkeys(PREDICTION_STAGES, 0.0)
         start_sum = time.time()
-        visibilities = empty_model_visibilities(ps_xdt, complex_dtype)
+        # The last model goes first: this one gets its memory.
+        for ms_xdt in ps_xdt.values():
+            ms_xdt.dataset = ms_xdt.dataset.drop_vars(
+                "VISIBILITY_CYCLE_MODEL", errors="ignore"
+            )
+        visibilities = empty_model_visibilities(parts, complex_dtype)
         for ms_name, of_ms in data.items():
             add_point_sources(
                 visibilities[ms_name],
@@ -227,9 +264,99 @@ def predict_taylor_sky(
     finally:
         if degridder is not None:
             degridder.release()
+        for ms_name, part in parts.items():
+            if numbers[ms_name] is not None:
+                release_data_tree(part)
+    del data, parts
+    for ms_name, ms_xdt in ps_xdt.items():
+        if numbers[ms_name] is not None:
+            visibilities[ms_name] = _with_all_samples(
+                visibilities.pop(ms_name, None),
+                numbers[ms_name],
+                [ms_xdt.sizes[dim] for dim in VISIBILITY_DIMS],
+                complex_dtype,
+                processing_function_threads,
+            )
     keep_model_visibilities(ps_xdt, visibilities, ms_data_group_in_name)
     timing["T_degrid"] = time.time() - start
     return timing
+
+
+def _parts_with_valid_samples(ps_xdt, ms_data_group_name):
+    """The data to predict.
+
+    Returns
+    -------
+    parts : dict
+        ``{ms_name: node}``, without the Measurement Sets that have no valid sample. A node
+        is that of ``ps_xdt``, or a new one with the integrations, baselines and channels
+        that have valid samples, which has no visibilities.
+    numbers : dict
+        ``{ms_name: {"time": ..., "baseline_id": ..., "frequency": ...}}``, the numbers of
+        these in the Measurement Set, ``None`` for a node of ``ps_xdt``.
+    """
+    parts, numbers = {}, {}
+    for ms_name, ms_xdt in ps_xdt.items():
+        data_group = ms_xdt.attrs["data_groups"][ms_data_group_name]
+        parts[ms_name], numbers[ms_name] = ms_xdt, None
+        if not {"weight", "weight_imaging", "flag"} <= set(data_group):
+            continue
+        axes = ("time", "baseline_id", "frequency")
+        has_valid = [np.zeros(ms_xdt.sizes[axis], dtype=bool) for axis in axes]
+        for times, valid in valid_samples_in_blocks(ms_xdt, ms_data_group_name):
+            valid = valid.any(axis=3)
+            has_valid[0][times] = valid.any(axis=(1, 2))
+            has_valid[1] |= valid.any(axis=(0, 2))
+            has_valid[2] |= valid.any(axis=(0, 1))
+        if np.prod([of_axis.mean() for of_axis in has_valid]) > _MOST_TO_SELECT:
+            continue
+        numbers[ms_name] = {
+            axis: np.flatnonzero(of_axis)
+            for axis, of_axis in zip(axes, has_valid, strict=True)
+        }
+        del parts[ms_name]
+        if has_valid[0].any():
+            parts[ms_name] = _part_of_ms(ms_xdt, data_group, numbers[ms_name])
+    return parts, numbers
+
+
+def _part_of_ms(ms_xdt, data_group, numbers):
+    """Some integrations, baselines and channels of a Measurement Set, without visibilities."""
+    roles = ("uvw", "uvw_phase_center", "weight", "weight_imaging", "flag")
+    needed = {data_group[role] for role in roles if role in data_group}
+    dataset = ms_xdt.to_dataset(inherit=False)
+    dataset = dataset.drop_vars(set(dataset.data_vars) - needed)
+    return xr.DataTree(
+        dataset.isel(numbers),
+        children={
+            name: xr.DataTree(
+                child.to_dataset(inherit=False).isel(numbers, missing_dims="ignore")
+            )
+            for name, child in ms_xdt.children.items()
+        },
+    )
+
+
+def _with_all_samples(
+    visibility, numbers, shape, complex_dtype, processing_function_threads
+):
+    """The visibilities of a part of a Measurement Set at their places among all samples, and
+    NaN at the others. ``None``: there is no such part."""
+    of_all = np.empty(shape, dtype=complex_dtype)
+    place = np.ix_(numbers["baseline_id"], numbers["frequency"])
+    row = np.full(shape[0], -1)
+    row[numbers["time"]] = np.arange(numbers["time"].size)
+
+    def fill(times):
+        for number in range(*times.indices(shape[0])):
+            of_all[number] = np.nan
+            if row[number] >= 0:
+                of_all[number][place] = visibility[row[number]]
+
+    for_row_blocks(
+        fill, (shape[0], int(np.prod(shape[1:]))), processing_function_threads
+    )
+    return of_all
 
 
 def largest_gridded_prediction(predictions):

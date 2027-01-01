@@ -158,7 +158,7 @@ def test_each_channel_has_its_own_sky_and_its_beams(observe, tables, monkeypatch
     """A channel between two tables takes both. If not all tables fit into the memory, each
     channel finds its two in one group."""
     ps_xdt, img_xds, products = observation = observe(largest_w=300.0)
-    # Data without a weight do not count in the error, but are predicted, too.
+    # A channel without valid samples is not predicted.
     ps_xdt["first"].FLAG[:, :, 1] = True
     sky_xds = make_sky(img_xds)
     exact = predict(observation, sky_xds, predict="dft")
@@ -167,7 +167,8 @@ def test_each_channel_has_its_own_sky_and_its_beams(observe, tables, monkeypatch
     def error_of_channels():
         tables.clear()
         of_sets = errors(predict(observation, sky_xds), exact)
-        largest = max(of_ms.max() for of_ms in of_sets.values())
+        assert np.flatnonzero(np.isnan(of_sets["first"])).tolist() == [1]
+        largest = max(np.nanmax(of_ms) for of_ms in of_sets.values())
         assert largest < 1.7e-3, of_sets
         recorded = products["gridded_prediction"]
         assert 0.2 * largest < recorded["error"] < 1.7e-3 and not recorded["warning"]
@@ -182,6 +183,43 @@ def test_each_channel_has_its_own_sky_and_its_beams(observe, tables, monkeypatch
     monkeypatch.setattr(aw_term, "MAX_TABLE_SIZE", int(2.2 * size))
     pairs = error_of_channels()
     assert pairs == [list(pair) for pair in zip(together, together[1:], strict=False)]
+
+
+@pytest.mark.parametrize("n_dft_pixels, error", [(4000, 1e-12), (1000, 1e-3)])
+def test_flagged_data_are_not_predicted(observe, n_dft_pixels, error):
+    """Integrations, baselines and channels without valid samples are NaN. The others have
+    the same visibilities as without flags, to the tolerance of the degridder."""
+    ps_xdt, img_xds, products = observation = observe()
+    sky_xds = make_sky(img_xds)
+    expected = predict(observation, sky_xds, n_dft_pixels=n_dft_pixels)
+    assert all(np.isfinite(of_ms).all() for of_ms in expected.values())
+    flag = ps_xdt["first"].FLAG
+    flag[1], flag[:, 3], flag[:, :, [0, 4, 5]] = True, True, True
+    # A single sample is predicted with the others of its integration.
+    flag[0, 0, 2] = True
+    ps_xdt["second"].FLAG[:] = True
+    visibilities = {name: ms_xdt.VISIBILITY for name, ms_xdt in ps_xdt.items()}
+
+    found = predict(observation, sky_xds, n_dft_pixels=n_dft_pixels)
+    assert np.isnan(found["second"]).all()
+    is_left_out = flag.values.copy()
+    is_left_out[0, 0, 2] = False
+    np.testing.assert_array_equal(np.isnan(found["first"]), is_left_out)
+    largest = np.abs(expected["first"]).max()
+    np.testing.assert_allclose(
+        found["first"][~is_left_out],
+        expected["first"][~is_left_out],
+        rtol=0.0,
+        atol=error * largest,
+    )
+    for name, ms_xdt in ps_xdt.items():
+        assert ms_xdt.VISIBILITY.identical(visibilities[name])
+        assert ms_xdt.attrs["data_groups"]["cycle_model"]["flag"] == "FLAG"
+
+    # Nothing is left to predict.
+    flag[:] = True
+    found = predict(observation, sky_xds, n_dft_pixels=n_dft_pixels)
+    assert all(np.isnan(of_ms).all() for of_ms in found.values())
 
 
 def test_channels_at_once_or_one_after_the_other(observe, monkeypatch):
