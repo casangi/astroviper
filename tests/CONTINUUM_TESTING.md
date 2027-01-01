@@ -66,7 +66,8 @@ Paths below are relative to `tests/`.
   channel of the data has the sky at its own frequency, and takes its beams from the tables
   at the two frequencies beside it. The error that the images record is that of these
   visibilities. The brightest pixels, which the direct sum gets, are the same for each part
-  of the data. `gridding_convolution_functions/test_aw_term.py` has the frequencies of the
+  of the data. Channels that are predicted at once have the visibilities of one channel after
+  the other. `gridding_convolution_functions/test_aw_term.py` has the frequencies of the
   tables for a beam model that changes its slope between two channels.
 
   A large sky was measured once: a radio galaxy of 5 arcmin (100,000 pixels), compact sources

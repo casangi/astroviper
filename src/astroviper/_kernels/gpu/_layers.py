@@ -17,7 +17,10 @@ How a call with layers works:
   there are no atomic additions, and two runs give the same bits.
 * The factors of the pixels of a layer are calculated on the device from the
   coordinates of the image.
-* A prediction adds to the visibilities of the call after its last layer.
+* A prediction adds to the visibilities of the call after its last layer. Some images of it can
+  have their planes on the device at a time, if they have only some pixels with flux: then
+  they share the kernels of the samples. They are fewer if the device memory is too small, which
+  changes the rounding.
 
 :func:`run` hands a call to the reference before anything is written if it is too small,
 or if it does not fit into the device memory that it may use
@@ -59,8 +62,8 @@ _MAX_TILES, _MAX_NODES = 2**24, 2**18
 # Of the buffers in main memory between the images and the device, of which there are two, and
 # of the pieces of the other large arrays.
 _PIECE_BYTES = 2**25
-# Samples whose layers are found at a time.
-_BLOCK = 2**20
+# Samples whose layers a thread finds at a time.
+_BLOCK = 2**18
 # struct Pixels of cuda/layers.cu
 _PIXELS = np.dtype(
     [(name, "i8") for name in ("n_l", "n_m", "n_u", "n_v")]
@@ -221,28 +224,56 @@ class Samples:
         Gives the number of the layer of each sample and whether it is used, two arrays
         ``[n, n_baseline, n_frequency]``, for a slice of the times.
     channel_factor : numpy.ndarray, [n_plane, n_frequency]
+    processing_function_threads : int, optional
+        The result does not depend on them.
     """
 
     #: ``[*shape, n_correlation]``, the array to which a prediction adds.
     visibility = None
 
-    def __init__(self, shape, n_correlation, layers_of, channel_factor):
+    def __init__(
+        self,
+        shape,
+        n_correlation,
+        layers_of,
+        channel_factor,
+        processing_function_threads=1,
+    ):
+        from astroviper.processing_functions.imaging.utils.row_blocks import (
+            for_row_blocks,
+        )
+
         self.shape, self.n_correlation = tuple(shape), n_correlation
         self.channel_factor = np.ascontiguousarray(channel_factor, float)
         per_row = max(1, math.prod(self.shape[1:]))
-        indices, numbers = [], []
-        for rows in slices(shape[0], max(1, _BLOCK // per_row)):
+
+        def sort_block(rows):
+            """The samples of some times by their layers: ``{number of the layer: index}``."""
             number, is_used = layers_of(rows)
             index = np.flatnonzero(is_used)
-            numbers.append(number.ravel()[index].astype(np.int32))
-            indices.append(index + rows.start * per_row)
-        number = np.concatenate([np.zeros(0, np.int32), *numbers])
-        order = np.argsort(number, kind="stable")
+            number = number.ravel()[index].astype(np.int32)
+            order = np.argsort(number, kind="stable")
+            numbers, first = np.unique(number[order], return_index=True)
+            index = index[order] + rows.start * per_row
+            ends = itertools.pairwise([*first.tolist(), index.size])
+            return {
+                n: index[a:b] for n, (a, b) in zip(numbers.tolist(), ends, strict=True)
+            }
+
+        blocks = for_row_blocks(
+            sort_block, (shape[0], per_row), processing_function_threads, _BLOCK
+        )
+        numbers = sorted(set().union(*blocks))
+        # The blocks of a layer one after the other have the order of the data.
+        of_layers = [[b[number] for b in blocks if number in b] for number in numbers]
         #: The numbers of the used samples in an array of the shape ``shape``.
-        self.index = np.concatenate([np.zeros(0, np.int64), *indices])[order]
+        self.index = np.concatenate(
+            [np.zeros(0, np.int64), *itertools.chain(*of_layers)]
+        )
         #: The numbers of the layers, and where the samples of each of them begin.
-        self.numbers, self._first = np.unique(number[order], return_index=True)
-        self._first = np.append(self._first, self.index.size)
+        self.numbers = np.array(numbers, dtype=np.int32)
+        sizes = [sum(map(len, of_layer)) for of_layer in of_layers]
+        self._first = np.cumsum([0, *sizes])
         #: The arrays for the device: numpy.ndarray or :class:`Pieces`.
         self.arrays = {"index": self.index, "channel_factor": self.channel_factor}
 
@@ -272,8 +303,9 @@ class LayeredCall:
     ----------
     is_image : bool
         Whether the call makes images, not a prediction.
-    images : list of numpy.ndarray, [n_l, n_m]
-        Those of the call: :class:`Declined` unless they have the shape of ``img_xds`` and one
+    images : list of numpy.ndarray or PixelImage, [n_l, n_m]
+        Those of the call, for a prediction also
+        :class:`~astroviper.processing_functions.imaging.gridders.aw_projection.pixel_images.PixelImage`: :class:`Declined` unless they have the shape of ``img_xds`` and one
         dtype of ``C_NAMES``.
     img_xds : xarray.Dataset
     n_uv : sequence of int
@@ -290,7 +322,8 @@ class LayeredCall:
     n_cell : sequence of int
         The most cells of a sample along u and along v.
     processing_function_threads : int
-        They add the images on the device to those of the call.
+        They add the images and the visibilities on the device to those of the call, and find
+        the layers of the samples.
     """
 
     #: The end of the names of the kernels: ``place_aw`` and so on.
@@ -302,6 +335,9 @@ class LayeredCall:
     shared_bytes = ()
     #: The nodes of the tables: :class:`Declined` for more than ``_MAX_NODES``.
     n_node = 1
+    #: The most images of a prediction whose planes are on the device at a time. Above 1 all of
+    #: them are of the class PixelImage.
+    most_together = 1
 
     def __init__(
         self, is_image, images, img_xds, n_uv, dtype, image_dtype, sets, numbers, reach,
@@ -329,6 +365,8 @@ class LayeredCall:
         self.threads = processing_function_threads
         #: Whether outputs may have changed.
         self.writes = False
+        #: The planes on the device at a time, at most ``most_together``.
+        self.n_together = self.most_together
         # A sample can have cells in one more tile at the edge of the grid if that is not at the
         # end of a tile.
         n_tile = math.prod(
@@ -392,7 +430,8 @@ class LayeredCall:
 
     def device_bytes(self, fft_work_bytes):
         """The device memory of the call, at most."""
-        arrays = [math.prod(self.n_uv) * self.dtype.itemsize, fft_work_bytes]
+        plane = math.prod(self.n_uv) * self.dtype.itemsize
+        arrays = [self.n_together * plane, fft_work_bytes]
         arrays += [math.prod(self.shape) * self.image_dtype.itemsize]
         arrays += [axis.nbytes for axis in self.axes]
         arrays += [
@@ -413,6 +452,9 @@ class LayeredCall:
         begin = time.perf_counter()
         stats["init_s"] += begin - start
         work = device.fft_work_size(*self.n_uv, self.dtype)
+        free, _ = device.available(limit)
+        while self.n_together > 1 and self.device_bytes(work) > free:
+            self.n_together -= 1
         check_fit(f"{self.suffix}_image", device, limit, self.device_bytes(work))
         self._allocate(there, device)
         if self.is_image:
@@ -438,7 +480,8 @@ class LayeredCall:
 
     def _allocate(self, there, device):
         cp = there.cp
-        there.uv = cp.empty(self.n_uv, self.dtype)
+        there.planes = cp.empty((self.n_together, *self.n_uv), self.dtype)
+        there.uv = there.planes[0]
         there.plan = device.fft_plan(there.uv)
         there.image = cp.empty(self.shape, self.image_dtype)
         there.squares = [cp.asarray(axis**2) for axis in self.axes]
@@ -464,10 +507,10 @@ class LayeredCall:
         on_device.inputs = self.inputs(there, on_device)
         return on_device
 
-    def _batches(self, there, plane, number):
-        """Yields the batches with samples of a layer for an image."""
+    def _batches(self, there, planes, number):
+        """Yields the batches with samples of a layer for some images."""
         for samples in there.sets:
-            if samples.of_host.channel_factor[plane].any():
+            if samples.of_host.channel_factor[list(planes)].any():
                 reach = samples.of_host.of_layer(number, self.reach)
                 for batch in slices(reach.stop - reach.start, self.n_batch):
                     yield (
@@ -480,7 +523,7 @@ class LayeredCall:
             there.image.fill(0)
             has_samples = False
             for number in self.numbers:
-                batches = list(self._batches(there, plane, number))
+                batches = list(self._batches(there, [plane], number))
                 if not batches:
                     continue
                 has_samples = True
@@ -524,10 +567,10 @@ class LayeredCall:
         there.plan.fft(there.uv, there.uv, 1)
         self._cover_image(there, "add_layer", there.uv, number, there.image)
 
-    def _transform_to_uv(self, there, number):
-        there.uv.fill(0)
-        self._cover_image(there, "set_layer", there.image, number, there.uv)
-        there.plan.fft(there.uv, there.uv, -1)
+    def _transform_to_uv(self, there, number, uv):
+        uv.fill(0)
+        self._cover_image(there, "set_layer", there.image, number, uv)
+        there.plan.fft(uv, uv, -1)
 
     def _cover_image(self, there, name, source, number, target):
         """Launches a kernel over the pixels of the image, for a layer."""
@@ -539,15 +582,22 @@ class LayeredCall:
         )  # fmt: skip
 
     def _predict(self, there):
-        for plane, image in enumerate(self.images):
-            there.image.set(image)
-            if not there.image.any():
-                continue
+        with_flux = [plane for plane, image in enumerate(self.images) if image.any()]
+        for planes in self.group_planes(with_flux, self.n_together):
+            plane, are_together = planes[0], self.most_together > 1
+            if are_together:
+                self._set_plane_factors(there, planes)
+            else:
+                self._upload_image(there, self.images[plane])
             for number in self.numbers:
-                batches = list(self._batches(there, plane, number))
+                batches = list(self._batches(there, planes, number))
                 if not batches:
                     continue
-                self._transform_to_uv(there, number)
+                for uv, of_uv in zip(there.planes, planes, strict=False):
+                    if are_together:
+                        # One image is on the device at a time. Its few pixels cost nothing.
+                        self._upload_image(there, self.images[of_uv])
+                    self._transform_to_uv(there, number, uv)
                 for samples, batch in batches:
                     self.place(there, samples, batch, plane, number)
                     self.degrid(there, samples, batch, plane)
@@ -555,12 +605,44 @@ class LayeredCall:
         for samples in there.sets:
             self.add_result(samples.of_host, samples.result)
 
+    def group_planes(self, planes, size):
+        """Yields the planes of a prediction that are on the device at a time."""
+        for plane in planes:
+            yield (plane,)
+
+    def _set_plane_factors(self, there, planes):
+        """Copies to the device what each of the ``planes`` counts in the channels of the sets,
+        and which channels have a plane that counts."""
+        for samples in there.sets:
+            factor = samples.of_host.channel_factor[list(planes)]
+            samples.plane_factor = there.cp.asarray(factor)
+            samples.is_used = there.cp.asarray(factor.any(axis=0).astype(float))
+
+    def _upload_image(self, there, image):
+        if isinstance(image, np.ndarray):
+            there.image.set(image)
+            return
+        # A PixelImage has only the pixels with flux.
+        there.image.fill(0)
+        pixels = (there.cp.asarray(index) for index in (image.l_index, image.m_index))
+        there.image[tuple(pixels)] = there.cp.asarray(image.values)
+
     def add_result(self, samples, result):
         """Adds the ``result [n_used, n_correlation]`` on the device to the visibilities of a
         set."""
+        from astroviper.processing_functions.imaging.utils.row_blocks import (
+            for_row_blocks,
+        )
+
         for rows in slices(*_pieces(result)):
-            used = np.unravel_index(samples.index[rows], samples.shape)
-            samples.visibility[used] += result[rows].get()
+            index, values = samples.index[rows], result[rows].get()
+
+            def add(block, index=index, values=values):
+                # Each sample is there once, so that the threads write to different places.
+                used = np.unravel_index(index[block], samples.shape)
+                samples.visibility[used] += values[block]
+
+            for_row_blocks(add, values.shape, self.threads)
 
 
 # --------------------------------------------------------------------- the device's helpers

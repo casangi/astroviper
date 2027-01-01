@@ -5,8 +5,15 @@ gives the pixels to these functions that do not go through the direct sum. They 
 of :mod:`~astroviper.processing_functions.imaging.residual_update.degrid_sky_model`, with two
 differences:
 
-- The sky has another flux density in each channel of the data. So the images of the four
-  correlations and their FFTs are made for one channel after the other.
+- The sky has another flux density in each channel of the data, the sum over its Taylor
+  terms. With ``x`` of a channel (:func:`~astroviper.processing_functions.imaging.utils.taylor_planes.taylor_variable`)
+  its visibilities are::
+
+      V(nu) = sum_t x(nu)^t V_t(nu)
+
+  where ``V_t`` are those of the image of a term. So some channels of the data share the
+  images and the FFTs of the terms. They are as many as fit into the memory of the full
+  images of the four correlations, which this module does without.
 - The tables of the beams are made for a few channels of the data
   (:func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term.groups_of_tables`).
   A channel between two of them, ``nu_1 < nu < nu_2``, takes both::
@@ -30,6 +37,9 @@ import xarray as xr
 from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
     select_transform_matrix,
 )
+from astroviper.processing_functions.imaging.gridders.aw_projection.pixel_images import (
+    PixelImages,
+)
 from astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term import (
     groups_of_tables,
     tables_beside,
@@ -47,9 +57,13 @@ from astroviper.processing_functions.imaging.residual_update.predict_sky_model i
     add_direct_sum,
 )
 from astroviper.processing_functions.imaging.utils import taylor_planes
+from astroviper.processing_functions.imaging.utils.row_blocks import for_row_blocks
 from astroviper.processing_functions.visibility_prediction.image_point_sources import (
     STOKES,
 )
+
+# Of a pixel in the images of the four correlations, in single precision.
+_BYTES_OF_PIXEL = len(STOKES) * np.dtype(np.complex64).itemsize
 
 
 class TaylorSky(NamedTuple):
@@ -235,7 +249,6 @@ class TaylorDegridder(Degridder):
         )
         sky = self.sky_model.select(pixels)
         to_measure, distance = self._channel_to_measure()
-        planes = np.zeros((1, 1, len(STOKES), sky.l.size, sky.m.size), np.complex64)
         size, first = [], 0
         for group in self.table_frequency:
             begin, end = np.searchsorted(self.frequency, group[[0, -1]])
@@ -250,33 +263,21 @@ class TaylorDegridder(Degridder):
             gcf_xds["IMAGE_CHANNEL"] = ("frequency", np.arange(group.size))
             # A channel at the frequency that two groups have in common goes with the first.
             numbers, first = np.arange(first, end + 1), end + 1
-            tables, factors, _ = tables_beside(group, self.frequency[numbers])
-            for number, table, factor in zip(
-                numbers.tolist(), tables, factors, strict=True
-            ):
+            for batch in self._batches(numbers):
                 start = time.time()
-                of_tables = table[factor > 0.0], factor[factor > 0.0]
-                channels = self._channels_at(self.frequency[number])
-                # The channel is there once for each table.
-                parts, *_ = self._select(
-                    {
-                        ms_name: np.repeat(channel, of_tables[0].size)
-                        for ms_name, channel in channels.items()
-                    }
-                )
-                self._set_planes(planes, sky, self.frequency[number])
-                predicted = self._sum_over_tables(
-                    parts, sky, gcf_xds, planes, of_tables
-                )
-                for ms_name, visibility in predicted.items():
-                    visibilities[ms_name][:, :, channels[ms_name]] += visibility
+                found = self._predict_channels(sky, gcf_xds, group, batch)
+                for ms_name, (channels, predicted) in found.items():
+                    _add_channels(
+                        visibilities[ms_name], channels, predicted, self.threads
+                    )
                 self.timing["T_degridder"] += time.time() - start
-                if number == to_measure:
+                if to_measure in batch:
                     start = time.time()
                     squares = self._squares_of_channel(
-                        visibilities, sky, number, parts, gcf_xds, of_tables, predicted
+                        visibilities, sky, to_measure, gcf_xds, group, found
                     )
                     self.timing["T_degridder_error"] += time.time() - start
+                del found
             # The tables of two groups are not in memory at the same time.
             del gcf_xds
         difference, exact, of_pixels, of_all = squares
@@ -309,18 +310,79 @@ class TaylorDegridder(Degridder):
             for ms_name, of_ms in self.data.items()
         }
 
-    def _set_planes(self, planes, sky, frequency):
-        """Give the pixels of ``sky`` in the images of the four correlations the flux density
-        that they have at a frequency."""
-        matrix, _, _ = select_transform_matrix(frozenset(STOKES), self.basis)
-        flux = sky.at(frequency)
-        for plane, of_correlation in zip(planes[0, 0], matrix, strict=True):
-            plane[sky.l_index, sky.m_index] = flux @ of_correlation
+    def _batches(self, numbers):
+        """The ``numbers`` of some channels in parts that are predicted at once. The
+        visibilities of a part, one array for each table and a copy of them, have the memory
+        of the full images of the four correlations, or they are those of one channel."""
+        itemsize = np.dtype(np.complex128).itemsize
+        of_channel = np.zeros(self.frequency.size)
+        for ms_name, of_ms in self.data.items():
+            n_time, n_baseline, _, n_correlation = self.is_used[ms_name].shape
+            n_bytes = 2 * 2 * n_time * n_baseline * len(STOKES) * itemsize
+            of_channel[np.searchsorted(self.frequency, of_ms.frequency)] += n_bytes
+        room = _BYTES_OF_PIXEL * self.sky_model.l.size * self.sky_model.m.size
+        n_channel = max(1, int(room // of_channel[numbers].max()))
+        return [
+            numbers[first : first + n_channel]
+            for first in range(0, numbers.size, n_channel)
+        ]
 
-    def _sum_over_tables(self, parts, sky_model, gcf_xds, planes, tables):
-        """``{ms_name: [n_time, n_baseline, 1, n_correlation]}``, the visibilities of
-        ``planes``, with the pixels of ``sky_model``, for parts of the data in which one
-        channel is there once for each of the ``tables``, their numbers and their factors."""
+    def _predict_channels(self, sky, gcf_xds, table_frequency, numbers):
+        """The visibilities of ``sky`` in some channels.
+
+        Returns ``{ms_name: (channels, [visibilities, ...])}``: the numbers of the channels of
+        a Measurement Set, and for both tables of a channel the visibilities ``[n_time,
+        n_baseline, n_channel, n_correlation]``, whose sum is the prediction."""
+        frequency = self.frequency[numbers]
+        x = taylor_planes.taylor_variable(
+            frequency, sky.reference_frequency, sky.taylor_variable
+        )
+        power = x[:, None] ** np.arange(sky.flux.shape[1])
+        flux = sky.flux
+        if numbers.size < sky.flux.shape[1]:
+            # Then the images of the channels are fewer than those of the terms.
+            flux = np.einsum("pts,ct->pcs", sky.flux, power)
+            power = np.eye(numbers.size)
+        matrix, _, _ = select_transform_matrix(frozenset(STOKES), self.basis)
+        planes = PixelImages(
+            np.einsum("pts,cs->tcp", flux, matrix).astype(np.complex64),
+            sky.l_index,
+            sky.m_index,
+            (sky.l.size, sky.m.size),
+        )
+        return self._predict_planes(
+            planes, power, sky, gcf_xds, table_frequency, numbers
+        )
+
+    def _predict_planes(
+        self, planes, power, sky_model, gcf_xds, table_frequency, numbers, samples=None
+    ):
+        """As :meth:`_predict_channels`, for images ``planes`` with the pixels of
+        ``sky_model``, of which each counts by its ``power [n_channel, n_plane]`` in a channel.
+        ``samples`` are the numbers of the times and baselines to predict of a Measurement
+        Set, ``{ms_name: {"time": ..., "baseline_id": ...}}``."""
+        tables, factors, _ = tables_beside(table_frequency, self.frequency[numbers])
+        # Every channel is at a table, or between two.
+        n_table = 1 + int(factors[:, 1].any())
+        channels = self._channels_at(self.frequency[numbers])
+        if samples is not None:
+            channels = {ms_name: channels[ms_name] for ms_name in samples}
+        channels = {ms_name: c for ms_name, c in channels.items() if c.size}
+        # The channels are there once for each table.
+        parts, *_ = self._select(
+            {ms_name: np.tile(c, n_table) for ms_name, c in channels.items()}
+        )
+        of_channel, counts = {}, {}
+        for ms_name, c in channels.items():
+            if samples is not None:
+                parts[ms_name] = self._part_of_ms(parts[ms_name], **samples[ms_name])
+            number = np.searchsorted(
+                self.frequency[numbers], self.data[ms_name].frequency[c]
+            )
+            of_channel[ms_name] = tables[number, :n_table].T.ravel()
+            counts[ms_name] = np.concatenate(
+                [power[number].T * factors[number, i] for i in range(n_table)], axis=1
+            )
         image = xr.Dataset(
             coords={
                 "frequency": gcf_xds.frequency.values,
@@ -328,20 +390,25 @@ class TaylorDegridder(Degridder):
                 "m": sky_model.m,
             }
         )
-        numbers, factors = (dict.fromkeys(parts, values) for values in tables)
-        found = self._degrid(parts, image, gcf_xds, planes, (numbers, factors))
+        found = self._degrid(parts, image, gcf_xds, planes, (of_channel, counts))
         return {
-            ms_name: visibility.sum(axis=2, keepdims=True)
+            ms_name: (channels[ms_name], np.split(visibility, n_table, axis=2))
             for ms_name, visibility in found.items()
         }
 
     def _squares_of_channel(
-        self, visibilities, sky, number, parts, gcf_xds, tables, predicted
+        self, visibilities, sky, number, gcf_xds, table_frequency, found
     ):
         """``[4, 1]``, sums of the squares over a part of the data of a channel: of the error
         of the degridder, of the direct sum, of the pixels of ``sky``, whose visibilities are
-        ``predicted``, and of all pixels. The first two are for the flux of the pixels on a
-        lattice."""
+        in ``found`` of :meth:`_predict_channels`, and of all pixels. The first two are for
+        the flux of the pixels on a lattice."""
+        channels = {
+            ms_name: channel
+            for ms_name, channel in self._channels_at(self.frequency[number]).items()
+            if channel.size
+        }
+        parts, *_ = self._select(channels)
         steps = _steps_of_lattice(sky, gcf_xds, parts)
         shape = [
             -(-axis.size // step)
@@ -355,27 +422,43 @@ class TaylorDegridder(Degridder):
         planes = _correlation_planes(
             lattice, 0, np.ones(shape, bool), self.basis, self.threads
         )
-        channels = {
-            ms_name: channel
-            for ms_name, channel in self._channels_at(self.frequency[number]).items()
-            if channel.size
-        }
         squares = np.zeros(4)
         for ms_name, i_time, _, baselines, is_used in self._samples(
             channels, {ms_name: np.zeros(1) for ms_name in channels}
         ):
-            part = self._part_of_ms(
-                parts[ms_name], time=[i_time], baseline_id=baselines
-            )
-            found = self._sum_over_tables(
-                {ms_name: part}, lattice, gcf_xds, planes, tables
-            )
             channel = channels[ms_name][0]
+            ((_, on_lattice),) = self._predict_planes(
+                planes,
+                np.ones((1, 1)),
+                lattice,
+                gcf_xds,
+                table_frequency,
+                np.array([number]),
+                {ms_name: {"time": [i_time], "baseline_id": baselines}},
+            ).values()
+            in_batch, predicted = found[ms_name]
+            place = np.searchsorted(in_batch, channel)
             squares += _sums_of_squares(
                 is_used,
-                found[ms_name][0, :, 0],
+                sum(of_table[0, :, 0] for of_table in on_lattice),
                 self._direct_sum(lattice, ms_name, i_time, channel, baselines),
-                predicted[ms_name][i_time, baselines, 0],
+                sum(of_table[i_time, baselines, place] for of_table in predicted),
                 visibilities[ms_name][i_time, baselines, channel],
             )
         return squares[:, None]
+
+
+def _add_channels(visibility, channels, predicted, processing_function_threads):
+    """Add each of the arrays ``predicted [n_time, n_baseline, n_channel, n_correlation]`` to
+    the ``channels`` of ``visibility``, in threads."""
+    is_row = channels[-1] - channels[0] == channels.size - 1
+    channels = slice(channels[0], channels[-1] + 1) if is_row else channels
+
+    def add(times):
+        for of_table in predicted:
+            # With a slice this is a view, else a copy that is written back.
+            visibility[times, :, channels] += of_table[times]
+
+    for_row_blocks(
+        add, (len(visibility), predicted[0][0].size), processing_function_threads
+    )

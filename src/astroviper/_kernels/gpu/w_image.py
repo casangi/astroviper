@@ -180,7 +180,8 @@ class _KernelCall(_layers.LayeredCall):
         self.axes_of_layers = axes = layer_axes(
             sample_sets, img_xds, gcf_xds, fft_padding, n_uv, -1 if is_image else 1
         )
-        sets = [self._samples(is_image, samples) for samples in sample_sets]
+        threads = processing_function_threads
+        sets = [self._samples(is_image, samples, threads) for samples in sample_sets]
         nearest = {number for samples in sets for number in samples.numbers.tolist()}
         reach = range(-axes.half_support, axes.half_support + 1)
         # The layers of an image cancel in part: their sum is in double precision.
@@ -223,7 +224,7 @@ class _KernelCall(_layers.LayeredCall):
             ):
                 samples.arrays[name] = -(samples.frequency * cell * n) / _SPEED_OF_LIGHT
 
-    def _samples(self, is_image, samples):
+    def _samples(self, is_image, samples, threads):
         """A set of the call, for the device."""
         uvw = np.ascontiguousarray(samples.uvw, float)
         w_scale = samples.frequency / (_SPEED_OF_LIGHT * self.axes_of_layers.distance)
@@ -241,7 +242,7 @@ class _KernelCall(_layers.LayeredCall):
         shape = (*uvw.shape[:2], *samples.frequency.shape)
         data = samples.weight if is_image else samples.visibility
         prepared = _layers.Samples(
-            shape, data.shape[-1], layers_of, samples.channel_factor
+            shape, data.shape[-1], layers_of, samples.channel_factor, threads
         )
         prepared.visibility, prepared.frequency = samples.visibility, samples.frequency
         prepared.arrays |= {"uvw": uvw, "w_scale": np.ascontiguousarray(w_scale, float)}

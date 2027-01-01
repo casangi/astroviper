@@ -20,6 +20,9 @@ from astroviper._kernels.gpu import _layers, _runtime, prewarm
 from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image import (
     AWSamples,
 )
+from astroviper.processing_functions.imaging.gridders.aw_projection.pixel_images import (
+    PixelImages,
+)
 from astroviper.processing_functions.imaging.gridders.w_projection.gridder_w_projection import (
     WSamples,
 )
@@ -191,6 +194,62 @@ def test_agrees_with_the_reference(device, traced, monkeypatch, name, dtype):
     }.items():
         monkeypatch.setattr(_layers, f"_{size}", value)
     assert_agrees(on_gpu(call), expected, bounds)
+
+
+@pytest.mark.parametrize("name", [JONES, "linear receptors", ROUND])
+def test_models_with_some_pixels(request, traced, monkeypatch, caplog, name):
+    """The reference gives the bits that it gives for the whole images. On the device the
+    Taylor terms of a correlation share the kernels of the samples, if there is room for their
+    planes."""
+    call = make_call(name)
+    n_plane, *shape = call.model.shape
+    rng = np.random.default_rng(3)
+    pixels = rng.choice(np.prod(shape), 60, replace=False)
+    pixels = np.unravel_index(pixels, shape)
+    values = random_samples(rng, (n_plane // 2, 2, 60)).astype(np.complex64)
+    # A Taylor term without flux.
+    values[1, 1] = 0.0
+    images = PixelImages(values, *pixels, shape)
+    assert images.shape == (1, n_plane // 2, 2, *shape)
+    full = np.zeros_like(call.model)
+    full[(slice(None), *pixels)] = values.reshape(n_plane, -1)
+    call.model = full
+    expected = reference(call)
+    call.model = [images[0, i, j] for i in range(n_plane // 2) for j in range(2)]
+    assert_same_bits(reference(call), expected)
+
+    device = request.getfixturevalue("device")
+    actual, lines = traced(call)
+    assert [line["path"] for line in lines] == ["gpu"] * 2
+    assert_agrees(actual, expected)
+    assert_same_bits(on_gpu(call, threads=3), actual)
+
+    needed, device_bytes = [], _layers.LayeredCall.device_bytes
+
+    def counted(self, fft_work_bytes):
+        needed.append(device_bytes(self, fft_work_bytes))
+        return needed[-1]
+
+    monkeypatch.setattr(_layers.LayeredCall, "device_bytes", counted)
+    monkeypatch.setattr(_layers, "_warned", set())
+
+    def predict(limit):
+        entry = impl("aw_image", "aw_projection_predict", "gpu", gpu_min_size=0, gpu_memory_limit=limit)  # fmt: skip
+        sets = [
+            s._replace(visibility=np.full(s.visibility.shape, 0.1 + 0j), weight=None)
+            for s in call.sets
+        ]
+        entry(sets, call.model, call.planes, *call.last, 2)
+        return np.concatenate([s.visibility for s in sets])
+
+    device.reclaim()
+    used = device.pool.used_bytes()
+    assert_same_bits([predict(None)], actual[2:])
+    (for_two, *_), needed[:] = needed[:], []
+    with caplog.at_level(logging.WARNING, "astroviper.kernels"):
+        with_one_plane = predict(used + for_two - 1)
+    assert needed[0] == for_two > needed[-1] and not caplog.records
+    assert_agrees([with_one_plane], expected[2:])
 
 
 @pytest.mark.parametrize("name", [JONES, ROUND])

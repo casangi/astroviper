@@ -226,16 +226,16 @@ def degrid_correlations(
     gcf_xds : xarray.Dataset
         Tables of the beams, from
         :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term.make_aw_term`.
-    planes : numpy.ndarray, [1, 1, 4, n_l, n_m], Jy
-        The same for all channels of the data.
+    planes : numpy.ndarray or PixelImages, [1, n_plane, 4, n_l, n_m], Jy
+        Without ``tables`` one plane, the same for all channels of the data.
     ms_data_group_in_name : str
         Data group of the Measurement Sets with the baselines about the tangent point.
     processing_function_threads : int, optional
     tables : tuple of dict, optional
-        ``({ms_name: [n_frequency] int}, {ms_name: [n_frequency]})``: the frequency of
-        ``gcf_xds``, by its number, from which each channel of the data takes its table, and
-        the factor of its visibilities. ``gcf_xds.IMAGE_CHANNEL`` is then the number of each
-        frequency. ``None`` (default): the nearest one, and 1.
+        ``({ms_name: [n_frequency] int}, {ms_name: [n_plane, n_frequency]})``: the frequency
+        of ``gcf_xds``, by its number, from which each channel of the data takes its table,
+        and how much each of the ``planes`` counts in it. ``gcf_xds.IMAGE_CHANNEL`` is then
+        the number of each frequency. ``None`` (default): the nearest one, and 1.
     fft_backend : str, optional
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
@@ -261,7 +261,6 @@ def degrid_correlations(
     channel_factor = None
     if tables is not None:
         frequency_map, channel_factor = tables
-        channel_factor = {name: of_ms[None] for name, of_ms in channel_factor.items()}
     degrid_measurement_sets(
         "aw_projection",
         parts,
@@ -335,7 +334,8 @@ def degridder_bytes(
     int
         Bytes, for any number of channels of the image. They are the uv planes and the work
         arrays, the tables, the images of the four correlations, and the visibilities of the
-        faint pixels.
+        faint pixels. A sky with Taylor terms needs no such images, and has the visibilities
+        of more channels in their place.
 
     Raises
     ------

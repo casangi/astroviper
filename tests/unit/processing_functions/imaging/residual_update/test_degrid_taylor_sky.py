@@ -9,6 +9,9 @@ import toolviper.utils.logger as logger
 import xarray as xr
 
 from astroviper.processing_functions.antenna_beams.jones_beams import pack_beam_models
+from astroviper.processing_functions.imaging.gridders.aw_projection.pixel_images import (
+    PixelImages,
+)
 from astroviper.processing_functions.imaging.gridding_convolution_functions import (
     aw_term,
 )
@@ -179,6 +182,33 @@ def test_each_channel_has_its_own_sky_and_its_beams(observe, tables, monkeypatch
     monkeypatch.setattr(aw_term, "MAX_TABLE_SIZE", int(2.2 * size))
     pairs = error_of_channels()
     assert pairs == [list(pair) for pair in zip(together, together[1:], strict=False)]
+
+
+def test_channels_at_once_or_one_after_the_other(observe, monkeypatch):
+    """Channels share the images of the Taylor terms, as many as fit into the memory of the
+    images of four correlations. A channel alone has one image."""
+    numbers, degrid = [], degrid_taylor_sky.degrid_correlations
+
+    def record(parts, image, gcf_xds, planes, *args, **options):
+        if isinstance(planes, PixelImages):  # not those that measure the error
+            n_channel = max(of_ms.sizes["frequency"] for of_ms in parts.values())
+            numbers.append((planes.shape[1], n_channel))
+        return degrid(parts, image, gcf_xds, planes, *args, **options)
+
+    monkeypatch.setattr(degrid_taylor_sky, "degrid_correlations", record)
+    observation = observe()
+    sky_xds = make_sky(observation[1])
+    monkeypatch.setattr(degrid_taylor_sky, "_BYTES_OF_PIXEL", 10**6)
+    at_once = predict(observation, sky_xds)
+    # A channel is there for each of the two tables beside it.
+    assert numbers == [(N_TAYLOR_TERMS, 2 * 9)]
+    numbers.clear()
+    monkeypatch.setattr(degrid_taylor_sky, "_BYTES_OF_PIXEL", 0)
+    one_by_one = predict(observation, sky_xds)
+    n_channel = np.unique(np.concatenate(list(FREQUENCY.values()))).size
+    assert len(numbers) == n_channel and {n_plane for n_plane, _ in numbers} == {1}
+    for ms_name, of_channels in errors(at_once, one_by_one).items():
+        assert of_channels.max() < 3e-6, ms_name
 
 
 def test_one_channel_needs_one_table(observe, tables):

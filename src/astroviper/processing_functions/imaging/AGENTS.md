@@ -185,8 +185,12 @@ parallactic angle. A cube and a continuum image (`ImagerContinuumMvcWideField`, 
   alone has more (`groups_of_tables`).
 - `predict_taylor_sky.py` predicts a sky with Taylor terms, a list of pixels in the
   place of an image cube, with the flux densities of each channel of the data. Its
-  degridder (`degrid_taylor_sky.py`) makes the image of the sky at one channel after the
-  other. It has tables at some frequencies only, and a channel takes the two beside it
+  degridder (`degrid_taylor_sky.py`) predicts some channels at once, which share the images
+  of the Taylor terms and their FFTs: the visibilities of a channel are the sum of those of
+  the terms, each times `x^t`. The images are lists of pixels (`PixelImages`), and the
+  visibilities have the memory that full images would need. Do not make the image of each
+  channel: with 1000 channels of the data the FFTs then take more time than the samples.
+  The degridder has tables at some frequencies only, and a channel takes the two beside it
   with the weights of a linear interpolation. The beams themselves give these
   frequencies (`groups_of_tables(..., is_interpolated=True)`): with a fixed distance the
   error is larger than the tolerance where a beam model has a bend, which is at each of

@@ -689,6 +689,18 @@ CHAIN = {
         "calculate_imaging_weights",
     ): KEYWORD,
     (
+        f"{IM}/imaging_setup/imaging_weighting/mosaic_imaging_weights.py",
+        "prepare_mosaic_imaging_weights",
+    ): KEYWORD,
+    (
+        f"{IM}/imaging_setup/imaging_weighting/mosaic_imaging_weights.py",
+        "calculate_mosaic_imaging_weights",
+    ): KEYWORD,
+    (
+        f"{IM}/imaging_setup/imaging_weighting/mosaic_imaging_weights.py",
+        "_weigh_with_one_density",
+    ): KEYWORD,
+    (
         f"{IM}/imaging_setup/imaging_weighting/grid_imaging_weights.py",
         "grid_imaging_weights",
     ): KEYWORD,

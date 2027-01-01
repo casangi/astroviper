@@ -79,6 +79,7 @@ _SPEED_OF_LIGHT = 299792458.0
 # The threads of a block of degrid_aw(), and the sizes of struct Sample_aw and struct Receptors of
 # cuda/layers.cu.
 _DEGRID_THREADS = 128
+_PLANES = 8  # kPlanes of cuda/layers.cu
 _SAMPLE_BYTES, _RECEPTOR_BYTES = {"float": 288, "double": 496}, 144
 
 # struct Inputs_aw and struct Factor_aw of cuda/layers.cu
@@ -178,6 +179,9 @@ class _BeamCall(_layers.LayeredCall):
             kernel_arguments,
             not_empty,
         )
+        from astroviper.processing_functions.imaging.gridders.aw_projection.pixel_images import (
+            PixelImage,
+        )
 
         images, sample_sets = list(images), not_empty(sample_sets)
         if not images or not sample_sets:
@@ -190,6 +194,12 @@ class _BeamCall(_layers.LayeredCall):
             np.result_type(images[0].dtype, np.complex64),
         )
         self.correlation = [int(c) for c in plane_correlation_index]
+        if not is_image and all(isinstance(i, PixelImage) for i in images):
+            # The Taylor terms of a correlation share the kernels of the samples.
+            self.most_together = min(
+                _PLANES,
+                max(self.correlation.count(c) for c in set(self.correlation)),
+            )
         shared = self.arguments[0]
         # The tables that the samples use, and the order of their elements on the device: those
         # of one correlation of the sky are together.
@@ -209,7 +219,7 @@ class _BeamCall(_layers.LayeredCall):
             for w_layer in samples.w_layers
         }
         sets = [
-            self._samples(is_image, samples, arguments)
+            self._samples(is_image, samples, arguments, processing_function_threads)
             for samples, arguments in zip(sample_sets, self.arguments, strict=True)
         ]
         super().__init__(
@@ -236,7 +246,7 @@ class _BeamCall(_layers.LayeredCall):
         # An ellipse of the grid is longer than the circle in the table by 1 / n.
         return np.floor(2.0 * support / n_pointing / np.abs(shared["cell_uv"])) + 1.0
 
-    def _samples(self, is_image, samples, arguments):
+    def _samples(self, is_image, samples, arguments, threads):
         """A set of the call, for the device."""
         width, uvw = arguments["w_layer_width"], samples.uvw
         n_center = np.sqrt(1.0 - np.sum(samples.phase_center_lm**2, axis=-1))
@@ -259,7 +269,7 @@ class _BeamCall(_layers.LayeredCall):
 
         *shape, n_correlation = samples.visibility.shape
         prepared = _layers.Samples(
-            shape, n_correlation, layers_of, samples.channel_factor
+            shape, n_correlation, layers_of, samples.channel_factor, threads
         )
         prepared.visibility = samples.visibility
         if is_image:
@@ -314,10 +324,11 @@ class _BeamCall(_layers.LayeredCall):
     # ------------------------------------------------------------------- on the device
     def names(self):
         real, is_round = self.real, "true" if self.is_round else "false"
+        are_together = "true" if self.most_together > 1 else "false"
         if not self.is_image:
             return {
                 "place": f"place_aw<{real}>",
-                "degrid": f"degrid_aw<{real}, {is_round}>",
+                "degrid": f"degrid_aw<{real}, {is_round}, {are_together}>",
             }
         return {
             "place": f"place_aw<{real}>",
@@ -359,9 +370,12 @@ class _BeamCall(_layers.LayeredCall):
             data = (samples.visibility[batch], samples.weight[batch], None)
         *visibility_and_weight, receptors = data
         n = batch.stop - batch.start
+        factor = samples.channel_factor[plane]
+        if self.most_together > 1:
+            factor = samples.is_used
         cover(
             there.kernels.place, n, samples.inputs, self.w_layers[number],
-            self.correlation[plane], samples.channel_factor[plane], samples.index[batch],
+            self.correlation[plane], factor, samples.index[batch],
             *visibility_and_weight, n, there.samples, there.count, receptors,
         )  # fmt: skip
 
@@ -385,11 +399,20 @@ class _BeamCall(_layers.LayeredCall):
     def degrid(self, there, samples, batch, plane):
         n = batch.stop - batch.start
         order = there.cp.argsort(there.count[:n], kind="stable")
+        together = self.most_together > 1
         launch(
             there.kernels.degrid, (n,), _DEGRID_THREADS,
             samples.inputs, self.correlation[plane], there.samples, there.receptors, order,
             there.uv, samples.result[batch],
+            len(samples.plane_factor) if together else 1,
+            samples.plane_factor if together else None, samples.index[batch],
         )  # fmt: skip
+
+    def group_planes(self, planes, size):
+        """The planes of a correlation, ``size`` of them at most."""
+        for correlation in dict.fromkeys(self.correlation[plane] for plane in planes):
+            same = [p for p in planes if self.correlation[p] == correlation]
+            yield from itertools.batched(same, size)
 
     def factor(self, there, number):
         w_layer = self.w_layers[number]
@@ -428,6 +451,9 @@ def _prewarm(limit=None):
 
     from astroviper.processing_functions.imaging.gridders.aw_projection.aw_projection_image import (
         AWSamples,
+    )
+    from astroviper.processing_functions.imaging.gridders.aw_projection.pixel_images import (
+        PixelImages,
     )
 
     axis = 1e-4 * np.arange(-16, 16)
@@ -472,4 +498,20 @@ def _prewarm(limit=None):
                     is_image, images, [0], [samples], img_xds, gcf_xds, (40, 40), 1
                 )
             )
+        # Two Taylor terms with some pixels share the kernels of the samples.
+        terms = PixelImages(
+            np.ones((2, 1, 1), np.complex64), np.array([16]), np.array([16]), (32, 32)
+        )
+        calls.append(
+            _BeamCall(
+                False,
+                [terms[0, 0, 0], terms[0, 1, 0]],
+                [0, 0],
+                [samples._replace(channel_factor=np.ones((2, 1)))],
+                img_xds,
+                gcf_xds,
+                (40, 40),
+                1,
+            )
+        )
     _layers.prewarm(calls, _KERNEL, limit)

@@ -71,7 +71,7 @@ def prepare_mosaic_imaging_weights(
 
     Parameters
     ----------
-    ps_xdt, img_xds, ms_data_group_name, processing_function_threads, kernels
+    ps_xdt, img_xds, ms_data_group_name, processing_function_threads
         As for :func:`calculate_mosaic_imaging_weights`.
     image_params : dict
     imaging_weights_params : dict
@@ -80,6 +80,9 @@ def prepare_mosaic_imaging_weights(
     gridder : str
     gridding_kernel_params : dict or None
         As the setup of the imager takes them.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -233,7 +236,7 @@ def calculate_mosaic_imaging_weights(
                 delta_lm,
                 imaging_weights_params,
                 processing_function_threads,
-                kernels,
+                kernels=kernels,
             )
     del data_weight
 
@@ -258,12 +261,24 @@ def calculate_mosaic_imaging_weights(
 
 
 def _weigh_with_one_density(
-    sets, n_uv, delta_lm, imaging_weights_params, processing_function_threads, kernels
+    sets,
+    n_uv,
+    delta_lm,
+    imaging_weights_params,
+    processing_function_threads,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Grid the weights of some data in one plane, and give each sample its imaging weight.
 
     ``sets`` has for each Measurement Set the baselines, the frequencies, the weights, the array
     for the imaging weights, the numbers of its times (``None`` for all) and of its channels.
+
+    Parameters
+    ----------
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
     sets = [of_ms for of_ms in sets if of_ms[-1].size]
     if not sets:

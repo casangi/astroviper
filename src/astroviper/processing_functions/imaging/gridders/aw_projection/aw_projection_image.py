@@ -245,7 +245,7 @@ def aw_projection_predict(
     sample_sets : sequence of AWSamples
         Changed in place: ``visibility`` gets the sum over the images, each times the factor
         of the channel.
-    images : sequence of numpy.ndarray, [n_plane][n_l, n_m]
+    images : sequence of numpy.ndarray or PixelImage, [n_plane][n_l, n_m]
         They are only read. One that is zero costs nothing.
     plane_correlation_index, img_xds, gcf_xds, n_uv, processing_function_threads, fft_backend
         As for :func:`aw_projection_image`.
@@ -433,6 +433,8 @@ def predict_aw_projection_visibilities(
     The body of :meth:`LayeredGridder.degrid_measurement_sets` for the gridders with the
     beams of the antennas, with the parameters of that method. ``grid`` can have all four
     correlations if the data have two: the beams of the antennas take Q and U into RR and LL.
+    It can also be a
+    :class:`~astroviper.processing_functions.imaging.gridders.aw_projection.pixel_images.PixelImages`.
     """
     from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
         model_visibilities,
@@ -522,14 +524,12 @@ def predict_aw_projection_visibilities(
             kernels=kernels,
         )
         for (name, part), samples in zip(parts, sample_sets, strict=True):
-            values = output_visibilities[name][:, :, part.channels]
-            np.copyto(
-                values,
+            _copy_samples(
+                output_visibilities[name],
+                part,
                 samples.visibility,
-                casting="same_kind",
-                where=part.samples[..., None],
+                processing_function_threads,
             )
-            output_visibilities[name][:, :, part.channels] = values
 
 
 def aw_projection_sizes(
@@ -827,6 +827,22 @@ def _parts_of_data(
         # This function waits at the yield until the images are made.
         del w, w_of_table
         yield from parts
+
+
+def _copy_samples(output, part, visibility, processing_function_threads):
+    """Write the ``visibility`` of the samples of a :class:`_Part` into those of its
+    Measurement Set, in threads."""
+
+    def copy(times):
+        # With a slice of channels this is a view, else a copy.
+        values = output[times][:, :, part.channels]
+        is_used = part.samples[times][..., None]
+        np.copyto(values, visibility[times], casting="same_kind", where=is_used)
+        if not isinstance(part.channels, slice):
+            output[times, :, part.channels] = values
+
+    shape = len(visibility), max(1, math.prod(visibility.shape[1:]))
+    for_row_blocks(copy, shape, processing_function_threads)
 
 
 def _as_slice(numbers):

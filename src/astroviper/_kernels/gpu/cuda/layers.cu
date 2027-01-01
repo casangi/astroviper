@@ -25,6 +25,7 @@ typedef unsigned long long u64;
 
 constexpr double kSpeedOfLight = 299792458.0;
 constexpr int kTile = 16;            // cells of a tile along u and along v (TILE of gpu/_layers.py)
+constexpr int kPlanes = 8;           // the most planes of a launch of degrid_aw() (_PLANES of gpu/aw_image.py)
 constexpr int kDegridThreads = 128;  // of a block of degrid_aw() (_DEGRID_THREADS of gpu/aw_image.py)
 constexpr int kElements = 16;        // the most elements of a Mueller matrix
 constexpr int kSupport = 15;         // the most cells of a gridding kernel along an axis (_SUPPORT of gpu/w_image.py)
@@ -548,7 +549,9 @@ __global__ void place_aw(Inputs_aw in, double w_layer, i64 correlation, const do
     if (visibility == nullptr) {
         receptors.factor = factor;
         of_samples[i] = receptors;
-        count[i] = s.node;
+        // The samples of a node follow each other by their places in the grid, in squares of 1/128 and 1/64 of it.
+        const int u = (int)(in_grid(s.first[0], in.n_u) * 128 / in.n_u), v = (int)(in_grid(s.first[1], in.n_v) * 64 / in.n_v);
+        count[i] = s.left_out() ? 0 : s.node << 13 | u << 6 | v;
     } else if ((count[i] = count_tiles(s, in.n_u, in.n_v)) != 0) {
         if (receptors.exchanged) data = adjoint(data);
         data = multiply(multiply(adjoint(receptors.left), data), adjoint(receptors.right));
@@ -678,13 +681,18 @@ __global__ __launch_bounds__(kTile* kTile) void grid_aw(Inputs_aw in, const Samp
 
 // visibility[n, n_correlation] += the sums over the cells of each sample, the adjoint of grid_aw(). A block calculates
 // a sample. order[n] has the samples in the order of their nodes, for the cache of the device as in a pair.
-template <typename Real, bool Round>
+// With Together the cells are [n_plane, n_u, n_v], and a cell is the sum over the planes, each times what it counts in the
+// channel of the sample, plane_factor[n_plane, n_frequency]. index[n] is as for place_aw(). So the planes share the
+// kernels of the samples.
+template <typename Real, bool Round, bool Together>
 __global__ __launch_bounds__(kDegridThreads) void degrid_aw(Inputs_aw in, i64 correlation,
                                                             const Sample_aw<Real>* __restrict__ samples,
                                                             const Receptors* __restrict__ of_samples,
                                                             const i64* __restrict__ order,
                                                             const Complex<Real>* __restrict__ cells,
-                                                            double2* __restrict__ visibility) {
+                                                            double2* __restrict__ visibility, i64 n_plane,
+                                                            const double* __restrict__ plane_factor,
+                                                            const i64* __restrict__ index) {
     constexpr int kSum = Round ? 1 : 4;
     __shared__ double2 shared[kDegridThreads][kSum];
     const i64 number = order[blockIdx.x];
@@ -693,11 +701,23 @@ __global__ __launch_bounds__(kDegridThreads) void degrid_aw(Inputs_aw in, i64 co
     const int first_u = s.first[0], first_v = s.first[1], n_column = s.last[1] - first_v + 1;
     const int n_cell = (s.last[0] - first_u + 1) * n_column, t = threadIdx.x;
     double2 sum[kSum] = {};
+    Real of_plane[Together ? kPlanes : 1];
+    if (Together)
+        for (int p = 0; p < n_plane; ++p)
+            of_plane[p] = (Real)plane_factor[p * in.n_frequency + index[number] % in.n_frequency];
     Kernel_aw<Real, Round> kernel;
     for (int cell = t; cell < n_cell; cell += kDegridThreads) {
         const int i = cell / n_column, j = cell % n_column;
         if (!kernel.find(in, s, s.start, i, j)) continue;
-        const Complex<Real> cell_value = cells[in_grid(first_u + i, in.n_u) * in.n_v + in_grid(first_v + j, in.n_v)];
+        const i64 place = in_grid(first_u + i, in.n_u) * in.n_v + in_grid(first_v + j, in.n_v);
+        Complex<Real> cell_value = cells[place];
+        if (Together) {
+            cell_value = complex(of_plane[0] * cell_value.x, of_plane[0] * cell_value.y);
+            for (int p = 1; p < n_plane; ++p) {
+                const Complex<Real> of_cell = cells[p * in.n_u * in.n_v + place];
+                cell_value = complex(fma(of_plane[p], of_cell.x, cell_value.x), fma(of_plane[p], of_cell.y, cell_value.y));
+            }
+        }
         const Complex<Real> value = multiply(cell_value, conjugate(kernel.phase));
         Complex<Real> of_data[kSum] = {};
         kernel.for_elements(in, s, [&](int k, Complex<Real> element) {
