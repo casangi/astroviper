@@ -139,6 +139,8 @@ def add_taylor_sky_sums(
     taylor_normalization_xds,
     image_data_group_name="residual",
     processing_function_threads=1,
+    *,
+    in_stokes=False,
 ):
     """Add the residual images of some image channels to the sums over all channels.
 
@@ -158,6 +160,9 @@ def add_taylor_sky_sums(
     processing_function_threads : int, optional
         Number of threads, each of which adds another block of rows. A count
         below 1 runs one thread.
+    in_stokes : bool, optional
+        The images already contain Stokes I, Q, U and V weighted for the
+        Taylor sums. Their coordinate still lists the input correlations.
 
     Raises
     ------
@@ -179,14 +184,15 @@ def add_taylor_sky_sums(
     data_group = img_xds.attrs["data_groups"][image_data_group_name]
     planes = ("time", "frequency", "polarization")
     image = img_xds[data_group["sky"]].transpose(*planes, "l", "m")
-    of_correlation = [
-        img_xds.polarization.values.tolist().index(label) for label in correlations
-    ]
-    weight = img_xds[data_group["sum_of_weights"]].transpose(*planes).values
-    # To an image that is not divided by its weights, [time, channel, stokes, correlation].
-    factor = to_stokes * weight[:, :, None, of_correlation]
-    if not np.iscomplexobj(image):
-        factor = factor.real
+    if not in_stokes:
+        of_correlation = [
+            img_xds.polarization.values.tolist().index(label) for label in correlations
+        ]
+        weight = img_xds[data_group["sum_of_weights"]].transpose(*planes).values
+        # To an image that is not divided by its weights, [time, channel, stokes, correlation].
+        factor = to_stokes * weight[:, :, None, of_correlation]
+        if not np.iscomplexobj(image):
+            factor = factor.real
     x = taylor_normalization_xds.TAYLOR_VARIABLE.values[image_channel]
     l_splines, along_m = splines_at_pixels(
         taylor_normalization_xds.CHANNEL_BEAM.isel(image_channel=image_channel),
@@ -201,14 +207,17 @@ def add_taylor_sky_sums(
         for channel, beam in enumerate(along_m):
             beam = splines @ beam
             for time, parameter in np.ndindex(len(image), len(stokes)):
-                plane = np.zeros_like(beam)
-                for correlation, value in zip(
-                    of_correlation, factor[time, channel, parameter], strict=True
-                ):
-                    if value != 0:
-                        part = image[time, channel, correlation, rows]
-                        plane += (value.item() * part).real
-                plane *= beam
+                if in_stokes:
+                    plane = image[time, channel, parameter, rows] * beam
+                else:
+                    plane = np.zeros_like(beam)
+                    for correlation, value in zip(
+                        of_correlation, factor[time, channel, parameter], strict=True
+                    ):
+                        if value != 0:
+                            part = image[time, channel, correlation, rows]
+                            plane += (value.item() * part).real
+                    plane *= beam
                 taylor_planes.add_times_powers(
                     sums[time, :, parameter, rows], plane, x[channel]
                 )

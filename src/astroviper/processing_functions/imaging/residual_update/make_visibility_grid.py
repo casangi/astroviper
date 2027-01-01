@@ -178,6 +178,7 @@ def add_grid_single_field(
     gridder,
     uv_sampling,
     to_stokes=False,
+    stokes_weights=None,
     fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
@@ -271,6 +272,10 @@ def add_grid_single_field(
         weights. Only for a gridder with layers in w, all four correlations, and
         Measurement Sets with the same ones. The labels of ``img_xds`` do not change, and
         ``uv_to_image`` of the gridder must not follow. Default: ``False``.
+    stokes_weights : numpy.ndarray, optional
+        Multipliers of the correlations for ``to_stokes``, after division by the
+        gridder normalization, shape ``(time, frequency, polarization)``. For sums
+        of Taylor terms each multiplier is the sum of imaging weights.
     uv_sampling : bool
         ``True`` grids the weights with the gridder's ``grid_uv_sampling``
         into the roles of its ``grid_uv_sampling_roles``, ``False`` the
@@ -329,6 +334,17 @@ def add_grid_single_field(
         get_time_map,
     )
 
+    if stokes_weights is not None:
+        expected = (
+            img_xds.sizes["time"],
+            n_frequency_planes,
+            img_xds.sizes["polarization"],
+        )
+        if not to_stokes or np.shape(stokes_weights) != expected:
+            raise ValueError(
+                f"stokes_weights needs to_stokes=True and shape {expected}, got "
+                f"to_stokes={to_stokes} and shape {np.shape(stokes_weights)}."
+            )
     weights, time_map, checked_map, polarization_map = {}, {}, {}, {}
     for name, ms_xdt in ps_xdt.items():
         data_group = ms_xdt.attrs["data_groups"][ms_data_group_in_name]
@@ -366,6 +382,7 @@ def add_grid_single_field(
             grid,
             img_xds.polarization.values.tolist(),
             np.complex128 if complex_dtype is None else complex_dtype,
+            stokes_weights=stokes_weights,
         )
     grid_measurement_sets(
         gridder,

@@ -13,6 +13,38 @@ from astroviper.processing_functions.imaging.gridders.gridder_base import (
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
 
 
+def stokes_from_layers(gridder, ps_xdt, img_xds):
+    """Whether the gridder can finish each correlation before starting the next one.
+
+    For four correlations it can add the image of each directly to Stokes I, Q,
+    U and V. With different correlations a later Measurement Set can still
+    change the normalization of one that was already gridded.
+
+    Parameters
+    ----------
+    gridder : str
+        Registry name of the gridder.
+    ps_xdt : mapping
+        Measurement Sets of the image.
+    img_xds : xarray.Dataset
+        The image in the basis of the correlations.
+
+    Returns
+    -------
+    bool
+        Whether all four correlations go through the same set of w layers.
+    """
+    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
+        is_four_correlation_basis,
+    )
+
+    return (
+        issubclass(GRIDDERS[gridder], LayeredGridder)
+        and is_four_correlation_basis(img_xds.polarization.values)
+        and len({tuple(ms.polarization.values) for ms in ps_xdt.values()}) == 1
+    )
+
+
 def grid_measurement_sets(
     gridder,
     ps_xdt,

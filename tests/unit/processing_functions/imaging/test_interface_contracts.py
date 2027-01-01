@@ -1495,11 +1495,11 @@ def _wide_field_residual_update(stages):
 
 
 def _wide_field_prepare_combine(stages):
-    gridder = SimpleNamespace(
-        make_gcf_xds=stages.recorder(Gridder.make_gcf_xds, _Token("gcf_xds")),
-        uv_to_image=stages.recorder(Gridder.uv_to_image, None),
-    )
-    stages.monkeypatch.setitem(GRIDDERS, DISTINCT["gridder"], gridder)
+    class RecordingGridder:
+        make_gcf_xds = stages.recorder(Gridder.make_gcf_xds, _Token("gcf_xds"))
+        uv_to_image = stages.recorder(Gridder.uv_to_image, None)
+
+    stages.monkeypatch.setitem(GRIDDERS, DISTINCT["gridder"], RecordingGridder)
     stages.replace(TAYLOR_SUMS, "add_taylor_sky_sums", None)
 
     def check(T_local_ifft):

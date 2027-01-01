@@ -222,6 +222,9 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         if not input_checked:
             _check(locals())
 
+        from astroviper.processing_functions.imaging.gridders.measurement_sets import (
+            stokes_from_layers,
+        )
         from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
             residual_visibilities_to_grid,
         )
@@ -280,6 +283,7 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         add_sum_of_weights(
             ps_xdt, img_xds, ps_data_group_name, image_data_group_out_name
         )
+        from_layers = stokes_from_layers(gridder, ps_xdt, img_xds)
         make_undeconvolved_image_return_df = make_undeconvolved_image_single_field(
             ps_xdt,
             img_xds,
@@ -291,6 +295,8 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
             fft_backend=fft_backend,
             complex_dtype=complex_dtype,
             gridder=gridder,
+            to_stokes=from_layers,
+            stokes_weights=img_xds.SUM_OF_WEIGHTS.values if from_layers else None,
             kernels=kernels,
         )
         return continuum_residual_update_timing(
@@ -323,36 +329,53 @@ class ImagerContinuumMvcWideField(ImagerContinuum):
         setup_products=None,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.prepare_combine`: the images of the correlations, added to the sums over the image channels."""
+        from astroviper.processing_functions.imaging.gridders.gridder_base import (
+            LayeredGridder,
+        )
         from astroviper.processing_functions.imaging.gridders.gridder_registry import (
             GRIDDERS,
         )
         from astroviper.processing_functions.imaging.residual_update.taylor_sky_sums import (
             add_taylor_sky_sums,
         )
+        from astroviper.processing_functions.imaging.utils.imaging_polarization import (
+            is_four_correlation_basis,
+        )
 
         start = time.time()
-        GRIDDERS[gridder].uv_to_image(
-            img_xds,
-            image_params=image_params,
-            image_data_group_in_name="residual",
-            image_data_group_out_name="residual",
-            image_data_group_out_modified={"sky": "SKY_RESIDUAL_MVC_CUBE"},
-            overwrite=True,
-            image_data_variables_keep=[],
-            processing_function_threads=processing_function_threads,
-            fft_backend=fft_backend,
-            complex_dtype=np.complex64 if single_precision_image else np.complex128,
-            gcf_xds=GRIDDERS[gridder].make_gcf_xds(
-                gridding_kernel_params, image_params.get("fft_padding")
-            ),
-            kernels=kernels,
+        # For a four-correlation image the output of the layers is real
+        # only when the gridder has already added the weighted Stokes planes.
+        in_stokes = (
+            issubclass(GRIDDERS[gridder], LayeredGridder)
+            and is_four_correlation_basis(img_xds.polarization.values)
+            and not np.iscomplexobj(
+                img_xds[img_xds.attrs["data_groups"]["residual"]["sky"]]
+            )
         )
+        if not in_stokes:
+            GRIDDERS[gridder].uv_to_image(
+                img_xds,
+                image_params=image_params,
+                image_data_group_in_name="residual",
+                image_data_group_out_name="residual",
+                image_data_group_out_modified={"sky": "SKY_RESIDUAL_MVC_CUBE"},
+                overwrite=True,
+                image_data_variables_keep=[],
+                processing_function_threads=processing_function_threads,
+                fft_backend=fft_backend,
+                complex_dtype=np.complex64 if single_precision_image else np.complex128,
+                gcf_xds=GRIDDERS[gridder].make_gcf_xds(
+                    gridding_kernel_params, image_params.get("fft_padding")
+                ),
+                kernels=kernels,
+            )
         add_taylor_sky_sums(
             taylor_sums_xds,
             img_xds,
             setup_products["taylor_normalization_xds"],
             "residual",
             processing_function_threads,
+            in_stokes=in_stokes,
         )
         return time.time() - start
 

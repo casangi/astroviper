@@ -16,6 +16,7 @@ def make_undeconvolved_image_single_field(
     gridder="anti_alias",
     *,
     to_stokes=False,
+    stokes_weights=None,
     fft_backend: str = "scipy",
     kernels: str | dict | None = None,
 ):
@@ -103,6 +104,10 @@ def make_undeconvolved_image_single_field(
         weights. Only for a gridder with layers in w, all four correlations, and
         Measurement Sets with the same ones. The labels of ``img_xds`` do not change, and
         ``uv_to_image`` of the gridder must not follow. Default: ``False``.
+    stokes_weights : numpy.ndarray, optional
+        Multipliers of the correlations for ``to_stokes``, after division by the
+        gridder normalization, shape ``(time, frequency, polarization)``. For sums
+        of Taylor terms each multiplier is the sum of imaging weights.
     fft_backend : str, optional
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
@@ -185,6 +190,7 @@ def make_undeconvolved_image_single_field(
             gridder=gridder,
             uv_sampling=False,
             to_stokes=to_stokes,
+            stokes_weights=stokes_weights,
             fft_backend=fft_backend,
             kernels=kernels,
         )

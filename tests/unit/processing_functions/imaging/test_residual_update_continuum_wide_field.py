@@ -286,3 +286,41 @@ def test_a_sample_that_is_not_finite_counts_as_flagged():
         assert all(np.isfinite(image).all() for image in found[-1].data_vars.values())
         assert found[-1].N_VALID.item() == 4 * (2 * 36 * 2 - 5)
     xr.testing.assert_equal(*found)
+
+
+@pytest.mark.parametrize("single, atol", [(True, 1e-6), (False, 1e-13)])
+def test_a_single_channel_has_the_same_weighted_sum_from_layers(
+    monkeypatch, single, atol
+):
+    """Compare a streamed image with the sum of the four complex correlations."""
+    from astroviper.processing_functions.imaging.gridders import measurement_sets
+    from astroviper.processing_functions.imaging.utils.stokes_planes import StokesPlanes
+
+    params = continuum.image_params(1, continuum.DATA_FREQUENCY[:1])
+    weights = []
+    original = StokesPlanes.correlation
+
+    def take(self, plane, normalization=None):
+        if self._weights is not None:
+            weights.append(self._weights[tuple(plane)])
+        return original(self, plane, normalization)
+
+    def run():
+        data = [_measurement_sets()[0].isel(frequency=slice(0, 1))]
+        data[0].WEIGHT.values[:] *= np.array([1.0, 0.5, 2.0, 0.75])
+        _, prepared = continuum.prepare(
+            data, params, gridder="w_projection", single_precision_image=single
+        )
+        return continuum.update_residual(prepared).TAYLOR_SKY_SUM.values
+
+    monkeypatch.setattr(StokesPlanes, "correlation", take)
+    found = run()
+    # Unequal input weights give a common imaging weight for all hands.
+    assert len(weights) == 4 and weights[0] > 0
+    np.testing.assert_array_equal(weights, np.full(4, weights[0]))
+    monkeypatch.setattr(measurement_sets, "stokes_from_layers", lambda *args: False)
+    expected = run()
+    assert np.abs(expected).max() > 0
+    np.testing.assert_allclose(
+        found, expected, atol=atol * np.abs(expected).max(), rtol=0
+    )

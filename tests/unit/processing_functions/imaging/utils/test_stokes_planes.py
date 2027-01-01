@@ -57,3 +57,29 @@ def test_each_correlation_over_its_weight_goes_into_two_stokes_planes(
     for channel in (0, 1):
         of = dict(zip(correlations, images[channel], strict=True))
         np.testing.assert_array_equal(image[0, channel], _stokes(of))
+
+
+@pytest.mark.parametrize("labels", [("LL", "RL", "LR", "RR"), ("XY", "YY", "XX", "YX")])
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_weights_of_the_correlations_in_a_taylor_sum(labels, dtype):
+    """The convolution normalization and the imaging weights can all differ."""
+    rng = np.random.default_rng(72)
+    values = (
+        rng.normal(size=(2, 4, 7, 11)) + 1j * rng.normal(size=(2, 4, 7, 11))
+    ).astype(dtype)
+    weights = np.array([[[0.0, 2.0, 5.0, 3.0], [3.0, 1.0, 0.0, 7.0]]])
+    result = np.zeros((1, *values.shape), values.real.dtype)
+    images = StokesPlanes(result, labels, dtype, stokes_weights=weights)
+    for channel in range(2):
+        expected = {}
+        for index, label in enumerate(labels):
+            normalization = float(2 ** (index + 1))
+            plane = images.correlation((0, channel, index), [normalization])
+            for rows in (slice(0, 3), slice(3, 7)):
+                plane.add(rows, values[channel, index, rows])
+            expected[label] = (
+                values[channel, index]
+                / normalization
+                * float(weights[0, channel, index])
+            )
+        np.testing.assert_array_equal(result[0, channel], _stokes(expected))
