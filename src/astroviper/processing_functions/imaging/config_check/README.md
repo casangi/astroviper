@@ -133,10 +133,11 @@ right after its PSF fit.
 
 Output requests must match the selected workflow and restoration products.
 Restored images and spectral products require `restore=True`; alpha products
-need at least two Taylor terms and beta at least three. Continuum-only keys are
-refused by cube imaging, and a continuum keep list cannot override
-`restoration_output`. All these relationships are checked before graph or output
-creation without changing the supplied configuration.
+need at least two Taylor terms and beta at least three. `n_taylor_terms` is a
+product of the setup with `beam_models`: it needs these, but no restoration.
+Continuum-only keys are refused by cube imaging, and a continuum keep list
+cannot override `restoration_output`. All these relationships are checked before
+graph or output creation without changing the supplied configuration.
 
 Numerical spectral and Hessian diagnostics use warning-level ToolVIPER log
 messages, so worker diagnostics follow the software stack's logging controls.

@@ -245,7 +245,7 @@ def test_the_image_channels_and_the_terms(observed, caplog, monkeypatch):
 
     caplog.clear()
     params = {**params, "n_taylor_terms": 2, "reference_frequency": 2.5e9}
-    img_xds, _ = continuum.prepare([observed.copy(deep=True)], params)
+    img_xds, prepared = continuum.prepare([observed.copy(deep=True)], params)
     assert "Reference frequency is outside" in caplog.text
     prediction = img_xds.attrs["measurement_equation"]["prediction"]
     assert prediction == "direct sum over the pixels of the sky model"
@@ -260,6 +260,14 @@ def test_the_image_channels_and_the_terms(observed, caplog, monkeypatch):
     assert first["center"] == 2.95e9 and second["mean_frequency"] == 3.1e9
     assert first["mean_frequency"] == pytest.approx(2.95e9, rel=1e-3)
     assert first["boundaries"][1] == pytest.approx(3.025e9)
+    normalization = prepared["config"]["setup_products"]["taylor_normalization_xds"]
+    noise = record["noise"]
+    assert noise["units"] == "Jy/beam"
+    np.testing.assert_array_equal(
+        [noise["SENSITIVITY"][stokes] for stokes in "IQUV"], normalization.SENSITIVITY.T
+    )
+    for name in ("SMALLEST_TERM_NOISE", "LARGEST_ORTHONORMAL_NOISE"):
+        np.testing.assert_array_equal(noise[name], normalization[name])
 
     caplog.clear()
     params = continuum.image_params(1, [3.1e9], taylor_variable="log_frequency")

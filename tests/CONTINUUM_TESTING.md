@@ -75,7 +75,30 @@ Paths below are relative to `tests/`.
   part of a source that its first residual shows, and that of a cube for one image
   channel. For the true sky chi squared is the number of the values.
 - `unit/processing_functions/imaging/imaging_conclude/test_restore_taylor_sky.py`: the
-  restored images of a known sky against its convolution with the clean beam.
+  restored images of a known sky against its convolution with the clean beam, and which
+  images and pixels have a spectral index.
+- `unit/processing_functions/imaging/imaging_conclude/test_spectral_index.py`: the index
+  and the curvature from the exact Taylor terms of power laws, from the centre to 15
+  arcmin, also for data on one side of each image channel. With one frequency in each image
+  channel both are exact. The error of the index against draws of the noise of the terms.
+  Pure noise gives no index in any pixel.
+- `unit/processing_functions/imaging/normalization/test_taylor_terms_of_sky.py`: the
+  Taylor terms of any spectrum against the solution of the equations of all terms and
+  Stokes parameters. A polynomial has its own terms.
+- `unit/processing_functions/imaging/test_imaging_conclude_continuum_wide_field.py`: the
+  images at the end of whole imaging cycles against the known sky, with Q and U relative
+  to north and the pole in the image. Spectra of three terms are right to 1e-6 of the
+  brightest source in term 0, 1e-5 in term 1 and 3e-5 in term 2. Power laws end at the
+  Taylor terms of `taylor_terms_of_sky.py` to 1e-3, 6e-3 and 3e-2, where a term counts.
+  What three terms cannot describe of a spectrum stays in the residual image, and its
+  sidelobes are most of this error: a sky model that has the true terms has the same one.
+  Noise alone gives restored terms with the noise that the normalization says, also after
+  the convolution to a larger beam. There a source that is only in the residual keeps its
+  terms to 2e-3 and its spectral index to 0.005, for a spiral of nine antennas and for
+  three arms like those of the VLA. This beam is small against the primary beam: the error
+  grows with the square of their ratio, and at half power it is 0.1 in the index for a
+  beam of a fifth of the primary beam. With the fitted beam as `restoring_beam` no value
+  changes.
 - `unit/processing_functions/imaging/model_update/test_update_taylor_sky.py`: one model
   update of the imager with beam models. The residual that it leaves is that of before
   without its components through the point spread functions, and the sky model has these

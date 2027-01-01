@@ -30,6 +30,7 @@ from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     clean_beam_kernel_ft,
     convolve_with_clean_beam,
     elliptical_gaussian_kernel,
+    peaks_at_restoring_beam,
     primary_beam_corrected_plane,
     restore_image,
     restore_image_arrays,
@@ -1006,6 +1007,41 @@ def test_correcting_transform_takes_the_psf_beam_to_the_target():
     )
     wrong = np.fft.irfft2(spectrum, s=(ny, nx))
     assert np.abs(wrong - expected).max() > 1e-2 * np.abs(expected).max()
+
+
+@pytest.mark.parametrize("larger", [1.01, 1.3, 2.5])
+def test_peaks_at_a_restoring_beam(larger):
+    """Of two point spread functions with a wide foot. With the covariances ``S`` of a Gaussian
+    and ``D`` of the correcting one the convolution leaves ``sqrt(det S / det(S + D))`` of its
+    peak."""
+    beam, target = (6.0, 4.5, 0.4), (6.0 * larger, 4.5 * larger, 0.4)
+    functions = (
+        ((0.8, (5.0, 3.6, 0.9)), (0.2, (30.0, 21.0, -0.5))),
+        ((0.7, (8.0, 5.0, 0.2)), (0.3, (60.0, 40.0, 1.2))),
+    )
+    images = xr.DataArray(
+        [
+            sum(
+                part * elliptical_gaussian_kernel(301, 280, *gaussian, np.float32)
+                for part, gaussian in function
+            )
+            for function in functions
+        ],
+        dims=("psf_taylor_order", "l", "m"),
+    )
+    correcting = _covariance_pixels(*target) - _covariance_pixels(*beam)
+    expected = np.zeros((2, 2))
+    for index in np.ndindex(expected.shape):
+        # The noise is convolved with the correcting Gaussian from both sides.
+        n_times = index[0] + 1
+        for part, gaussian in functions[index[1]]:
+            covariance = _covariance_pixels(*gaussian)
+            wider = covariance + n_times * correcting
+            ratio = np.linalg.det(covariance) / np.linalg.det(wider)
+            expected[index] += larger ** (2 * n_times) * part * np.sqrt(ratio)
+    found = peaks_at_restoring_beam(images, beam, target, 1.0)
+    np.testing.assert_allclose(found, expected, atol=1e-4)
+    assert peaks_at_restoring_beam(images, beam, beam, 1.0) is None
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])

@@ -11,7 +11,7 @@ cube image through the code.
 | `imaging_setup/` | Imaging weights, PSF, primary beam, fit of the beam, geometry of a mosaic, PSFs of the regions of an image |
 | `residual_update/` | Model visibilities, residual visibilities, gridding |
 | `model_update/` | Clean mask, fit of the listed point sources, deconvolution, regions of an image, continuum model |
-| `imaging_conclude/` | Restore, primary beam correction |
+| `imaging_conclude/` | Restore, primary beam correction, spectral index, Q and U relative to north |
 | `gridders/`, `model_update/deconvolvers/` | The gridders and the deconvolvers |
 | `normalization/` | uv to image and image to uv, with the grid correction; the weight matrix, which takes the beams of the antennas out of an image (`weight_matrix.py`), and its form for Taylor terms (`taylor_normalization.py`) |
 | `config_check/` | All checks of the parameters |
@@ -109,8 +109,26 @@ parameters. `transform_polarization_basis` converts between the two.
   `orthonormal_to_taylor_terms` makes them from what the clean finds.
 - Far from the pointing only the lowest channels see the sky. There a term that the
   data do not determine is left out of the cycles, and `count_taylor_terms` tells which
-  terms are good enough for the flat sky images. `limit_terms_at_beam_ends` lowers this
-  number where beam models end inside the image: only the primary beam has their ends.
+  terms are good enough for the flat sky images. A term counts in whole areas, and an area
+  needs a place where the noise of the term is small, as each pointing has one. So the ring
+  in which only the first sidelobe of the high channels sees the sky does not count.
+  `limit_terms_at_beam_ends` lowers this number where beam models end inside the image:
+  only the primary beam has their ends.
+- The terms of a source whose spectrum is no polynomial are not those of the expansion
+  about the reference frequency. They are the polynomial that fits the spectrum best with
+  the weights of the image channels, which change over the image. Compare a restored image
+  with `taylor_terms_of_sky.py`, which finds these terms for a known sky. It needs the sums
+  of the setup (`WEIGHT_SUMS`), which `combine` drops: keep them before.
+- For the same reason the ratio of the first two terms is not the spectral index.
+  `spectral_index.py` finds the power law whose terms in this image are nearest to the
+  restored ones, and the error of its index from the noise of all terms. A pixel without a
+  good index has NaN: an image of pure noise has no index anywhere.
+- A `restoring_beam` larger than the PSF lowers a source in the residual more in the high
+  channels than in the low ones, so `L` does not give its Taylor terms any more.
+  `normalization_at_restoring_beam` has the matrices for them and for their noise, from the
+  values that the PSFs of the image have at their centre after the same convolution
+  (`peaks_at_restoring_beam`). Without this the index of a source that is only in the
+  residual is wrong by -0.4 for 1.1 times the beam and by -1.7 for 2.2 times.
 
 ## The exact PSF subtraction
 
@@ -361,8 +379,12 @@ and adds them to sums:
   image, while the states that go from call to call are small.
 - It changes only the image and leaves the states of its caller as they were, so that a task
   that failed can run again.
-- `restore_taylor_sky.py` convolves the sky model, and turns the residual back to Taylor
-  terms. `restore_continuum_image` refuses these images.
+- `imaging_conclude_continuum_wide_field` makes all images after the last residual update:
+  that of the sky model, then the restored Taylor terms and the spectral index
+  (`restore_taylor_sky.py`), at the end the moments of the residual, and Q and U of all of
+  them relative to north. Call it once: only here are Q and U turned. For I, V, and Q with U
+  one after the other it needs half of the memory, and every bit is the same.
+  `restore_continuum_image` refuses these images.
 - The imagers without beam models refuse the products of those with them
   (`refuse_beam_model_products`), and take any other argument as before.
 

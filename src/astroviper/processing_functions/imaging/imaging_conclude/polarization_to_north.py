@@ -17,6 +17,10 @@ from astroviper.processing_functions.visibility_prediction.image_point_sources i
 # Pixels in one block of rows.
 _BLOCK_PIXELS = 1 << 16
 
+# The roles of a data group that name images of the sky. A continuum image that has both
+# restored images names the one that is divided by the primary beam as the last one.
+_SKY_ROLES = ("sky", "sky_primary_beam_corrected", "sky_flat_sky")
+
 
 def turn_polarization_to_north(
     img_xds,
@@ -28,10 +32,11 @@ def turn_polarization_to_north(
     Parameters
     ----------
     img_xds : xarray.Dataset
-        Image in Stokes parameters. Changed in place, without a copy of an image: the
-        variables of the roles ``sky`` and ``sky_primary_beam_corrected`` of the data
-        groups, as :func:`turn_linear_polarization` does it. Their attribute
-        ``linear_polarization_axis``, which tells that they are not turned, is deleted.
+        Image in Stokes parameters with the axis ``frequency`` or ``taylor_term``. Changed in
+        place, without a copy of an image: the variables of the roles ``sky``,
+        ``sky_primary_beam_corrected`` and ``sky_flat_sky`` of the data groups, as
+        :func:`turn_linear_polarization` does it. The angle of a pixel is the same for all
+        frequencies and Taylor terms. The attribute ``linear_polarization_axis`` is removed.
     image_data_group_names : sequence of str, optional
         Data groups to turn. A group, a role or a variable that is not there is left out,
         and a variable with two roles is turned once.
@@ -41,17 +46,13 @@ def turn_polarization_to_north(
     groups = [
         img_xds.attrs["data_groups"].get(name, {}) for name in image_data_group_names
     ]
-    names = {
-        group.get(role)
-        for group in groups
-        for role in ("sky", "sky_primary_beam_corrected")
-    } & set(img_xds.data_vars)
+    names = {group.get(role) for group in groups for role in _SKY_ROLES} & set(
+        img_xds.data_vars
+    )
     reference_direction, _ = image_reference_direction(img_xds)
     turn_linear_polarization(
         [
-            img_xds[name]
-            .transpose("time", "frequency", "polarization", "l", "m")
-            .values
+            img_xds[name].transpose(..., "polarization", "l", "m").values
             for name in names
         ],
         img_xds.polarization.values.tolist(),

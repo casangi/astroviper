@@ -36,6 +36,18 @@ of term ``t`` is ``P L_tt``. The term and all above it are left out at a pixel w
 below 1e-3 of its largest value, or where ``L_tt^2`` is below 1e-10 of ``C_2t``, as with fewer
 channels than terms. Then the rows and columns of ``L`` are 0, and so are ``c_t`` and ``P
 S_t``. The lower terms are those of an image that does not have the others.
+
+The restoration with a larger ``restoring_beam`` convolves the image. In channel ``j`` a source
+then has ``a_j`` times its peak and the noise ``b_j`` times its variance. ``a_j`` falls with the
+frequency, because the point spread functions of high channels are small. For the restored image
+the terms of the residual are therefore, with ``w_j = g_j D_j,II / D_0,II``::
+
+    P S = C'^-1 r                          C'_k = sum_j x_j^k w_j a_j
+
+and their noise has ``N_k,II / N_0,II + sum_j x_j^k w_j (b_j - 1)`` in the place of ``N_k,II /
+N_0,II``. The sum of the weights ``w_j`` is 1, and with natural weights they are also those of the
+noise. This takes ``w_j`` as constant over the restoring beam. The error grows with the square of
+the ratio of this beam to the primary beam.
 """
 
 from __future__ import annotations
@@ -44,6 +56,7 @@ import functools
 
 import numpy as np
 import xarray as xr
+from scipy import ndimage
 
 from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
     select_transform_matrix,
@@ -69,9 +82,16 @@ from astroviper.utils.data_group_tools import set_data_group_roles_xds
 # this is rounding noise.
 _SMALLEST_TERM_BEAM = 1e-3
 _SMALLEST_TERM_PART = 1e-10
-# A Taylor term counts where its noise is at most this times its smallest value in the image:
-# further out it would need more than 16 times the observing time.
+# A Taylor term counts where its noise is at most the first number times its smallest value:
+# further out it would need more than 16 times the observing time. An area of connected pixels
+# in which it counts must have a place where its noise is at most the second number times this
+# value: beyond the first null of the high channels their sidelobes would make a ring of terms
+# around places without them. The smallest value is that where P is at least the third number.
+# In far sidelobes it can be several times smaller, if the weights of the channels are uneven,
+# and then no term would count at the pointing.
 _LARGEST_TERM_NOISE = 4.0
+_LARGEST_NOISE_OF_BEST_PLACE = 1.5
+_SMALLEST_BEAM_OF_BEST_PLACE = 0.5
 # P has the ends of the beams, but C_k is that of beams without ends. So where the ends take the
 # part q of the response, the terms of a source that is not cleaned are wrong. In a band from 2
 # to 4 GHz, with beams that end at 0.1 to 10 per cent of their power, S_0 is wrong by up to 20 q
@@ -138,7 +158,7 @@ def make_taylor_normalization(weight_sums_xds, applies_beam=False):
           where ``P`` is 1. That of ``r_0`` in Stokes I is the same everywhere;
         * ``LARGEST_TERM_BEAM`` ``(taylor_term)``, the largest ``P L_tt``, and
           ``SMALLEST_TERM_NOISE`` ``(taylor_term)``, Jy/beam, the smallest noise of ``P
-          S_t`` on the raster, infinite for a term that is left out everywhere;
+          S_t`` where ``P`` is at least 0.5, infinite for a term that is left out there;
         * ``LARGEST_ORTHONORMAL_NOISE`` ``(taylor_term)``, Jy/beam, the largest noise of
           ``c_t`` in Stokes I on the raster: that of ``r_0`` with natural weights, 0 for a
           term that is left out everywhere. This is for a threshold of the clean in units
@@ -147,7 +167,9 @@ def make_taylor_normalization(weight_sums_xds, applies_beam=False):
           ``WEIGHT_AT_BEST_PLACE`` ``(time, frequency)``, ``B`` of
           :mod:`~astroviper.processing_functions.imaging.normalization.weight_matrix` for
           them together: a small change ``z`` of the sky model in orthonormal terms lowers
-          the sum of the squares by ``2 B sum_t z_t c_t``.
+          the sum of the squares by ``2 B sum_t z_t c_t``;
+        * ``CHANNEL_WEIGHT`` ``(image_channel)``, the part of each channel in the sum of
+          weights, which it has in the point spread functions of the image.
 
         The attribute ``taylor_variable`` is the name of the variable. Without data ``F``
         and ``P`` are 0 and the noise is infinite.
@@ -206,10 +228,12 @@ def make_taylor_normalization(weight_sums_xds, applies_beam=False):
     largest_term_beam = (beam * np.einsum("tt...->t...", factor)).max(axis=(1, 2))
     factor, _ = _make_factor(moments, beam, largest_term_beam)
     term_noise = _noise_of_terms(factor, noise_moments, sensitivity[0, 0])
-    orthonormal_noise = _noise_of_terms(
-        factor, noise_moments, sensitivity[0, 0], orthonormal=True
+    variance = np.einsum(
+        "tt...->t...", orthonormal_covariance(factor, noise_moments, 1.0)
     )
-    orthonormal_noise = np.where(np.isfinite(term_noise), orthonormal_noise, 0.0)
+    orthonormal_noise = np.sqrt(variance.max(axis=(1, 2)))
+    # Without data there is no term, and the noise is infinite.
+    orthonormal_noise[orthonormal_noise > 0] *= sensitivity[0, 0]
 
     l_raster, m_raster = fine_raster(weight_sums_xds)
     stokes = weight_sums_xds.stokes.values
@@ -231,6 +255,7 @@ def make_taylor_normalization(weight_sums_xds, applies_beam=False):
             ),
             "MEAN_FREQUENCY": ("image_channel", mean_frequency, {"units": "Hz"}),
             "TAYLOR_VARIABLE": ("image_channel", x),
+            "CHANNEL_WEIGHT": ("image_channel", channel_weight / channel_weight.sum()),
             "SENSITIVITY": (
                 ("taylor_term", "polarization"),
                 sensitivity,
@@ -239,12 +264,16 @@ def make_taylor_normalization(weight_sums_xds, applies_beam=False):
             "LARGEST_TERM_BEAM": ("taylor_term", largest_term_beam),
             "SMALLEST_TERM_NOISE": (
                 "taylor_term",
-                term_noise.min(axis=(1, 2)),
+                term_noise.min(
+                    axis=(1, 2),
+                    where=beam >= _SMALLEST_BEAM_OF_BEST_PLACE,
+                    initial=np.inf,
+                ),
                 {"units": "Jy/beam"},
             ),
             "LARGEST_ORTHONORMAL_NOISE": (
                 "taylor_term",
-                orthonormal_noise.max(axis=(1, 2)),
+                orthonormal_noise,
                 {"units": "Jy/beam"},
             ),
             "SUM_OF_WEIGHTS": (
@@ -360,8 +389,15 @@ def describe_taylor_terms(taylor_normalization_xds):
           ``equation``, the sky as a function of the frequency,
         - ``image_channels``, for each one its ``center``, its ``boundaries`` (``None`` for
           a single one) and the ``mean_frequency`` of its data (Hz),
-        - ``SKY_MODEL``, ``SKY_RESIDUAL`` and ``N_TAYLOR_TERMS``: what these images are,
+        - ``SKY_MODEL``, ``SKY_RESIDUAL``, ``SKY_RESTORED_FLAT_NOISE``,
+          ``SKY_RESTORED_FLAT_SKY`` and ``N_TAYLOR_TERMS``: what these images are,
+        - ``terms_of_a_source``: which terms the image has of a source with any spectrum
+          (:func:`~astroviper.processing_functions.imaging.normalization.taylor_terms_of_sky.taylor_terms_of_sky`),
         - ``term_is_left_out``: where the imaging cycles do not have a term,
+        - ``noise``: ``SENSITIVITY`` for each Stokes parameter, ``SMALLEST_TERM_NOISE`` and
+          ``LARGEST_ORTHONORMAL_NOISE`` as in the dataset, lists with one value for each
+          term, and their ``units``. ``None`` is infinite. It is the noise of the residual,
+          before the convolution to a ``restoring_beam``,
         - ``largest_rotation_measure``: for the rms errors 0.01 and 0.001 of Q and U the
           largest rotation measure (rad/m^2) of the channels and their weights where the
           image is most sensitive (``None`` without a limit), from
@@ -381,6 +417,10 @@ def describe_taylor_terms(taylor_normalization_xds):
         )
         for error in (0.01, 0.001)
     }
+
+    def of_terms(values):
+        return [float(value) if np.isfinite(value) else None for value in values]
+
     return {
         "n_taylor_terms": n_taylor_terms,
         "reference_frequency": taylor_normalization_xds.frequency.item(),
@@ -402,20 +442,45 @@ def describe_taylor_terms(taylor_normalization_xds):
         "SKY_RESIDUAL": "moments r_t = sum_q C_(t+q) P dS_q of the flux dS_q that the model "
         "does not have, C_k = sum_j w_j x_j**k with the weights w_j of the image channels "
         "at the pixel",
+        "SKY_RESTORED_FLAT_NOISE": "P S_t of SKY_MODEL, convolved with the clean beam, which "
+        "is the same for all terms, plus P dS_t of SKY_RESIDUAL",
+        "SKY_RESTORED_FLAT_SKY": "the same with both parts divided by P; NaN where P is "
+        "below primary_beam_limit and where N_TAYLOR_TERMS is at most t",
+        "terms_of_a_source": "the S_q with sum_j x_j**t g_j D_j (S(nu_j) - sum_q x_j**q S_q) "
+        "= 0 for each t, S(nu_j) the flux density at the mean frequency of image channel j, "
+        "D_j the weighted response of the beams to the Stokes parameters and g_j the mean "
+        "power beam, or 1 for a gridder that applies it. In Stokes I this is nearly the "
+        "least-squares fit with the weights w_j",
         "N_TAYLOR_TERMS": "the number of terms, counted from 0 up to the first whose noise "
-        f"is above {_LARGEST_TERM_NOISE} times its smallest value in the image; 0 where P "
-        "is below primary_beam_limit. With more than one term, where the ends of the beams "
-        f"take more than {_LARGEST_LOSS_TWO_TERMS} of the response "
+        f"is above {_LARGEST_TERM_NOISE} times its smallest value where P is at least "
+        f"{_SMALLEST_BEAM_OF_BEST_PLACE}, or whose area of connected pixels has no place "
+        f"where the noise is at most {_LARGEST_NOISE_OF_BEST_PLACE} times this value; 0 "
+        "where P is below primary_beam_limit. With more than one term, where the ends of "
+        f"the beams take more than {_LARGEST_LOSS_TWO_TERMS} of the response "
         f"({_LARGEST_LOSS_MORE_TERMS} with three terms and more) at most 1, and above "
         f"{_LARGEST_LOSS_FIRST_TERM} 0",
         "term_is_left_out": "with all above it where its beam P L_tt is below "
         f"{_SMALLEST_TERM_BEAM} of the largest value, or L_tt**2 below "
         f"{_SMALLEST_TERM_PART} of C_2t; L is the lower triangular matrix with "
         "C_(t+q) = (L L^T)_tq",
-        "largest_rotation_measure": {
-            error: limit if np.isfinite(limit) else None
-            for error, limit in limits.items()
+        "noise": {
+            "SENSITIVITY": {
+                stokes: of_terms(values)
+                for stokes, values in zip(
+                    taylor_normalization_xds.polarization.values.tolist(),
+                    taylor_normalization_xds.SENSITIVITY.values.T,
+                    strict=True,
+                )
+            },
+            **{
+                name: of_terms(taylor_normalization_xds[name].values)
+                for name in ("SMALLEST_TERM_NOISE", "LARGEST_ORTHONORMAL_NOISE")
+            },
+            "units": "Jy/beam",
         },
+        "largest_rotation_measure": dict(
+            zip(limits, of_terms(limits.values()), strict=True)
+        ),
     }
 
 
@@ -535,6 +600,71 @@ def turn_taylor_residual(
     _rename_residual(img_xds, old, new, image_data_group_name)
 
 
+def normalization_at_restoring_beam(taylor_normalization_xds, peaks):
+    """What makes the Taylor terms of a residual that its restoration takes to a larger beam.
+
+    Parameters
+    ----------
+    taylor_normalization_xds : xarray.Dataset
+        From :func:`make_taylor_normalization`.
+    peaks : numpy.ndarray, [2, 2 n_taylor_terms - 1]
+        ``sum_j x_j^k W_j a_j / sum_j W_j``, and the same with ``b_j``, for each order
+        ``k``, from
+        :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.peaks_at_restoring_beam`
+        for the point spread functions of the image. ``a_j`` and ``b_j`` are taken as
+        polynomials in ``x_j`` with as many coefficients, or as the values of fewer
+        channels. For a band from 2 to 4 GHz, three terms and a beam of up to 2.2 times the
+        fitted one this gives ``a_j`` to 1e-4 and ``b_j`` to 1e-3.
+
+    Returns
+    -------
+    xarray.Dataset
+        The variables of ``taylor_normalization_xds``, not copied, with
+        ``TAYLOR_MOMENTS_RESTORED`` and ``TAYLOR_NOISE_MOMENTS_RESTORED``
+        ``(psf_taylor_order, l_raster, m_raster)`` float64: ``C'_k`` of the module
+        docstring, and its moments of the noise. Then :func:`principal_taylor_residual`,
+        :func:`taylor_term_noise` and :func:`orthonormal_covariance_at` are those of the
+        restored image. The noise is exact for natural weights. For robust 0 and -2 it was
+        right to 5 per cent at 1.3 times the fitted beam and to 20 per cent at 2.2 times.
+    """
+    x = taylor_normalization_xds.TAYLOR_VARIABLE.values
+    peak, variance = (
+        _values_of_moments(moments, x, taylor_normalization_xds.CHANNEL_WEIGHT.values)
+        for moments in peaks
+    )
+    powers = x ** np.arange(len(peaks[0]))[:, None]
+    weight = taylor_normalization_xds.TAYLOR_FIT_WEIGHT.values
+    noise_moments = taylor_normalization_xds.TAYLOR_NOISE_MOMENTS
+    return taylor_normalization_xds.assign(
+        TAYLOR_MOMENTS_RESTORED=(
+            noise_moments.dims,
+            np.einsum("kj,jlm->klm", powers * peak, weight),
+        ),
+        TAYLOR_NOISE_MOMENTS_RESTORED=noise_moments
+        + np.einsum("kj,jlm->klm", powers * (variance - 1.0), weight),
+    )
+
+
+def _values_of_moments(moments, x, weight):
+    """The values ``a_j`` with ``sum_j weight_j x_j^k a_j = moments_k``, [n_channel].
+
+    They are a polynomial in ``x`` with one coefficient for each moment or, if fewer channels
+    have a weight, for each of these. The others get 0."""
+    has_data = weight > 0
+    x, weight = x[has_data], weight[has_data]
+    # Between -1 and 1 the powers do not become small.
+    scale = np.abs(x).max() or 1.0
+    order = np.arange(len(moments))
+    powers = (x / scale) ** order[:, None]
+    basis = powers[: len(x)]
+    coefficients, *_ = np.linalg.lstsq(
+        (weight * powers) @ basis.T, moments / scale**order, rcond=None
+    )
+    values = np.zeros(len(has_data))
+    values[has_data] = coefficients @ basis
+    return values
+
+
 def principal_taylor_residual(
     residual,
     l,  # noqa: E741
@@ -546,7 +676,8 @@ def principal_taylor_residual(
     """What a residual image still holds of the Taylor terms, for the restored image.
 
     ``L^-T c`` of the module docstring: at a source that is not in the model this is ``P
-    S_t``.
+    S_t``. With :func:`normalization_at_restoring_beam` it is ``C'^-1 r``, which has these
+    terms after the convolution.
 
     Parameters
     ----------
@@ -556,7 +687,7 @@ def principal_taylor_residual(
     l, m : numpy.ndarray, rad
         Axes of the image, inside the raster of ``taylor_normalization_xds``.
     taylor_normalization_xds : xarray.Dataset
-        From :func:`make_taylor_normalization`.
+        From :func:`make_taylor_normalization` or :func:`normalization_at_restoring_beam`.
     processing_function_threads : int, optional
         Number of threads, each of which makes another block of rows. A count
         below 1 runs one thread.
@@ -574,8 +705,13 @@ def principal_taylor_residual(
         For another number of terms.
     """
 
-    def turn(factor, terms):
-        if from_moments:
+    def turn(factor, terms, restored_factor=None):
+        has_moments = from_moments
+        if restored_factor is not None:
+            if not has_moments:
+                orthonormal_to_moments(factor, terms)
+            factor, has_moments = restored_factor, True
+        if has_moments:
             moments_to_orthonormal(factor, terms)
         _to_taylor_terms(factor, terms)
 
@@ -604,7 +740,7 @@ def taylor_factor(taylor_normalization_xds, l, m):  # noqa: E741
     n_terms : numpy.ndarray, [n_pixel]
         Number of terms that are not left out, int64.
     """
-    factor, n_terms = _factor_at(
+    factor, n_terms = factor_at(
         taylor_normalization_xds,
         lambda name: values_at_points(taylor_normalization_xds[name], l, m),
     )
@@ -649,7 +785,7 @@ def point_source_width(taylor_normalization_xds, l, m, orthonormal_terms):  # no
     def at_node(name):
         return taylor_normalization_xds[name].values[(..., *node)]
 
-    factor, _ = _factor_at(taylor_normalization_xds, at_node)
+    factor, _ = factor_at(taylor_normalization_xds, at_node)
     factor = np.moveaxis(factor[..., :-1], -1, 0)
     terms = orthonormal_to_taylor_terms(factor, orthonormal_terms)
     x = taylor_normalization_xds.TAYLOR_VARIABLE.values
@@ -819,7 +955,7 @@ def count_orthonormal_terms(
         ``n_terms`` of :func:`taylor_factor`.
     """
     n_terms = np.empty((img_xds.sizes["l"], img_xds.sizes["m"]), dtype=np.uint8)
-    values = _at_rows(
+    values = values_at_rows(
         taylor_normalization_xds,
         ("TAYLOR_MOMENTS", "PRIMARY_BEAM"),
         img_xds.l.values,
@@ -827,7 +963,7 @@ def count_orthonormal_terms(
     )
 
     def count(rows):
-        _, n_terms[rows] = _factor_at(
+        _, n_terms[rows] = factor_at(
             taylor_normalization_xds, functools.partial(values, rows)
         )
 
@@ -844,8 +980,11 @@ def count_taylor_terms(
 ):
     """How many Taylor terms of each pixel are good enough for the flat sky images.
 
-    A term counts if its noise is at most 4 times the smallest noise of this term in the
-    image and all lower terms count.
+    A term counts if its noise is at most 4 times the smallest one, ``SMALLEST_TERM_NOISE``,
+    and all lower terms count. Such pixels that touch each other along an axis are an area,
+    and the term counts in it only if its noise is at most 1.5 times the smallest one
+    somewhere in the area. So an area with other pointings of a mosaic has all its terms, but
+    the first sidelobe of the beams has none.
 
     Parameters
     ----------
@@ -868,8 +1007,10 @@ def count_taylor_terms(
     """
     n_terms = np.zeros((img_xds.sizes["l"], img_xds.sizes["m"]), dtype=np.uint8)
     smallest = taylor_normalization_xds.SMALLEST_TERM_NOISE.values[:, None, None]
+    smallest = np.where(np.isfinite(smallest), smallest, 0.0)
+    is_best = np.zeros((len(smallest), *n_terms.shape), dtype=bool)
     sees_sky = (primary_beam > 0) & (primary_beam >= primary_beam_limit)
-    values = _at_rows(
+    values = values_at_rows(
         taylor_normalization_xds,
         ("TAYLOR_MOMENTS", "TAYLOR_NOISE_MOMENTS", "PRIMARY_BEAM"),
         img_xds.l.values,
@@ -880,10 +1021,18 @@ def count_taylor_terms(
         noise = _term_noise_at(
             taylor_normalization_xds, functools.partial(values, rows)
         )
-        good = np.isfinite(noise) & (noise <= _LARGEST_TERM_NOISE * smallest)
+        good = noise <= _LARGEST_TERM_NOISE * smallest
         n_terms[rows] = np.cumprod(good & sees_sky[rows], axis=0).sum(axis=0)
+        is_best[:, rows] = noise <= _LARGEST_NOISE_OF_BEST_PLACE * smallest
 
     for_row_blocks(count, n_terms.shape, processing_function_threads)
+    for term, best in enumerate(is_best):
+        # A pixel that lost the term below does not count here.
+        counts = n_terms > term
+        areas, n_areas = ndimage.label(counts)
+        has_best_place = np.zeros(n_areas + 1, dtype=bool)
+        has_best_place[areas[best & counts]] = True
+        n_terms[counts & ~has_best_place[areas]] = term
     return n_terms
 
 
@@ -1033,21 +1182,16 @@ def _rename_residual(img_xds, old, new, image_data_group_name):
     set_data_group_roles_xds(img_xds, image_data_group_name, {"sky": new})
 
 
-def _noise_of_terms(factor, noise_moments, noise, orthonormal=False):
-    """Noise of ``P S_t``, or of ``c_t``, at any pixels, [n, ...], infinite for a term that
-    is left out.
+def _noise_of_terms(factor, noise_moments, noise):
+    """Noise of ``P S_t`` at any pixels, [n, ...], infinite for a term that is left out.
 
-    The covariance of the terms is ``C^-1 [N_(t+q),II / N_0,II] C^-T``, or with ``L^-1`` in
-    the place of ``C^-1``, times the square of ``noise``, the noise of ``r_0``. ``factor``
-    is [n, n, ...], ``noise_moments`` [2 n - 1, ...].
+    The covariance of the terms is ``C^-1 [N_(t+q),II / N_0,II] C^-1`` times the square of
+    ``noise``, the noise of ``r_0``. ``factor`` is [n, n, ...], ``noise_moments``
+    [2 n - 1, ...].
     """
-    terms = range(len(factor))
-    inverse = np.zeros_like(factor)
-    inverse[terms, terms] = 1.0
-    moments_to_orthonormal(factor, inverse)
-    if not orthonormal:
-        _to_taylor_terms(factor, inverse)
-    order = np.add.outer(terms, terms)
+    inverse = _inverse_factor(factor)
+    _to_taylor_terms(factor, inverse)
+    order = np.add.outer(range(len(factor)), range(len(factor)))
     variance = np.einsum("ab...,tb...->ta...", noise_moments[order], inverse)
     variance = np.einsum("ta...,ta...->t...", inverse, variance)
     result = np.full(variance.shape, np.inf)
@@ -1056,8 +1200,91 @@ def _noise_of_terms(factor, noise_moments, noise, orthonormal=False):
     return np.multiply(result, noise, out=result, where=has_term)
 
 
-def _factor_at(taylor_normalization_xds, values_of):
-    """:func:`_make_factor` where ``values_of(name)`` gives the variables of the raster."""
+def _inverse_factor(factor):
+    """``L^-1``, [n, n, ...], with rows and columns of 0 for a term that is left out."""
+    terms = range(len(factor))
+    inverse = np.zeros_like(factor)
+    inverse[terms, terms] = 1.0
+    moments_to_orthonormal(factor, inverse)
+    return inverse
+
+
+def orthonormal_covariance(factor, noise_moments, noise, restored_factor=None):
+    """The covariance of the noise of the orthonormal terms in Stokes I at some pixels.
+
+    It is ``L^-1 [N_(t+q),II / N_0,II] L^-T`` times the variance of ``r_0``: with natural
+    weights the unit matrix times this variance. For the terms of an image that is restored
+    to a larger beam, ``L^T C'^-1 r``, the matrix ``L^T C'^-1`` takes the place of ``L^-1``.
+
+    Parameters
+    ----------
+    factor : numpy.ndarray, [n_taylor_terms, n_taylor_terms, ...]
+        ``L``, from :func:`factor_at`.
+    noise_moments : numpy.ndarray, [2 n_taylor_terms - 1, ...]
+        ``TAYLOR_NOISE_MOMENTS`` at the pixels.
+    noise : float, Jy/beam
+        The noise of ``r_0``: ``SENSITIVITY`` of term 0 and Stokes I.
+    restored_factor : numpy.ndarray, [n_taylor_terms, n_taylor_terms, ...], optional
+        ``L'`` with ``C' = L' L'^T``. Then ``noise_moments`` are
+        ``TAYLOR_NOISE_MOMENTS_RESTORED``.
+
+    Returns
+    -------
+    numpy.ndarray, [n_taylor_terms, n_taylor_terms, ...]
+        (Jy/beam)^2, 0 for a term that is left out.
+    """
+    if restored_factor is None:
+        to_orthonormal = _inverse_factor(factor)
+    else:
+        to_terms = _inverse_factor(restored_factor)
+        _to_taylor_terms(restored_factor, to_terms)
+        to_orthonormal = np.einsum("pt...,pq...->tq...", factor, to_terms)
+    order = np.add.outer(range(len(factor)), range(len(factor)))
+    covariance = np.einsum("ab...,qb...->qa...", noise_moments[order], to_orthonormal)
+    covariance = np.einsum("ta...,qa...->tq...", to_orthonormal, covariance)
+    return np.multiply(covariance, noise**2, out=covariance)
+
+
+def orthonormal_covariance_at(taylor_normalization_xds, values_of, factor):
+    """:func:`orthonormal_covariance` of a restored image where a function gives the raster.
+
+    Parameters
+    ----------
+    taylor_normalization_xds : xarray.Dataset
+        From :func:`make_taylor_normalization` or :func:`normalization_at_restoring_beam`.
+    values_of : callable
+        As for :func:`factor_at`.
+    factor : numpy.ndarray, [n_taylor_terms, n_taylor_terms, pixels]
+        From :func:`factor_at` for the same pixels.
+
+    Returns
+    -------
+    numpy.ndarray, [n_taylor_terms, n_taylor_terms, pixels]
+    """
+    return orthonormal_covariance(
+        factor,
+        _noise_moments_at(taylor_normalization_xds, values_of),
+        taylor_normalization_xds.SENSITIVITY.values[0, 0],
+        _restored_factor_at(taylor_normalization_xds, values_of, factor),
+    )
+
+
+def factor_at(taylor_normalization_xds, values_of):
+    """The matrix ``L`` of :func:`taylor_factor` where a function gives the raster.
+
+    Parameters
+    ----------
+    taylor_normalization_xds : xarray.Dataset
+        From :func:`make_taylor_normalization`.
+    values_of : callable
+        ``values_of(name)`` is a variable of the raster at some pixels, ``[..., pixels]``
+        float64, which this function may change.
+
+    Returns
+    -------
+    factor : numpy.ndarray, [n_taylor_terms, n_taylor_terms, pixels]
+    n_terms : numpy.ndarray, [pixels]
+    """
     moments = values_of("TAYLOR_MOMENTS")
     moments[0] = 1.0
     return _make_factor(
@@ -1067,18 +1294,56 @@ def _factor_at(taylor_normalization_xds, values_of):
     )
 
 
+def _restored_factor_at(taylor_normalization_xds, values_of, factor):
+    """The lower triangular ``L'`` with ``C' = L' L'^T`` of the module docstring, with the terms
+    of ``factor``, which is ``L`` at the same pixels, or ``None`` if the restoration leaves the
+    residual as it is."""
+    if "TAYLOR_MOMENTS_RESTORED" not in taylor_normalization_xds:
+        return None
+    moments = values_of("TAYLOR_MOMENTS_RESTORED")
+    restored_factor, _ = _make_factor(
+        moments, np.ones(moments.shape[1:]), np.zeros(len(factor))
+    )
+    return restored_factor * (np.einsum("tt...->t...", factor) > 0)[:, None]
+
+
+def _noise_moments_at(taylor_normalization_xds, values_of):
+    """The moments of the noise that belong to :func:`_restored_factor_at`."""
+    restored = "TAYLOR_NOISE_MOMENTS_RESTORED"
+    if restored in taylor_normalization_xds:
+        return values_of(restored)
+    return values_of("TAYLOR_NOISE_MOMENTS")
+
+
 def _term_noise_at(taylor_normalization_xds, values_of):
     """:func:`_noise_of_terms` where ``values_of(name)`` gives the variables of the raster."""
+    factor, _ = factor_at(taylor_normalization_xds, values_of)
+    restored_factor = _restored_factor_at(taylor_normalization_xds, values_of, factor)
     return _noise_of_terms(
-        _factor_at(taylor_normalization_xds, values_of)[0],
-        values_of("TAYLOR_NOISE_MOMENTS"),
+        factor if restored_factor is None else restored_factor,
+        _noise_moments_at(taylor_normalization_xds, values_of),
         taylor_normalization_xds.SENSITIVITY.values[0, 0],
     )
 
 
-def _at_rows(taylor_normalization_xds, names, l, m):  # noqa: E741
-    """``values(rows, name)``, a variable of the raster at rows of an image, [..., n_row,
-    n_m] float64."""
+def values_at_rows(taylor_normalization_xds, names, l, m):  # noqa: E741
+    """Splines through variables of the raster, for one block of rows after the other.
+
+    Parameters
+    ----------
+    taylor_normalization_xds : xarray.Dataset
+        From :func:`make_taylor_normalization`.
+    names : sequence of str
+        Variables of the raster.
+    l, m : numpy.ndarray, rad
+        Axes of the image, inside of the raster.
+
+    Returns
+    -------
+    callable
+        ``values(rows, name)``, ``[..., n_row, n_m]`` float64, for a slice of rows. Threads
+        can call it at the same time.
+    """
     splines = {
         name: splines_at_pixels(taylor_normalization_xds[name], l, m) for name in names
     }
@@ -1094,25 +1359,31 @@ def _at_rows(taylor_normalization_xds, names, l, m):  # noqa: E741
 
 
 def _turn_terms(images, l, m, taylor_normalization_xds, turn, n_threads):  # noqa: E741
-    """``turn(L, images)`` for each pixel, in place: ``images`` [n, ..., n_l, n_m]."""
+    """``turn(L, images)`` for each pixel, in place: ``images`` [n, ..., n_l, n_m]. With
+    :func:`normalization_at_restoring_beam` it is ``turn(L, images, L')``."""
     n_terms = taylor_normalization_xds.sizes["taylor_term"]
     if len(images) != n_terms:
         raise ValueError(
             f"The image must have the {n_terms} Taylor terms of "
             f"taylor_normalization_xds, got {len(images)}."
         )
-    values = _at_rows(
-        taylor_normalization_xds, ("TAYLOR_MOMENTS", "PRIMARY_BEAM"), l, m
+    names = "TAYLOR_MOMENTS", "PRIMARY_BEAM", "TAYLOR_MOMENTS_RESTORED"
+    values = values_at_rows(
+        taylor_normalization_xds,
+        [name for name in names if name in taylor_normalization_xds],
+        l,
+        m,
     )
 
     def change(rows):
-        factor, _ = _factor_at(
-            taylor_normalization_xds, functools.partial(values, rows)
-        )
+        values_of = functools.partial(values, rows)
+        factor, _ = factor_at(taylor_normalization_xds, values_of)
+        restored = _restored_factor_at(taylor_normalization_xds, values_of, factor)
+        more = () if restored is None else (restored,)
         for plane in np.ndindex(images.shape[1:-2]):
             block = images[(slice(None), *plane, rows)]
             terms = block.astype(np.float64)
-            turn(factor, terms)
+            turn(factor, terms, *more)
             block[:] = terms
 
     for_row_blocks(change, images.shape[-2:], n_threads)

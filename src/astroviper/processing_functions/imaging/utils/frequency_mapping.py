@@ -27,7 +27,9 @@ def make_frequency_groups(frequency, least_number, largest_width=LARGEST_CHANNEL
         refuses all others for the only channel of an image.
     largest_width : float, optional
         Largest width of a group as a fraction of its frequency. The default makes 16
-        groups of a band from 2 to 4 GHz.
+        groups of a band from 2 to 4 GHz. It limits the spectral index of a source far from
+        the centre, where the beam changes across a group: an index of -1.5 at 15 arcmin is
+        wrong by 3e-3 there.
 
     Returns
     -------

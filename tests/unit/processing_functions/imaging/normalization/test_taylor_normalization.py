@@ -4,6 +4,8 @@ interferometer."""
 import numpy as np
 import pytest
 import xarray as xr
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
+from scipy.special import j1
 
 from astroviper.processing_functions.imaging.normalization import weight_matrix
 from astroviper.processing_functions.imaging.normalization.taylor_normalization import (
@@ -12,6 +14,8 @@ from astroviper.processing_functions.imaging.normalization.taylor_normalization 
     limit_terms_at_beam_ends,
     make_taylor_normalization,
     make_taylor_residual,
+    normalization_at_restoring_beam,
+    orthonormal_covariance_at,
     orthonormal_to_taylor_terms,
     point_source_width,
     principal_taylor_residual,
@@ -342,10 +346,12 @@ def test_noise_of_the_terms(weighting):
         weight = normalization.WEIGHT_AT_BEST_PLACE.item()
         of_noise = weight * normalization.SENSITIVITY.values[0, 0] ** 2
         assert (abs(of_noise - 1.0) < 2e-3) == natural
-    nodes = np.meshgrid(normalization.l_raster, normalization.m_raster)
+    nodes = np.meshgrid(normalization.l_raster, normalization.m_raster, indexing="ij")
     at_nodes = taylor_term_noise(normalization, *map(np.ravel, nodes))
     np.testing.assert_allclose(
-        normalization.SMALLEST_TERM_NOISE, at_nodes.min(axis=1), rtol=1e-4
+        normalization.SMALLEST_TERM_NOISE,
+        at_nodes[:, normalization.PRIMARY_BEAM.values.ravel() >= 0.5].min(axis=1),
+        rtol=1e-4,
     )
     sensitivity = normalization.SENSITIVITY.values
     x = normalization.TAYLOR_VARIABLE.values
@@ -408,6 +414,72 @@ def test_largest_noise_of_the_orthonormal_terms():
         normalization.LARGEST_ORTHONORMAL_NOISE, largest * image_noise, rtol=1e-5
     )
     assert largest[0] == pytest.approx(1.0, abs=1e-6) and largest[1:].min() > 1.05
+
+
+@pytest.mark.parametrize("n_used", [6, 4])
+def test_terms_and_noise_at_a_restoring_beam(n_used):
+    """The convolution of a residual changes the peak of a source and the variance of the noise
+    by other factors in each channel: polynomials for six channels, any numbers for four."""
+    sums = _sums()
+    for variable in sums.data_vars.values():
+        variable[{"frequency": slice(n_used, None)}] = 0.0
+    normalization = _normalization(sums, REFERENCE_FREQUENCY, 3)
+    x = normalization.TAYLOR_VARIABLE.values
+    peak = 1.2 - 0.9 * x + 0.8 * x**2 - 0.5 * x**4
+    variance = 1.1 - 0.7 * x + 0.3 * x**3
+    if n_used < 6:
+        peak, variance = np.random.default_rng(8).uniform(0.5, 1.5, (2, len(x)))
+    powers = x ** np.arange(5)[:, None]
+    of_channel = sums.SUM_OF_WEIGHTS.values[0, :, 0]
+    of_channel = powers * of_channel / of_channel.sum()
+    restored = normalization_at_restoring_beam(
+        normalization, [of_channel @ peak, of_channel @ variance]
+    )
+
+    # A source at each node, and with natural weights the noise of the weights.
+    axes = sums.l_raster.values, sums.m_raster.values
+    nodes = [axis.ravel() for axis in np.meshgrid(*axes, indexing="ij")]
+    weight = values_at_points(normalization.TAYLOR_FIT_WEIGHT, *nodes)
+    sky = np.random.default_rng(9).normal(size=(3, 4))
+    powers = powers[:3]
+    curvature, moments, of_noise = (
+        np.einsum("tj,jn,js->nts", powers, weight, of_channels)
+        for of_channels in (
+            peak[:, None] * powers.T,
+            peak[:, None] * (powers.T @ sky),
+            variance[:, None] * powers.T,
+        )
+    )
+    factor, _ = taylor_factor(normalization, *nodes)
+    shape = 3, 4, *map(len, axes)
+    for from_moments, terms in (
+        (True, moments),
+        (False, np.linalg.solve(factor, moments)),
+    ):
+        residual = np.moveaxis(terms, 0, -1).reshape(shape)
+        found = principal_taylor_residual(
+            residual, *axes, restored, from_moments=from_moments
+        )
+        expected = np.broadcast_to(sky[..., None, None], shape)
+        np.testing.assert_allclose(found, expected, atol=1e-10)
+
+    inverse = np.linalg.inv(curvature)
+    covariance = inverse @ of_noise @ inverse
+    covariance *= normalization.SENSITIVITY.values[0, 0] ** 2
+    np.testing.assert_allclose(
+        taylor_term_noise(restored, *nodes).T,
+        np.sqrt(np.einsum("ntt->nt", covariance)),
+        rtol=1e-6,
+    )
+    found = orthonormal_covariance_at(
+        restored,
+        lambda name: values_at_points(restored[name], *nodes),
+        np.moveaxis(factor, 0, -1),
+    )
+    expected = np.swapaxes(factor, 1, 2) @ covariance @ factor
+    np.testing.assert_allclose(
+        np.moveaxis(found, -1, 0), expected, atol=1e-6 * expected.max()
+    )
 
 
 @pytest.mark.parametrize("applies_beam", [False, True])
@@ -500,6 +572,14 @@ def test_a_term_is_left_out_where_its_beam_is_rounding_noise():
         np.testing.assert_array_equal(
             noise[:n, there], taylor_term_noise(fewer, *place)
         )
+    # A larger beam that changes all channels alike leaves the same terms.
+    of_orders = three.CHANNEL_WEIGHT.values @ (
+        three.TAYLOR_VARIABLE.values[:, None] ** np.arange(5)
+    )
+    restored = normalization_at_restoring_beam(three, [0.8 * of_orders, of_orders])
+    np.testing.assert_allclose(
+        taylor_term_noise(restored, l, m), noise / 0.8, rtol=1e-6
+    )
 
 
 @pytest.mark.parametrize("n_terms", [1, 3])
@@ -626,12 +706,24 @@ def test_places_and_channels_without_data():
             assert np.isinf(case.SENSITIVITY).all()
 
 
+def _grow(places, inside):
+    """All pixels of ``inside`` that steps along the axes reach from ``places``."""
+    area = places & inside
+    for _ in range(area.size):
+        wide = np.pad(area, 1)
+        middle = wide[1:-1, 1:-1]
+        along_l = wide[:-2, 1:-1] | wide[2:, 1:-1]
+        along_m = wide[1:-1, :-2] | wide[1:-1, 2:]
+        area = inside & (middle | along_l | along_m)
+    return area
+
+
 @pytest.mark.parametrize("reference_frequency", [2.9e9, 3.6e9])
 def test_number_of_terms_that_are_good_enough(reference_frequency):
     """Against the noise of a fit of a polynomial to the channels at each node, in units of
     the noise of the image, with a primary beam that is cut on one side. At some nodes a
     term is good but not the one below it: with the higher reference frequency this is the
-    first one."""
+    first one. Then an area that touches no place with a small noise has no such term."""
     sums = _sums()
     normalization = _normalization(sums, reference_frequency, 3)
     x = BAND / reference_frequency - 1.0
@@ -656,14 +748,53 @@ def test_number_of_terms_that_are_good_enough(reference_frequency):
     primary_beam = normalization.PRIMARY_BEAM.values[0, 0, ::3, ::3].copy()
     primary_beam[:, 0] = 0.0
     expected = np.zeros((6, 5), int)
-    for node in np.ndindex(6, 5):
-        if primary_beam[node] >= 0.02:
-            while expected[node] < 3 and good[(expected[node], *node)]:
-                expected[node] += 1
+    counts = primary_beam >= 0.02
+    for of_term, noise_of_term in zip(good, noise, strict=True):
+        counts = _grow(noise_of_term <= 1.5 * noise_of_term.min(), counts & of_term)
+        expected += counts
     axes = xr.Dataset(coords={"l": sums.l_raster.values, "m": sums.m_raster.values})
     found = count_taylor_terms(normalization, axes, primary_beam, 0.02, 2)
     assert found.dtype == np.uint8
     np.testing.assert_array_equal(found, expected)
+
+
+@pytest.mark.parametrize("n_poor_channels", [0, 6])
+def test_no_term_counts_in_the_first_sidelobe(n_poor_channels):
+    """Two pointings of dishes of 25 m, 2 to 4 GHz. Where the low channels are in their first
+    null, the high ones see the sky with their first sidelobe, and the noise of all terms
+    falls again: by the noise alone each pointing has a ring of three terms. The areas of
+    both pointings count, although they do not touch. If the lowest channels have few data,
+    the noise is smallest far away from both, and they still count."""
+    frequency = np.linspace(2.06e9, 3.94e9, 16)
+    pointings, arcmin = np.array([0.0, 60.0]), np.pi / 180 / 60
+    l_raster, m_raster = np.arange(-20, 81) * arcmin, np.arange(-1, 2) * arcmin
+    distance = np.hypot(l_raster[:, None] - pointings[:, None, None] * arcmin, m_raster)
+    size = np.pi * 25 * frequency[:, None, None, None] / SPEED_OF_LIGHT * distance
+    beam = np.square(2 * j1(size) / np.where(size > 0, size, np.inf)) + (size == 0)
+    # At this node the beams of the helper are 1.
+    sums = _sums(frequency, planes=(0, 3)).isel(l_raster=[2] * 101, m_raster=[1] * 3)
+    sums = sums.assign_coords(l_raster=l_raster, m_raster=m_raster, raster_step=arcmin)
+    sums.WEIGHT_MATRIX_SUM.values *= beam.sum(axis=1)[:, None, None]
+    for values in sums.data_vars.values():
+        values.values[:, :n_poor_channels] *= 0.01
+    normalization = _normalization(sums, 3e9, 3)
+
+    l = np.arange(-18, 78, 0.1) * arcmin  # noqa: E741
+    noise = taylor_term_noise(normalization, l, 0.0 * l)
+    primary_beam = values_at_points(normalization.PRIMARY_BEAM, l, 0.0 * l)[0, 0]
+    distance = np.abs(l[:, None] / arcmin - pointings).min(axis=1)
+    smallest = noise[:, distance < 8].min(axis=1, keepdims=True)
+    good = (noise <= 4 * smallest) & (primary_beam >= 0.05)
+    by_noise = np.cumprod(good, axis=0).sum(axis=0)
+    axes = xr.Dataset(coords={"l": l, "m": m_raster[1:2]})
+    found = count_taylor_terms(normalization, axes, primary_beam[:, None], 0.05)[:, 0]
+    ring = distance > 14.5
+    assert by_noise[ring].max() == (0 if n_poor_channels else 3)
+    assert found[ring].max() == 0
+    np.testing.assert_array_equal(found[~ring], by_noise[~ring])
+    assert set(found[distance < 10]) == {3}
+    is_far_away = (noise < 0.5 * smallest).any()
+    assert is_far_away == bool(n_poor_channels)
 
 
 @pytest.mark.parametrize(

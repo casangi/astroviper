@@ -163,6 +163,27 @@ _RESTORE_ARRAYS_TARGET_BEAM_DOC = (
 
 _COMMON_BEAM_TARGET_BEAM_DOC = "The target ``[major, minor, pa]`` in radians."
 
+_TAYLOR_SKY_TARGET_BEAM_DOC = (
+    "``None`` (default): the clean beam is the fit to the PSF. ``[major, minor,\n"
+    "pa]`` (FWHM and position angle in radians, as ``BEAM_FIT_PARAMS``;\n"
+    "``major >= minor > 0``, ``|pa| <= pi``): the model is convolved with this\n"
+    "beam, and the residual with the Gaussian that takes the PSF beam to it,\n"
+    "times the ratio of the beam areas. That lowers a source in the high image\n"
+    "channels, whose PSFs are small, more than in the low ones. The Taylor\n"
+    "terms of the residual allow for it, so a point source has its spectral\n"
+    "index there too. Extended emission does not: in the residual it has the\n"
+    "resolution of each channel, also without a ``restoring_beam``, and its\n"
+    "index is too steep. The beam should be small against the primary beam: at\n"
+    "half power the index of a point source in the residual was wrong by 0.01\n"
+    "for a fifteenth of the primary beam, and by 0.1 for a fifth. A beam that\n"
+    "does not contain the PSF beam, or a PSF without a fit, leaves the\n"
+    "residual as it is, with a warning. With\n"
+    "primary-beam correction a ``primary_beam_limit`` below 1e-3 is refused:\n"
+    "the rounding errors of the residual, large where they are divided by a\n"
+    "small primary beam, would spread over the image. The beam is recorded as\n"
+    "``BEAM_FIT_PARAMS_SKY_RESTORED``."
+)
+
 _CONTINUUM_DECONVOLVER_DOC = (
     'Deconvolution algorithm for the model update. ``"hogbom"`` (C++,\n'
     'threaded across planes) requires one Taylor term. Use ``"mtmfs"``\n'
@@ -1217,7 +1238,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
             ":data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)\n"
             'whose methods run the stage: ``"continuum_mvc_wide_field"``.'
         )
-        for function in (*_WIDE_FIELD_CONTINUUM, "model_update_continuum_wide_field")
+        for function in (
+            *_WIDE_FIELD_CONTINUUM,
+            "model_update_continuum_wide_field",
+            "imaging_conclude_continuum_wide_field",
+        )
     },
     **{
         f"{function}.setup_products": _TAYLOR_SETUP_PRODUCTS_DOC
@@ -1225,6 +1250,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
             "ImagerContinuum.residual_update",
             "residual_update_continuum_wide_field",
             "model_update_continuum_wide_field",
+            "imaging_conclude_continuum_wide_field",
         )
     },
     "sky_xds": (
@@ -2146,6 +2172,8 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "restore_taylor_terms.restoring_beam": _RESTORE_ARRAYS_TARGET_BEAM_DOC,
     "correcting_covariance.restoring_beam": _COMMON_BEAM_TARGET_BEAM_DOC,
     "growth_factor.restoring_beam": _COMMON_BEAM_TARGET_BEAM_DOC,
+    "restore_taylor_sky.restoring_beam": _TAYLOR_SKY_TARGET_BEAM_DOC,
+    "imaging_conclude_continuum_wide_field.restoring_beam": _TAYLOR_SKY_TARGET_BEAM_DOC,
     "restore_taylor_terms.restoration_output": (
         'Products to compute: ``"apparent"``, ``"primary_beam_corrected"`` or\n'
         '``"both"``.'
@@ -2208,6 +2236,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "MVC cannot publish channel UV grids. Kept UV grids and normalizations\n"
         "are written and returned in the Stokes basis of the image. Unavailable\n"
         "products are rejected before input reads or graph construction."
+    ),
+    "imaging_conclude_continuum_wide_field.restore": (
+        "``True`` (default): the restored Taylor terms, and with two terms or more the\n"
+        "images of the spectral index. ``False``: only the images of the model and of\n"
+        "the residual."
     ),
     "image_continuum_single_field.restore": (
         "If ``True`` restore every Taylor coefficient after deconvolution and\n"

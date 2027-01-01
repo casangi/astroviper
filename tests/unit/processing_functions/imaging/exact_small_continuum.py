@@ -30,6 +30,9 @@ from astroviper.processing_functions.imaging.imaging_setup.taylor_region_functio
     largest_side_lobe_of_terms,
     make_taylor_region_functions,
 )
+from astroviper.processing_functions.imaging.imaging_setup.taylor_setup_sums import (
+    WEIGHT_SUMS,
+)
 from astroviper.processing_functions.imaging.model_update_continuum_wide_field import (
     model_update_continuum_wide_field,
 )
@@ -207,6 +210,8 @@ def prepare(
     Returns the image with its products that do not change, and what
     :func:`update_residual` takes. With ``psf_region_size`` each region of the image has its
     own point spread functions.
+    With it are the sums ``weight_sums_xds`` for the Taylor
+    terms of a known sky.
     """
     if beam_models is None:
         beam_models = [
@@ -241,6 +246,8 @@ def prepare(
                 region_weights[image_channel, name] = of_data
         sums.append(sums_xds)
     img_xds = add_up(sums, IMAGER.additive_variables(gridder, True, False, {}))
+    # The images of the setup take the place of the sums.
+    weight_sums_xds = img_xds[list(WEIGHT_SUMS)]
     taylor_normalization_xds = make_taylor_normalization(img_xds)
     config = {
         "setup_products": {"taylor_normalization_xds": taylor_normalization_xds},
@@ -259,6 +266,7 @@ def prepare(
             primary_beam_limit,
         )
     return img_xds, {
+        "weight_sums_xds": weight_sums_xds,
         "config": config,
         "channels": channels,
         "tasks": tasks,
@@ -438,6 +446,32 @@ def errors_of_terms(img_xds, prepared, sky_xds, sources):
     truth = restored_terms(without_residual, prepared, sky(img_xds, sources))
     error = np.abs(found - truth)[..., primary_beam > 0.1].max(axis=-1)
     return error / brightest_source(primary_beam, sources)
+
+
+def true_restored_terms(img_xds, sources, with_primary_beam=True):
+    """What the restored Taylor terms ``[taylor_term, polarization, l, m]`` of an image are for
+    the sky of ``sources``, with Q and U relative to north at each pixel.
+
+    ``sources`` are as for :func:`observe`. The clean beam keeps the angle of a source from
+    the axis ``m``, so that from north changes across it: near a pole by a lot.
+    """
+    beam = img_xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values.reshape(-1, 3)[0]
+    primary_beam = img_xds.PRIMARY_BEAM.values[0, 0, 0]
+    terms = np.moveaxis([terms for _, terms in sources], 0, -1)
+    images = np.zeros((*terms.shape[:2], *primary_beam.shape))
+    for (pixel, _), of_source in zip(sources, np.moveaxis(terms, -1, 0), strict=True):
+        factor = primary_beam[pixel] if with_primary_beam else 1.0
+        images += (
+            of_source[..., None, None] * factor * field.clean_beam(img_xds, pixel, beam)
+        )
+    axis_m = field.angle_of_axis_m(
+        tuple(img_xds.coordinate_system_info["reference_direction"]["data"]),
+        primary_beam.shape,
+        abs(img_xds.l.values[1] - img_xds.l.values[0]),
+    )
+    linear = (images[:, 1] + 1j * images[:, 2]) * np.exp(2j * axis_m)
+    images[:, 1], images[:, 2] = linear.real, linear.imag
+    return images
 
 
 def brightest_source(primary_beam, sources):

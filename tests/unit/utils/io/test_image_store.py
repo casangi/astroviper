@@ -62,6 +62,16 @@ class TestImageDataGroupsForKeptVariables:
             }
         }
 
+    def test_the_number_of_taylor_terms_is_a_product_of_the_setup(self):
+        """It stays an integer in a single-precision store."""
+        groups = image_data_groups_for_kept_variables(["n_taylor_terms"])
+        assert groups == {"residual": {"n_taylor_terms": "N_TAYLOR_TERMS"}}
+        for registry in (
+            imaging_data_variables_and_dims_double_precision,
+            imaging_data_variables_and_dims_single_precision,
+        ):
+            assert registry["n_taylor_terms"]["dtype"] == "|u1"
+
     def test_variables_without_membership_are_skipped(self):
         # sky_dirty has no data-group membership; only sky_residual registers.
         groups = image_data_groups_for_kept_variables(["sky_dirty", "sky_residual"])

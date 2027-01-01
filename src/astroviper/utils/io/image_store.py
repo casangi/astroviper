@@ -98,6 +98,12 @@ imaging_data_variables_and_dims_double_precision = {
         "dtype": "<f8",
         "name": "BETA",
     },
+    # How many Taylor terms are good enough at a pixel. XRADIO has no schema for it.
+    "n_taylor_terms": {
+        "dims": continuum_spectral_product_dims,
+        "dtype": "|u1",
+        "name": "N_TAYLOR_TERMS",
+    },
     "sky": {"dims": full_dims_lm, "dtype": "<f8", "name": "SKY"},
     "mask": {
         "dims": full_dims_lm,
@@ -203,6 +209,7 @@ imaging_data_variable_data_group_roles = {
     "point_spread_function": ("residual", "point_spread_function"),
     "primary_beam": ("residual", "primary_beam"),
     "mask": ("residual", "mask"),
+    "n_taylor_terms": ("residual", "n_taylor_terms"),
     "uv_sampling": ("residual", "uv_sampling"),
     "uv_sampling_normalization": ("residual", "uv_sampling_normalization"),
     "visibility": ("residual", "visibility"),
