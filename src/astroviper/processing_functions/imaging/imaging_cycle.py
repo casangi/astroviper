@@ -990,8 +990,7 @@ def imaging_cycle(
         data the beams, too, to image many pointings together.
         A mosaic needs beam models and a gridder that applies a beam
         (:class:`~astroviper.processing_functions.imaging.imager_cube_mosaic.ImagerCubeMosaic`).
-        Each time of the data has its own phase centre there, and the weighting must be
-        natural.
+        Each time of the data has its own phase centre there.
     beam_params : dict or None, optional
         Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
         of the elements of the 4x4 Mueller matrix of a baseline to apply, the others

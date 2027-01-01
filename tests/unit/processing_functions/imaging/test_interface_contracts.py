@@ -730,6 +730,10 @@ SKY_MODEL_PREDICTION = f"{IMAGING}.residual_update.predict_sky_model"
 CHI_SQUARED = f"{IMAGING}.residual_update.chi_squared"
 MOSAIC_CHECKS = f"{IMAGING}.config_check.mosaic"
 TANGENT_PLANE = f"{IMAGING}.imaging_setup.tangent_plane_geometry"
+MOSAIC_WEIGHTS = (
+    "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting."
+    "mosaic_imaging_weights"
+)
 MOSAIC_BEAM = f"{IMAGING}.imaging_setup.mosaic_beam"
 REGION_PSF = f"{IMAGING}.imaging_setup.make_region_point_spread_functions"
 WEIGHT_MATRIX = f"{IMAGING}.normalization.weight_matrix"
@@ -1012,7 +1016,7 @@ def _cube_residual_update_with_beam_models(stages):
 
 def _mosaic_imaging_setup(stages, with_regions=True):
     """With the default size of the regions, or without regions."""
-    setup_df = pd.DataFrame({"T_wide_field_products": [2.0]})
+    setup_df = pd.DataFrame({"T_wide_field_products": [2.0], "T_weights": [3.0]})
     products = {"antenna_responses": _Token("antenna responses")}
     side_lobe = (("time", "frequency", "polarization"), np.full((1, 2, 4), 0.1))
     group = {"max_sidelobe_point_spread_function": "SIDE_LOBE"}
@@ -1040,21 +1044,28 @@ def _mosaic_imaging_setup(stages, with_regions=True):
     else:
         controls = {"max_iter": 5, "psf_region_size": None}
         of_setup = products
+    has_weights = _Token("whether the data have imaging weights")
+    stages.replace(MOSAIC_WEIGHTS, "prepare_mosaic_imaging_weights", has_weights)
     stages.replace(SETUP, "imaging_setup_single_field", (setup_df, of_setup))
 
     def check(result):
         timing_df, setup_products = _tuple(result, 2)
         assert timing_df is setup_df and timing_df.T_wide_field_products[0] >= 2.0
+        assert timing_df.T_weights[0] >= 3.0
         assert ("T_region_psf" in timing_df) == with_regions
         deconvolve_params = {"region_psf_xds": region_psf_xds} if with_regions else {}
         assert setup_products == {"deconvolve_params": deconvolve_params, **products}
-        _, add_group, *of_size, setup = stages.calls[: 5 if with_regions else 3]
+        _, add_group, *of_size, make_weights, setup = stages.calls[
+            : 6 if with_regions else 4
+        ]
+        assert make_weights["ms_data_group_name"] == "tangent_plane"
+        assert setup["has_imaging_weights"] is has_weights
         assert add_group["ms_data_group_out_name"] == "tangent_plane"
         assert setup["processing_set_data_group_name"] == "tangent_plane"
         assert setup["psf_beam_overlap"] is True
         assert setup["margin"] == (0.002 if with_regions else 0.0)
         if with_regions:
-            make_psfs = stages.calls[5]
+            make_psfs = stages.calls[6]
             assert of_size[0]["frequency"] == 1.5e9
             assert of_size[1]["psf_region_size"] == make_psfs["psf_region_size"] == 0.01
             assert make_psfs["ms_data_group_in_name"] == "tangent_plane"
@@ -1631,7 +1642,7 @@ def _replace_method_of_one_field(stages, method, returns):
 
 
 def _continuum_mosaic_imaging_setup(stages):
-    timing_df = pd.DataFrame({"T_wide_field_products": [2.0]})
+    timing_df = pd.DataFrame({"T_wide_field_products": [2.0], "T_weights": [3.0]})
     products = {"gcf_xds": xr.Dataset(coords={"frequency": FREQUENCIES[:1]})}
     reaches_image = {
         "ms_0": xr.DataArray(
@@ -1642,16 +1653,19 @@ def _continuum_mosaic_imaging_setup(stages):
     }
     stages.replace(MOSAIC_CHECKS, "find_times_that_reach_image", reaches_image)
     stages.replace(TANGENT_PLANE, "add_mosaic_data_group", None)
+    stages.replace(MOSAIC_WEIGHTS, "prepare_mosaic_imaging_weights", True)
     _replace_method_of_one_field(stages, "imaging_setup", (timing_df, products))
 
     def check(result):
         returned_df, setup_products = _tuple(result, 2)
         assert returned_df is timing_df and timing_df.T_wide_field_products[0] >= 2.0
+        assert timing_df.T_weights[0] >= 3.0
         assert setup_products is products
         distance = products["gcf_xds"].LARGEST_POINTING_DISTANCE
         assert distance.values.tolist() == [0.01]
-        _, add_group, setup = stages.calls
+        _, add_group, make_weights, setup = stages.calls
         assert add_group["reaches_image"] is reaches_image
+        assert make_weights["ms_data_group_name"] == "tangent_plane"
         assert setup["processing_set_data_group_name"] == "tangent_plane"
         assert setup["input_checked"] is True
 

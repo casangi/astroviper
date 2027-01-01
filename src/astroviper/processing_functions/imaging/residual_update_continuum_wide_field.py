@@ -132,7 +132,7 @@ def continuum_wide_field_setup(
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
         whose methods run the stage: ``"continuum_mvc_wide_field"`` (default), or
         ``"continuum_mvc_mosaic"`` for several pointings in one image, which needs a
-        gridder that applies a beam and natural weights.
+        gridder that applies a beam.
     taylor_setup_sums_xds : xarray.Dataset, optional
         For an imager with beam models: the sums of the setup over other image channels
         of the same task, as the setup returns them
@@ -538,7 +538,7 @@ def residual_update_continuum_wide_field(
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
         whose methods run the stage: ``"continuum_mvc_wide_field"`` (default), or
         ``"continuum_mvc_mosaic"`` for several pointings in one image, which needs a
-        gridder that applies a beam and natural weights.
+        gridder that applies a beam.
     processing_set_data_group_name : str, optional
         Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
     single_precision_image : bool, optional

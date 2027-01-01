@@ -74,6 +74,9 @@ class ImagerContinuumMvcMosaic(ImagerContinuumMvcWideField):
         from astroviper.processing_functions.imaging.config_check.mosaic import (
             find_times_that_reach_image,
         )
+        from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.mosaic_imaging_weights import (
+            prepare_mosaic_imaging_weights,
+        )
         from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
             add_mosaic_data_group,
         )
@@ -86,6 +89,21 @@ class ImagerContinuumMvcMosaic(ImagerContinuumMvcWideField):
             ps_xdt, img_xds, reaches_image, processing_set_data_group_name
         )
         T_tangent_plane = time.time() - start
+        start = time.time()
+        prepare_mosaic_imaging_weights(
+            ps_xdt,
+            img_xds,
+            image_params,
+            imaging_weights_params,
+            beam_models,
+            beam_params,
+            gridder,
+            gridding_kernel_params,
+            MOSAIC_DATA_GROUP,
+            processing_function_threads,
+            kernels=kernels,
+        )
+        T_weights = time.time() - start
         timing_df, setup_products = ImagerContinuumMvcWideField.imaging_setup(
             ps_xdt,
             img_xds,
@@ -109,6 +127,7 @@ class ImagerContinuumMvcMosaic(ImagerContinuumMvcWideField):
             restoring_beam=restoring_beam,
         )
         timing_df["T_wide_field_products"] += T_tangent_plane
+        timing_df["T_weights"] += T_weights
         # A residual update can have a part of the data, and the same integrations of them.
         beam_radius = next(iter(reaches_image.values())).beam_radius.values
         setup_products["gcf_xds"]["LARGEST_POINTING_DISTANCE"] = (

@@ -176,8 +176,22 @@ def image_continuum_mosaic(
         the band, or a cube with wide channels, and use rotation measure synthesis. More
         terms need more signal: the third term has about 30 times the noise of the image.
     imaging_weights_params : dict
-        ``weighting`` must be ``"natural"``. The other weightings are not
-        implemented for a mosaic.
+        Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
+        ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
+        explicit finite real ``robust`` in ``[-2, 2]``. All but natural weights need
+        the density of the weights in the uv plane, which each channel of the image has
+        for itself. ``per_field_weighting`` tells how the pointings share it:
+
+        - ``False`` (default): one density for all pointings. Take it for a survey with
+          a short look at each of many pointings.
+        - ``True``: one for each phase centre, in all Measurement Sets together. Take it
+          for some pointings with a long track each, or with different uv coverages.
+
+        The cells of the density are the inverse of the field of one pointing, the part
+        of the sky where its power beam is above 0.2, or of the image if this is
+        smaller. So a ``robust`` means the same for a mosaic of any size as for an image
+        of one pointing out to this limit. ``weighting_scope`` must be ``"local"``, the
+        default.
     cycle_control_params : dict
         CLEAN cycle controls. An **imaging cycle** (below simply a cycle)
         is one **residual update** (degrid the model, form residual
@@ -1266,7 +1280,7 @@ def image_continuum_mosaic(
         memory of a worker, and for parameters that a mosaic cannot have. Nothing is written
         then.
     NotImplementedError
-        For another weighting than natural.
+        For uniform or Briggs weights with ``weighting_scope="global"``.
 
     Notes
     -----

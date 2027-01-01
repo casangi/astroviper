@@ -679,6 +679,7 @@ def imaging_setup_single_field(
     beam_params=None,
     psf_beam_overlap: bool = False,
     margin: float = 0.0,
+    has_imaging_weights: bool = False,
 ):
     """Perform the once-per-chunk imaging setup before the imaging cycle loop.
 
@@ -1024,8 +1025,7 @@ def imaging_setup_single_field(
         data the beams, too, to image many pointings together.
         A mosaic needs beam models and a gridder that applies a beam
         (:class:`~astroviper.processing_functions.imaging.imager_cube_mosaic.ImagerCubeMosaic`).
-        Each time of the data has its own phase centre there, and the weighting must be
-        natural.
+        Each time of the data has its own phase centre there.
     beam_params : dict or None, optional
         Evaluation of ``beam_models``: ``mueller_selection``, the row-major indices
         of the elements of the 4x4 Mueller matrix of a baseline to apply, the others
@@ -1048,6 +1048,11 @@ def imaging_setup_single_field(
         With ``beam_models``: how far beyond the image the products get a normalization,
         as for
         :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_wide_field_products`.
+    has_imaging_weights : bool, optional
+        Whether the data group has its ``weight_imaging`` already, as that of a mosaic with
+        uniform or Briggs weights
+        (:func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.mosaic_imaging_weights.calculate_mosaic_imaging_weights`).
+        ``False`` (default): they are calculated here.
 
     Returns
     -------
@@ -1127,18 +1132,19 @@ def imaging_setup_single_field(
     # Imaging weights are computed once, on the unmasked data (the auto-
     # correlations are only dropped while gridding the UV-sampling grid below).
     T_start_weight = time.time()
-    calculate_imaging_weights(
-        ps_xdt,
-        img_xds,
-        imaging_weights_params=imaging_weights_params,
-        return_weight_density_grid=False,
-        ms_data_group_in_name=ps_data_group_name,
-        ms_data_group_out_name=ps_data_group_name,
-        ms_data_group_out_modified={"weight_imaging": "WEIGHT_IMAGING"},
-        processing_function_threads=processing_function_threads,
-        input_checked=True,
-        kernels=kernels,
-    )
+    if not has_imaging_weights:
+        calculate_imaging_weights(
+            ps_xdt,
+            img_xds,
+            imaging_weights_params=imaging_weights_params,
+            return_weight_density_grid=False,
+            ms_data_group_in_name=ps_data_group_name,
+            ms_data_group_out_name=ps_data_group_name,
+            ms_data_group_out_modified={"weight_imaging": "WEIGHT_IMAGING"},
+            processing_function_threads=processing_function_threads,
+            input_checked=True,
+            kernels=kernels,
+        )
     T_weights = time.time() - T_start_weight
 
     # Point spread function: grid the UV-sampling function and inverse-transform

@@ -71,7 +71,8 @@ def check_residual_update(config, *, mode, require_complete=False):
     ValueError
         If frequencies, continuum mode, or weighting scope are invalid.
     NotImplementedError
-        If no imager has the mode, or if a mosaic has another weighting than natural.
+        If no imager has the mode, or if the weights of a mosaic need one density for all
+        channels.
     """
     # ========================================================================
     # 1. Supported execution choices
@@ -472,6 +473,7 @@ def check_residual_update(config, *, mode, require_complete=False):
         "robust",
         "briggs_abs_noise",
         "casa_weighting_implementation",
+        "per_field_weighting",
     }
     if unknown_weight_parameters:
         raise ValueError(
@@ -480,6 +482,17 @@ def check_residual_update(config, *, mode, require_complete=False):
     weighting = weights.get("weighting", "natural")
     if weighting not in ("natural", "uniform", "briggs", "briggs_abs"):
         raise ValueError("weighting must be natural, uniform, briggs, or briggs_abs.")
+    per_field_weighting = weights.get("per_field_weighting", False)
+    if "per_field_weighting" in weights and mode.field_layout != "mosaic":
+        raise ValueError(
+            "imaging_weights_params['per_field_weighting'] is only for a mosaic: an image "
+            "of one pointing has one field."
+        )
+    if not isinstance(per_field_weighting, bool):
+        raise TypeError(
+            "imaging_weights_params['per_field_weighting'] must be True or False, got "
+            f"{per_field_weighting!r}."
+        )
 
     # --- Weight-density scope ---
     # Validate the supplied value even when natural weighting does not use it.

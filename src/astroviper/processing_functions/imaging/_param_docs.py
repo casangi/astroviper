@@ -761,8 +761,7 @@ _IMAGER_OF_BOTH_BEAM_MODELS_DOC = (
     _IMAGER_BEAM_MODELS_DOC
     + "\nA mosaic needs beam models and a gridder that applies a beam\n"
     "(:class:`~astroviper.processing_functions.imaging.imager_cube_mosaic.ImagerCubeMosaic`).\n"
-    "Each time of the data has its own phase centre there, and the weighting must be\n"
-    "natural."
+    "Each time of the data has its own phase centre there."
 )
 _MOSAIC_BEAM_MODELS_DOC = (
     "Beams of the antennas, as ``simulate_processing_set`` takes them\n"
@@ -1445,8 +1444,22 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     ),
     **{
         f"{application}.imaging_weights_params": (
-            '``weighting`` must be ``"natural"``. The other weightings are not\n'
-            "implemented for a mosaic."
+            'Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,\n'
+            '``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an\n'
+            "explicit finite real ``robust`` in ``[-2, 2]``. All but natural weights need\n"
+            "the density of the weights in the uv plane, which each channel of the image has\n"
+            "for itself. ``per_field_weighting`` tells how the pointings share it:\n"
+            "\n"
+            "- ``False`` (default): one density for all pointings. Take it for a survey with\n"
+            "  a short look at each of many pointings.\n"
+            "- ``True``: one for each phase centre, in all Measurement Sets together. Take it\n"
+            "  for some pointings with a long track each, or with different uv coverages.\n"
+            "\n"
+            "The cells of the density are the inverse of the field of one pointing, the part\n"
+            "of the sky where its power beam is above 0.2, or of the image if this is\n"
+            "smaller. So a ``robust`` means the same for a mosaic of any size as for an image\n"
+            'of one pointing out to this limit. ``weighting_scope`` must be ``"local"``, the\n'
+            "default."
         )
         for application in ("image_cube_mosaic", "image_continuum_mosaic")
     },
@@ -1464,7 +1477,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
             ":data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)\n"
             'whose methods run the stage: ``"continuum_mvc_wide_field"`` (default), or\n'
             '``"continuum_mvc_mosaic"`` for several pointings in one image, which needs a\n'
-            "gridder that applies a beam and natural weights."
+            "gridder that applies a beam."
         )
         for function in (
             *_WIDE_FIELD_CONTINUUM,

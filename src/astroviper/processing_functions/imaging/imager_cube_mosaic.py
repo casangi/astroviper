@@ -92,6 +92,9 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
         from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
             imaging_setup_single_field,
         )
+        from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.mosaic_imaging_weights import (
+            prepare_mosaic_imaging_weights,
+        )
         from astroviper.processing_functions.imaging.imaging_setup.make_region_point_spread_functions import (
             make_region_point_spread_functions,
             region_margin,
@@ -127,6 +130,21 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
             processing_function_threads,
         )
         margin = 0.0 if region_size is None else region_margin(img_xds, region_size)
+        start = time.time()
+        has_imaging_weights = prepare_mosaic_imaging_weights(
+            ps_xdt,
+            img_xds,
+            image_params,
+            imaging_weights_params,
+            beam_models,
+            beam_params,
+            gridder,
+            gridding_kernel_params,
+            MOSAIC_DATA_GROUP,
+            processing_function_threads,
+            kernels=kernels,
+        )
+        T_weights = time.time() - start
 
         timing_df, wide_field_products = imaging_setup_single_field(
             ps_xdt,
@@ -149,8 +167,10 @@ class ImagerCubeMosaic(ImagerCubeSingleField):
             beam_params=beam_params,
             psf_beam_overlap=has_several_phase_centers(ps_xdt),
             margin=margin,
+            has_imaging_weights=has_imaging_weights,
         )
         timing_df["T_wide_field_products"] += T_tangent_plane
+        timing_df["T_weights"] += T_weights
 
         deconvolve_params = {}
         if region_size is not None:

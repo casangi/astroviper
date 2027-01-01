@@ -72,7 +72,7 @@ def image_cube_mosaic(
     region. The restoring beam is that of one PSF, of the middle of an even mosaic.
 
     A mosaic does not have some options of one field, and they are refused:
-    ``primary_beam_params``, other weightings than natural, and
+    ``primary_beam_params``, ``weighting_scope="global"`` and
     ``exact_psf_subtraction``. ``clean_box`` and ``record_iteration_history`` need one PSF
     for the whole image, ``psf_region_size=None``.
 
@@ -113,8 +113,22 @@ def image_cube_mosaic(
         gridder chooses the size of its own grid from the beams. ``cell_size`` is in radians.
         A restored image and an automatic mask need square pixels.
     imaging_weights_params : dict
-        ``weighting`` must be ``"natural"``. The other weightings are not
-        implemented for a mosaic.
+        Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
+        ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
+        explicit finite real ``robust`` in ``[-2, 2]``. All but natural weights need
+        the density of the weights in the uv plane, which each channel of the image has
+        for itself. ``per_field_weighting`` tells how the pointings share it:
+
+        - ``False`` (default): one density for all pointings. Take it for a survey with
+          a short look at each of many pointings.
+        - ``True``: one for each phase centre, in all Measurement Sets together. Take it
+          for some pointings with a long track each, or with different uv coverages.
+
+        The cells of the density are the inverse of the field of one pointing, the part
+        of the sky where its power beam is above 0.2, or of the image if this is
+        smaller. So a ``robust`` means the same for a mosaic of any size as for an image
+        of one pointing out to this limit. ``weighting_scope`` must be ``"local"``, the
+        default.
     cycle_control_params : dict
         CLEAN cycle controls. An **imaging cycle** (below simply a cycle)
         is one **residual update** (degrid the model, form residual

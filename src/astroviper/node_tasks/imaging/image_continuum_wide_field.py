@@ -176,7 +176,7 @@ def continuum_wide_field_setup_node(
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
         whose methods run the stage: ``"continuum_mvc_wide_field"`` (default), or
         ``"continuum_mvc_mosaic"`` for several pointings in one image, which needs a
-        gridder that applies a beam and natural weights.
+        gridder that applies a beam.
     processing_set_data_group_name : str, optional
         Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
     instrument_polarization_basis : str, optional
@@ -456,7 +456,7 @@ def continuum_wide_field_setup_node(
             observations,
         )
         if is_global:
-            _load_weights(config, ps_xdt, timing)
+            _load_weights(config, ps_xdt, timing, processing_set_data_group_name)
         timing_df, setup_products = continuum_wide_field_setup(
             ps_xdt,
             img_xds,
@@ -621,7 +621,7 @@ def residual_update_continuum_wide_field_node(
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
         whose methods run the stage: ``"continuum_mvc_wide_field"`` (default), or
         ``"continuum_mvc_mosaic"`` for several pointings in one image, which needs a
-        gridder that applies a beam and natural weights.
+        gridder that applies a beam.
     processing_set_data_group_name : str, optional
         Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
     instrument_polarization_basis : str, optional
@@ -1141,7 +1141,7 @@ def residual_update_continuum_wide_field_node(
                     group_name,
                 )
             if caches_imaging_weights:
-                _load_weights(config, ps_xdt, timing)
+                _load_weights(config, ps_xdt, timing, group_name)
             else:
                 calculate_imaging_weights(
                     ps_xdt,
@@ -1400,12 +1400,10 @@ def _attach_observation(ms_xdt, observation):
         ms_xdt[name] = xr.DataTree(sub_xds)
 
 
-def _load_weights(config, ps_xdt, timing):
-    """Give the data the imaging weights of the cache."""
+def _load_weights(config, ps_xdt, timing, group_name):
+    """Give a data group the imaging weights of the cache."""
     start = time.time()
-    _load_continuum_weights_in_place(
-        ps_xdt, config["image_store"], config["processing_set_data_group_name"]
-    )
+    _load_continuum_weights_in_place(ps_xdt, config["image_store"], group_name)
     _add_seconds(timing, "T_load", start)
 
 

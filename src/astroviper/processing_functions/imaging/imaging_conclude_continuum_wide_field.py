@@ -87,7 +87,7 @@ def imaging_conclude_continuum_wide_field(
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
         whose methods run the stage: ``"continuum_mvc_wide_field"`` (default), or
         ``"continuum_mvc_mosaic"`` for several pointings in one image, which needs a
-        gridder that applies a beam and natural weights.
+        gridder that applies a beam.
     primary_beam_limit : float, optional
         ``SKY_RESTORED_FLAT_SKY`` is NaN where the primary beam is smaller.
     restoration_output : {"apparent", "primary_beam_corrected", "both"}, optional

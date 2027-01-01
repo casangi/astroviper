@@ -79,7 +79,11 @@ def gridders_with_a_beam(monkeypatch):
         ({"field_name": "field_3"}, ValueError, "field_name must be None for a mosaic, got 'field_3'"),
         ({"primary_beam_params": {"telescope": "vla"}}, ValueError, "must be None with"),
         *(
-            ({"imaging_weights_params": {"weighting": name, "robust": 0.5}}, NotImplementedError, name)
+            (
+                {"imaging_weights_params": {"weighting": name, "robust": 0.5, "weighting_scope": "global"}},
+                NotImplementedError,
+                "'global' is not implemented for a mosaic",
+            )
             for name in ("uniform", "briggs", "briggs_abs")
         ),
         ({"cycle_control_params": {"exact_psf_subtraction": True}}, ValueError, "exact_psf_subtraction"),

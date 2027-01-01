@@ -630,7 +630,7 @@ def model_update_continuum_wide_field(
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
         whose methods run the stage: ``"continuum_mvc_wide_field"`` (default), or
         ``"continuum_mvc_mosaic"`` for several pointings in one image, which needs a
-        gridder that applies a beam and natural weights.
+        gridder that applies a beam.
     image_data_group_in_name : str, optional
         Key in the image's ``data_groups`` whose ``"sky"`` (and, optionally,
         ``"mask"``) roles name the input data variables.  Datasets without

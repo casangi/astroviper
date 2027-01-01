@@ -14,6 +14,8 @@ from xradio.image import open_image
 from xradio.measurement_set import open_processing_set
 
 from astroviper.distributed_applications.imaging import image_continuum_mosaic
+from astroviper.node_tasks.imaging import image_continuum_wide_field
+from astroviper.node_tasks.imaging.image_continuum_wide_field import data_blocks
 from astroviper.processing_functions.coordinates.observation_geometry import (
     add_observation_geometry,
 )
@@ -320,9 +322,14 @@ def test_what_a_mosaic_refuses(five_sources, tmp_path):
         ({"gridder": "w_projection"}, ParameterError, None),
         ({"beam_models": None}, ParameterError, None),
         (
-            {"imaging_weights_params": {"weighting": "briggs", "robust": 0.5}},
+            {
+                "imaging_weights_params": {
+                    "weighting": "uniform",
+                    "weighting_scope": "global",
+                }
+            },
             NotImplementedError,
-            "natural",
+            "global",
         ),
         ({"image_params": of_image}, ValueError, "reach"),
         (
@@ -334,3 +341,48 @@ def test_what_a_mosaic_refuses(five_sources, tmp_path):
         with pytest.raises(error, match=message):
             image(five_sources, image_store, 1, **changes)
         assert not os.path.exists(image_store), changes
+
+
+BRIGGS = {"weighting": "briggs", "robust": 0.0}
+
+
+def test_briggs_weights_with_a_density_for_each_phase_center(five_sources, tmp_path):
+    """The residual goes to zero only if the residual updates have the weights of the PSFs."""
+    img_xds, _ = image(
+        five_sources,
+        tmp_path / "mosaic.img.zarr",
+        12,
+        imaging_weights_params={**BRIGGS, "per_field_weighting": True},
+    )
+    primary_beam = img_xds.PRIMARY_BEAM.values[0, 0, 0]
+    brightest = continuum.brightest_source(primary_beam, SOURCES)
+    residual = img_xds.SKY_RESIDUAL.values[0][..., primary_beam > 0.1]
+    assert np.abs(residual).max() < 1e-6 * brightest
+
+
+def test_briggs_weights_come_from_all_data_of_a_channel(
+    five_sources, tmp_path, monkeypatch
+):
+    """Also if a residual update takes the data in parts, here those of the two channels of
+    the data in a channel of the image. The density of a part would give other weights."""
+    image_params = {
+        **five_sources["image_params"],
+        "frequency_coords": BAND.reshape(-1, 2).mean(axis=1),
+    }
+    found = []
+    for n_blocks in (1, 2):
+        monkeypatch.setattr(
+            image_continuum_wide_field,
+            "data_blocks",
+            lambda data_selection, _, n=n_blocks: data_blocks(data_selection, n),
+        )
+        img_xds, _ = image(
+            five_sources,
+            tmp_path / f"blocks_{n_blocks}.img.zarr",
+            0,
+            image_params=image_params,
+            imaging_weights_params=BRIGGS,
+        )
+        found.append(img_xds.SKY_RESIDUAL.values)
+    assert np.abs(found[0]).max() > 0.1
+    np.testing.assert_allclose(found[1], found[0], rtol=0.0, atol=1e-6)

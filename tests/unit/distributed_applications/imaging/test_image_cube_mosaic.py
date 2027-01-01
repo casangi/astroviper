@@ -734,7 +734,8 @@ GHZ = {"frequency_coords": [3.0, 3.1]}
     [
         ({"beam_models": None}, ParameterError, "beam_models"),
         ({"gridder": "w_projection"}, ParameterError, "gridder"),
-        ({"imaging_weights_params": {"weighting": "briggs", "robust": 0.5}}, NotImplementedError, "natural"),
+        ({"imaging_weights_params": {"weighting": "uniform", "weighting_scope": "global"}}, NotImplementedError, "global"),
+        ({"imaging_weights_params": {"weighting": "uniform", "per_field_weighting": 1}}, TypeError, "per_field_weighting"),
         ({"find_continuum_first_round": True}, NotImplementedError, "find_continuum_first_round"),
         ({"primary_beam_params": {}}, ValueError, "primary_beam_params"),
         ({"image_params": FAR}, ValueError, "No beam reaches the image.*phase_direction"),

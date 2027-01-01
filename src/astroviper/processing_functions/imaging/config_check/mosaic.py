@@ -10,7 +10,10 @@ from astroviper.processing_functions.coordinates.coordinate_transforms import (
 from astroviper.processing_functions.coordinates.observation_geometry import (
     baseline_antennas,
 )
-from astroviper.processing_functions.imaging.config_check.common import require_mapping
+from astroviper.processing_functions.imaging.config_check.common import (
+    imaging_weighting_scope,
+    require_mapping,
+)
 from astroviper.processing_functions.imaging.config_check.gridding import check_gridder
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     get_frequency_map,
@@ -35,7 +38,7 @@ def check_mosaic_params(config):
         Without ``beam_models``, for a gridder that does not apply a beam, and with a
         ``field_name``.
     NotImplementedError
-        For another weighting than natural.
+        For ``weighting_scope="global"`` with uniform or Briggs weights.
     """
     if "beam_models" in config and config["beam_models"] is None:
         raise ValueError(
@@ -62,11 +65,11 @@ def check_mosaic_params(config):
     weights = require_mapping(
         "imaging_weights_params", config.get("imaging_weights_params", {})
     )
-    weighting = weights.get("weighting", "natural")
-    if weighting in ("uniform", "briggs", "briggs_abs"):
+    if imaging_weighting_scope(weights) == "global":
         raise NotImplementedError(
-            f"imaging_weights_params['weighting'] = {weighting!r} is not implemented for "
-            "a mosaic: use 'natural'."
+            "imaging_weights_params['weighting_scope'] = 'global' is not implemented for a "
+            "mosaic: with 'local' each channel of the image has a density of its weights, "
+            "of all its data."
         )
 
 
