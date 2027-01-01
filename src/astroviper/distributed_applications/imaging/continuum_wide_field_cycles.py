@@ -78,13 +78,13 @@ _NODE_PARAMS = (
     "single_precision_image",
     "sky_components",
     "task_time_kill_switch_seconds",
+    "visibility_prediction_params",
 )
 # What the map tasks do not read of ``taylor_normalization_xds``. It can have more than 10 MB,
 # and each task gets a copy of the rest.
 _NOT_FOR_REGIONS = ("CHANNEL_BEAM", "FLAT_NOISE_MATRIX", "TAYLOR_NOISE_MOMENTS")
 _NOT_FOR_RESIDUAL_UPDATE = (
     "FLAT_NOISE_MATRIX",
-    "PRIMARY_BEAM",
     "TAYLOR_FIT_WEIGHT",
     "TAYLOR_MOMENTS",
     "TAYLOR_NOISE_MOMENTS",
@@ -249,6 +249,9 @@ def _prepare_run(ps_xdt, config, timing):
     from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
         check_selected_samples,
     )
+    from astroviper.processing_functions.imaging.config_check.wide_field import (
+        prediction_params_of_tasks,
+    )
     from astroviper.processing_functions.imaging.imager_registry import imaging_mode
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         make_frequency_groups,
@@ -299,6 +302,9 @@ def _prepare_run(ps_xdt, config, timing):
         mode=mode,
     )
     img_xds.attrs["measurement_equation"] = measurement_equation
+    config["visibility_prediction_params"] = prediction_params_of_tasks(
+        config["visibility_prediction_params"], measurement_equation
+    )
     timing["T_input_preflight"] += time.time() - start
 
     data_group = get_data_group_of_tasks(mapping, band, group_name)
@@ -467,7 +473,7 @@ def run_wide_field_cycles(
             _NOT_FOR_RESIDUAL_UPDATE
         )
     }
-    number, n_cycles, last_result, fit = 0, 0, None, []
+    number, n_cycles, last_result, fit, of_prediction = 0, 0, None, [], None
     while True:
         sky_xds = None if last_result is None else last_result["sky_xds"]
         if isinstance(sky_xds, xr.Dataset):
@@ -495,6 +501,9 @@ def run_wide_field_cycles(
             stage_kind="imaging_cycle",
         )
         fit.append((n_cycles, last_result["chi_squared"], last_result["n_valid"]))
+        if of_prediction is None and last_result["warning_of_prediction"] is not None:
+            of_prediction = last_result["warning_of_prediction"]
+            logger.warning(of_prediction)
         for cache_name, name in (
             ("residual", str(number - 1)),
             ("clean_mask", str(number - 1)),
@@ -551,7 +560,7 @@ def run_wide_field_cycles(
     return record | {
         "warnings": [
             *final["static_xds"].attrs["taylor_terms"]["warnings"],
-            *([] if of_best_sky is None else [of_best_sky]),
+            *(text for text in (of_best_sky, of_prediction) if text is not None),
         ],
         "static_xds": final["static_xds"],
         "deconvolution": last_result["imaging_dict"],

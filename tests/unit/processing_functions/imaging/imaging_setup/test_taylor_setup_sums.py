@@ -103,21 +103,32 @@ def test_the_primary_beam_is_the_part_of_a_source_in_its_residual():
     assert np.all(img_xds.N_TAYLOR_TERMS.values == (primary_beam >= 0.05))
 
 
-def test_one_image_channel_has_the_primary_beam_of_a_cube(monkeypatch):
+@pytest.mark.parametrize(
+    "gridder, kernel_params",
+    [
+        ("w_projection", None),
+        ("aw_projection", None),
+        ("aw_projection", {"mueller_selection": list(range(16))}),
+    ],
+)
+def test_one_image_channel_has_the_primary_beam_of_a_cube(
+    gridder, kernel_params, monkeypatch
+):
     """The beams end at 5 arcmin. A cube takes the raster that its frequency needs, a
     continuum image the one of its whole band: the first comparison has the same raster, the
     second one shows what the rasters change."""
     ms_xdt = field.observe(n_time=3, sources=field.SOURCES[:1])
     beam_models = [
         field.beam_dataset(model, "circular", 5 * field.ARCMIN)
-        for model in field.BEAM_MODELS
+        for model in continuum.FIXED_BEAM_MODELS
     ]
     img_xds, prepared = continuum.prepare(
         [ms_xdt],
         continuum.image_params(1, [field.FREQUENCY]),
         beam_models=beam_models,
         beam_params={"beyond_valid_radius": "zero"},
-        gridder="w_projection",
+        gridder=gridder,
+        gridding_kernel_params=kernel_params,
     )
     ((ps_xdt, _),) = prepared["channels"]
     primary_beam = img_xds.PRIMARY_BEAM
@@ -136,7 +147,9 @@ def test_one_image_channel_has_the_primary_beam_of_a_cube(monkeypatch):
             beam_models,
             {"beyond_valid_radius": "zero"},
             "base",
-            gridder="w_projection",
+            gridder=gridder,
+            gridding_kernel_params=kernel_params,
+            fft_padding=1.2,
         )
         np.testing.assert_allclose(
             primary_beam.values, cube_xds.PRIMARY_BEAM.values, rtol=0, atol=limit
@@ -290,13 +303,15 @@ def _empty_setup_sums():
         2,
         REFERENCE_FREQUENCY,
         n_power=1,
+        applies_beam=True,
         taylor_variable="log_frequency",
     )
     return sums_xds, weight_sums_xds, img_xds
 
 
 def test_the_sums_tell_the_taylor_terms_of_the_setup():
-    """Another variable or reference frequency would give the residual of another sky."""
+    """Another variable or reference frequency would give the residual of another sky, and a
+    gridder that applies the beams needs another normalization."""
     sums_xds, weight_sums_xds, _ = _empty_setup_sums()
     for name in WEIGHT_SUMS:
         sums_xds[name].values[:] = weight_sums_xds[name].values
@@ -305,6 +320,7 @@ def test_the_sums_tell_the_taylor_terms_of_the_setup():
         REFERENCE_FREQUENCY,
         2,
         n_power=1,
+        applies_beam=True,
         taylor_variable="log_frequency",
     )
     xr.testing.assert_identical(make_taylor_normalization(sums_xds), expected)

@@ -394,11 +394,26 @@ def test_sums_of_the_parts_of_a_band_add_up():
         )
 
 
+def _scaling_model(seed):
+    """An aperture that is the same at all frequencies, and at all elevations."""
+    model = aperture_model(seed)
+    n_frequency = model["frequency"].size
+    changes = {
+        name: np.repeat(model[name][:, :1], n_frequency, axis=1)
+        for name in ("coefficients", "radius", "axis_ratio")
+    }
+    return {**model, **changes}
+
+
 @needs_fast_kernel
-def test_a_round_beam_at_the_mean_frequency_of_an_image_channel():
+@pytest.mark.parametrize("has_jones_matrices", [False, True])
+def test_the_beam_of_a_gridder_at_the_mean_frequency_of_an_image_channel(
+    has_jones_matrices,
+):
     """The sums are those of data with one channel at that frequency, which has the weights
     of both channels. One of them has fewer data. The array scans, so the beam of the
-    gridder counts."""
+    gridder counts. With Jones matrices it is that of the nearest channel of the data, but
+    narrower or wider by the ratio of the frequencies: here the beam of each channel."""
     channels, image_frequency = np.array([1.02e9, 1.1e9]), [1.06e9]
     observation = _observation(
         "linear", CENTER[1], [0, 1], 2e-3, frequency=channels, scan_step=3e-3
@@ -412,7 +427,11 @@ def test_a_round_beam_at_the_mean_frequency_of_an_image_channel():
         [0],
         image_frequency,
     )
-    datasets = [as_dataset(model, CORRELATIONS["linear"]) for model in MODELS]
+    models, of_gridder = MODELS, {"round_beam": round_beam}
+    if has_jones_matrices:
+        models = [_scaling_model(1), _scaling_model(2)]
+        of_gridder = {"gridding_mueller_selection": range(16)}
+    datasets = [as_dataset(model, CORRELATIONS["linear"]) for model in models]
 
     def sums(ms_xdt, **options):
         packed = pack_beam_models(datasets, ms_xdt.frequency.values)
@@ -422,7 +441,7 @@ def test_a_round_beam_at_the_mean_frequency_of_an_image_channel():
             img_xds,
             responses,
             "base",
-            round_beam=round_beam,
+            **of_gridder,
             raster_frequency=image_frequency[0],
             **options,
         )
@@ -980,13 +999,6 @@ def test_integrations_that_see_the_same_beam_are_one(
             lambda a: a.update(beam_frequency="mean"),
             ValueError,
             r"one of \('data', 'image'\), got 'mean'",
-        ),
-        (
-            lambda a: a.update(
-                beam_frequency="image", gridding_mueller_selection=range(16)
-            ),
-            ValueError,
-            "'image' is not possible with gridding_mueller_selection",
         ),
     ],
 )

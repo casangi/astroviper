@@ -89,6 +89,7 @@ CHAIN = {
         "continuum_stage_bytes",
     ): _dict("config"),
     (f"{DA}/imaging/continuum_task_memory.py", "_gridding_bytes"): _dict("config"),
+    (f"{DA}/imaging/continuum_task_memory.py", "_degridding_bytes"): _dict("config"),
     (f"{DA}/imaging/continuum_task_memory.py", "_model_update_bytes"): _dict("config"),
     (
         f"{DA}/imaging/image_continuum_single_field.py",
@@ -627,6 +628,19 @@ CHAIN = {
         "make_degridder.direct_sum",
     ): CLOSURE,
     (f"{IM}/residual_update/degrid_sky_model.py", "make_degridder.degrid"): CLOSURE,
+    (f"{IM}/residual_update/degrid_sky_model.py", "degrid_correlations"): KEYWORD,
+    (
+        f"{IM}/residual_update/degrid_taylor_sky.py",
+        "make_taylor_degridder",
+    ): KEYWORD,
+    (
+        f"{IM}/residual_update/degrid_taylor_sky.py",
+        "make_taylor_degridder.direct_sum",
+    ): CLOSURE,
+    (
+        f"{IM}/residual_update/degrid_taylor_sky.py",
+        "make_taylor_degridder.degrid",
+    ): CLOSURE,
     (
         f"{IM}/residual_update/make_visibility_model.py",
         "make_visibility_model_continuum_single_field",

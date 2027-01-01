@@ -2253,7 +2253,7 @@ def image_continuum_single_field(
     continuum_mode: str = "mvc",
     mvc_model_update_approximation: str = "local_beam_moments",
     instrument_polarization_basis: str = "linear",
-    scan_intents: list[str] = ["OBSERVE_TARGET#ON_SOURCE"],  # noqa: B006 - param.json requires list/str (not nullable); never mutated
+    scan_intents: list[str] | None = ["OBSERVE_TARGET#ON_SOURCE"],  # noqa: B006 - None means every intent, so the default stays a list; never mutated
     field_name: str | None = None,
     clean_mask: str | None = None,
     auto_mask_params: dict[str, Any] | None = None,
@@ -2397,10 +2397,10 @@ def image_continuum_single_field(
         is the standard deviation of ``ALPHA`` from the noise of the restored terms, if
         the weights of the data are 1 / variance: ``CHI_SQUARED / (2 N_VALID)`` in the
         ``chi_squared_xds`` of the record is then near 1 at the end.
-    scan_intents : list of str or str, optional
+    scan_intents : list of str, str or None, optional
         Scan intent or intents passed to
         :func:`xradio.measurement_set.open_processing_set` when opening the
-        input Processing Set.
+        input Processing Set. ``None`` images every scan intent.
     field_name : str or None, optional
         Reserved field-selection argument, retained for future support. It does
         not currently filter fields; prepare a single-field input Processing Set.
@@ -3159,6 +3159,16 @@ def image_continuum_single_field(
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
         ``tclean``'s ``restoringbeam='common'``, see
         :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
+        With ``beam_models`` a target that does not contain the PSF beam is refused
+        after the setup, before the first residual update.
+        The convolution of the residual lowers a source in the high image channels,
+        whose PSFs are small, more than in the low ones. The Taylor terms of the
+        residual allow for it, so a point source has its spectral index there too.
+        Extended emission does not: in the residual it has the resolution of each
+        channel, also without a ``restoring_beam``, and its index is too steep. The
+        beam should be small against the primary beam: at half power the index of a
+        point source in the residual was wrong by 0.01 for a fifteenth of the
+        primary beam, and by 0.1 for a fifth.
 
     gridding_kernel_params : dict, optional
         The gridding convolution kernel the gridder and degridder use:
@@ -3531,10 +3541,12 @@ def image_continuum_single_field(
         With beam models every pixel of the sky model is a point source. Its visibilities
         are the exact sum, in each channel of the data with its own beams and with the flux
         that the Taylor terms have there: through the Jones matrices of the two antennas,
-        each with its own pointing and parallactic angle, with the ``w`` term. The gridder
-        makes only the images. So the residual is zero where the sky model is right, also
-        with beams that change with the frequency, are different, turn on the sky or mix
-        the polarizations, and the Taylor terms are those of the sky, without the beams.
+        each with its own pointing and parallactic angle, with the ``w`` term. If there are
+        many pixels, a degridder predicts the faint ones (``visibility_prediction_params``).
+        The gridder makes only the images. So the residual is zero where the sky model is
+        right, also with beams that change with the frequency, are different, turn on the
+        sky or mix the polarizations, and the Taylor terms are those of the sky, without the
+        beams.
         The channels of the data are put together to image channels: at least four for each
         Taylor term, and none wider than 6.5 per cent of its frequency
         (:func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.make_frequency_groups`).
@@ -3556,7 +3568,9 @@ def image_continuum_single_field(
         measure at each pixel; a term above it is NaN in the restored images. Q and U refer
         to north at each pixel. During the imaging cycles they refer to the axis ``m`` of
         the image, which is north at its centre: so do the thresholds, the automatic masks
-        and the record of the cycles in these two planes. The attributes
+        and the record of the cycles in these two planes. An image of I and V alone, or of I
+        and Q, takes the other two as zero: what the beams leak from them stays in it, for
+        sources with 12 % linear polarization 1.6e-3 of the brightest one. The attributes
         ``measurement_equation`` and ``taylor_terms`` of the image tell what the images are,
         how far the beams were used, and what was assumed.
         The visibilities must be corrected for the parallactic angle of each antenna at the
@@ -3565,16 +3579,18 @@ def image_continuum_single_field(
         finite, if its ``uvw`` is not finite, or if it is beyond the uv grid because the
         cells of the image are too large. A gridder without the ``w`` term is refused if
         ``|w| (1 - n)`` is above 0.16 turns at the farthest pixel that the sky model can use.
-        The time of the sum is proportional to the visibilities times the pixels of the sky
-        model that are not zero, about 2e7 of these products in a second for one thread of
-        the reference (``vis`` of ``kernels``): give a ``threshold`` of some times the
-        noise, or a mask.
+        The time of the sum is proportional to the visibilities times the pixels that it
+        takes, about 2e7 of these products in a second for one thread of the reference
+        kernel and 6e8 for one of the fast one (``vis`` of ``kernels``): give a
+        ``threshold`` of some times the noise, or a mask.
         ``mvc_model_update_approximation``, ``weight_memory_mode``,
         ``visibility_memory_mode``, ``wideband_primary_beam_memory_mode``,
         ``cache_directory``, ``clear_cache`` and ``cycle_acceleration`` must have their
         default values, and ``image_params`` no key of a round primary beam: these belong to
         the imagers without beam models. What the nodes keep between two graphs lies in
-        ``image_store`` and is removed at the end, also after an error.
+        ``image_store`` and is removed at the end, also after an error. With the Jones
+        matrices in the gridder (``mueller_selection``) this has their tables, too, for each
+        image channel.
     beam_model_map : dict of int, sequence of int, or None, optional
         Number in ``beam_models`` of the beam model of each antenna:
         ``{antenna name: number}``, or a list in the order of the antennas of the data.
@@ -3598,9 +3614,62 @@ def image_continuum_single_field(
         Where a beam model ends inside the image above about 2 per cent of its power,
         the spectrum of a source is not reliable.
     visibility_prediction_params : dict or None, optional
-        How the visibilities of the sky model are predicted with ``beam_models``:
-        ``{"predict": "dft"}`` or ``None`` (default), the exact sum over all pixels of the
-        sky model that are not zero. A continuum image has no other way.
+        How the visibilities of the sky model are predicted with ``beam_models``;
+        ``None`` without them. ``None`` or a dict with some of these keys:
+
+        - ``predict``: ``"dft"``, the exact sum over all pixels of the sky model that
+          are not zero, or ``"gridded"``, this sum over the ``n_dft_pixels`` pixels
+          with the largest absolute value in any Stokes parameter or channel, and a
+          degridder for the others. The degridder is that of
+          ``gridder="aw_projection"`` with the Jones matrices of the beam models, for
+          every ``gridder``. ``None`` (default): ``"gridded"`` where there can be a
+          table of the beams, else ``"dft"``. There is none for a beam model that
+          depends on the elevation, for a ``mueller_selection`` without all 16
+          elements for linear receptors, or with an element ``(ab, cd)`` but not
+          ``(ba, dc)``, and if the tables at one frequency need more than 2 GiB: for
+          many beam models, or for a beam that ends with an edge, as beam polynomials
+          do, with a small tolerance.
+        - ``n_dft_pixels``: with fewer pixels the degridder is not used. ``None``
+          (default): 1000000, or fewer if these pixels times the visibilities of a
+          channel of the data are more than 3.1e11. For one channel of the VLASS
+          (303000 visibilities, an image of 7200 x 7200 pixels, 4 threads) the sum with
+          its fast kernel takes about as long for 1000000 pixels as the degridder. With
+          the reference kernel this is so for 60000 pixels, and in a smaller image for
+          fewer, too. 0: no sum. The attribute ``measurement_equation`` of the image
+          has the number.
+        - ``convolution_function_tolerance`` (default 1e-4, 3e-5 to 1e-2): the error
+          of the degridder, rms, in units of the visibilities of its pixels. It sets
+          the steps, the support and the radius of the tables of the beams, and their
+          number: with the default nearly each channel of the data has its own.
+
+        One table for one beam model takes 0.44 GiB at a tolerance of 1e-4 and 0.02
+        GiB at 1e-3 for the VLASS. Each prediction makes them again, for one channel
+        of the image after the other, and has at most 2 GiB of them in the memory at a
+        time, unless one alone has more.
+
+        Of the ``data_effects`` the degridder has the aberration only. The pixels that go
+        through it do not get the mean over a channel or its smoothing, nor the mean over an
+        integration. A larger ``n_dft_pixels`` keeps these effects.
+
+        The degridder takes the mean of the pointings and of the parallactic angles of
+        two antennas. If they differ, its error is larger than the tolerance: for the
+        VLASS 7e-4 (2e-3 in RL and LR) with 20 arcsec between the pointings (rms), and
+        more for antennas with different beams. Each prediction measures the error
+        with a part of the data. There is a warning if it is more than 10 times the
+        tolerance in units of the visibilities of all pixels. The record of the
+        deconvolution has the error in units of the visibilities of the faint pixels
+        as ``gridded_prediction_error`` (NaN: not measured), and as
+        ``gridded_model_flux`` the flux that went through the degridder.
+
+        In a continuum image each channel of the data has the flux densities that the
+        Taylor terms give there. The pixels with the exact sum are those with the largest
+        value of the sky model times ``PRIMARY_BEAM`` in the band, and the same ones for all
+        channels. There are tables at some frequencies only, and a channel between two of
+        them takes both, with the weights of a linear interpolation. The tables are as near
+        to each other as the ``convolution_function_tolerance`` needs, for the VLA in the
+        band S about 50 MHz. The two of a channel have at most 2 GiB together. If this is
+        not possible at the frequency of one image channel, all pixels have the exact sum in
+        the whole run, and there is one warning before it.
     pointing : {"pointing_table", "phase_center"}, optional
         Where the antennas point, with ``beam_models``. ``"pointing_table"`` (default):
         each antenna points where the pointing table of the data (``pointing_xds``)

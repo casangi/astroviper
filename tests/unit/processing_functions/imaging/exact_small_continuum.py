@@ -113,6 +113,15 @@ def scaling_beam_model(seed):
 
 
 SCALING_BEAM_MODELS = [scaling_beam_model(1), scaling_beam_model(2)]
+# The same beams at one elevation, for the tables of a gridder or a degridder.
+FIXED_BEAM_MODELS = [
+    model
+    | {
+        name: model[name][:1]
+        for name in ("elevation", "coefficients", "radius", "axis_ratio")
+    }
+    for model in SCALING_BEAM_MODELS
+]
 
 
 def taylor_variable(frequency, name="frequency"):
@@ -166,16 +175,19 @@ def write_wide_field(
     models=SCALING_BEAM_MODELS,
     name="frequency",
     effects=None,
+    stretch=1.0,
 ):
     """Write :data:`WIDE_FIELD` as the VLA sees it, and its beam models.
 
     ``measurement_sets`` has the name, the frequencies in equal steps and the number of
     integrations of each one. Antennas with an odd number on their arm have the second beam
     model and another dish diameter. ``name`` is the variable of the Taylor terms, and
-    ``effects`` are those of :func:`.exact_small_field.write_measurement_set`. Returns the
-    arguments of ``image_continuum_single_field``.
+    ``effects`` and ``stretch`` are those of :func:`.exact_small_field.write_measurement_set`.
+    The pixels are ``stretch`` times as small. Returns the arguments of
+    ``image_continuum_single_field``.
     """
     ps_store = str(folder / "wide_field.ps.zarr")
+    geometry = {**WIDE_FIELD, "cell": WIDE_FIELD["cell"] / stretch}
     names = ["N01", "N02", "N03", "N04", "W01", "W02", "W03", "E02", "E03"]
     beam_model_map = {name: int(name[1:]) % 2 for name in names}
     for ms_name, frequency, n_time in measurement_sets:
@@ -186,11 +198,10 @@ def write_wide_field(
             np.asarray(frequency),
             n_time,
             models=models,
-            sources_at=sources_of_channel(
-                sources, field.VLA_CENTER, name, **WIDE_FIELD
-            ),
+            sources_at=sources_of_channel(sources, field.VLA_CENTER, name, **geometry),
             effects=effects,
-            **WIDE_FIELD,
+            stretch=stretch,
+            **geometry,
         )
     zarr.consolidate_metadata(ps_store)
     frequency = np.unique(np.concatenate([nu for _, nu, _ in measurement_sets]))
@@ -203,7 +214,7 @@ def write_wide_field(
             frequency,
             field.VLA_CENTER,
             taylor_variable=name,
-            **WIDE_FIELD,
+            **geometry,
         ),
         "imaging_weights_params": {"weighting": "natural"},
         "cycle_control_params": CYCLE_CONTROLS,
@@ -308,7 +319,9 @@ def prepare(
                 **options,
             )
             sums_xds = products["taylor_setup_sums_xds"]
-            channels.append((ps_xdt, products["antenna_responses"]))
+            # A gridder with a beam also has tables.
+            names = {"antenna_responses", "gcf_xds"} & set(products)
+            channels.append((ps_xdt, {name: products[name] for name in names}))
             for name, of_data in (products["region_weights"] or {}).items():
                 region_weights[image_channel, name] = of_data
         sums.append(sums_xds)
@@ -394,7 +407,7 @@ def update_residual(prepared, sky_xds=None):
     for task in prepared["tasks"]:
         sums_xds = None
         for image_channel in task:
-            ps_xdt, antenna_responses = prepared["channels"][image_channel]
+            ps_xdt, products = prepared["channels"][image_channel]
             _, img_xds = channels_of(list(ps_xdt.values()), params, image_channel)
             if sums_xds is None:
                 sums_xds = make_taylor_sums(img_xds, normalization, single)
@@ -403,10 +416,7 @@ def update_residual(prepared, sky_xds=None):
                 img_xds,
                 sums_xds,
                 params,
-                {
-                    "antenna_responses": antenna_responses,
-                    "taylor_normalization_xds": normalization,
-                },
+                {**products, "taylor_normalization_xds": normalization},
                 sky_xds,
                 processing_set_data_group_name="base",
                 **prepared["options"],

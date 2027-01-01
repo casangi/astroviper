@@ -106,6 +106,8 @@ MAX_TABLE_SIZE = 2 << 30
 _VALUE_SIZE = 8
 # Rings around the pointing at which the beams of two channels are compared.
 _N_RING = 12
+# Between two tables the interpolation is checked at this number of channels.
+_N_BETWEEN_TABLES = 16
 # Tolerance of the table of a gridder. The weight sums need it, too.
 TABLE_TOLERANCE = 1e-3
 _WAYS_WITHOUT_TABLE = (
@@ -128,6 +130,7 @@ def make_aw_term(
     w_term=True,
     beam_radius=None,
     table_frequency=None,
+    is_interpolated=False,
     processing_function_threads=1,
 ):
     """Make the table of the module docstring for the channels of an image.
@@ -184,6 +187,10 @@ def make_aw_term(
         Frequencies of the tables for an image with one channel, and for all channels of
         ``ps_xdt``: each takes the nearest. ``None`` (default): one frequency for each
         channel of the image, its own.
+    is_interpolated : bool, optional
+        Whether each channel of ``ps_xdt`` takes the two tables of ``table_frequency``
+        between which it is (:func:`tables_beside`), not the nearest one: the ``w`` of the
+        data is in the range of both. ``False`` by default.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels. A distributed application resolves ``0`` (auto) once, before
@@ -293,7 +300,12 @@ def make_aw_term(
         )
     w_layer_width, w_values = np.inf, [np.zeros(1) for _ in beams]
     *w_range, stretch = _w_range(
-        ps_xdt, img_xds, ms_data_group_in_name, frequency, image_channel
+        ps_xdt,
+        img_xds,
+        ms_data_group_in_name,
+        frequency,
+        image_channel,
+        is_interpolated,
     )
     if w_term:
         w_layer_width, w_values = _w_layers(
@@ -374,6 +386,40 @@ def nearest_table(table_frequency, image_channel, frequency, channel_map):
     distance = np.abs(np.subtract.outer(frequency, table_frequency))
     distance[np.not_equal.outer(channel_map, image_channel)] = np.inf
     return np.argmin(distance, axis=1)
+
+
+def tables_beside(table_frequency, frequency):
+    """The two tables between which each channel of the data is, for a linear interpolation.
+
+    Parameters
+    ----------
+    table_frequency : numpy.ndarray, [n_table_frequency], Hz
+        Increasing.
+    frequency : numpy.ndarray, [n_frequency], Hz
+        The channels of the data.
+
+    Returns
+    -------
+    tables : numpy.ndarray, [n_frequency, 2] int
+        Numbers on the axis of ``table_frequency``. Both are the same for a channel at the
+        frequency of a table, and for one below the first or above the last.
+    factors : numpy.ndarray, [n_frequency, 2]
+        How much each of them counts: 1 and 0 where both are the same.
+    distance : numpy.ndarray, [n_frequency], Hz
+        From the nearer one.
+    """
+    last = len(table_frequency) - 1
+    upper = np.searchsorted(table_frequency, frequency).clip(0, last)
+    lower = np.where(table_frequency[upper] <= frequency, upper, upper - 1).clip(0)
+    tables = np.stack([lower, upper], axis=1)
+    distance = np.abs(table_frequency[tables] - np.asarray(frequency)[:, None])
+    factors = np.divide(
+        distance[:, ::-1],
+        distance.sum(axis=1, keepdims=True),
+        out=np.tile([1.0, 0.0], (len(frequency), 1)),
+        where=(lower != upper)[:, None],
+    )
+    return tables, factors, distance.min(axis=1)
 
 
 def split_aw_term_params(gridding_kernel_params, has_w_term):
@@ -557,6 +603,7 @@ def check_beam_products(
     tolerance=TABLE_TOLERANCE,
     beam_radius=None,
     processing_function_threads=1,
+    is_interpolated=False,
 ):
     """Refuse beam models for which :func:`make_aw_term` can have no table with Jones
     matrices. This makes no table, and takes less than 0.1 s for a few beam models.
@@ -590,15 +637,19 @@ def check_beam_products(
         ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
         numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
         thread.
+    is_interpolated : bool, optional
+        As for :func:`make_aw_term`: the tables at two frequencies are in memory together.
 
     Raises
     ------
     ValueError
-        If a beam would reach the horizon, or if the tables would have more than 2 GiB.
+        If a beam would reach the horizon, or if the tables would have more than 2 GiB. Those
+        at two frequencies get half of it each, and need more w layers then. They are refused
+        if there would be more than twice as many.
     """
     if beam_radius is None:
         beam_radius = _product_radius(packed_models.values(), frequency, tolerance)
-    _BeamProducts(
+    products = _BeamProducts(
         packed_models,
         pairs,
         frequency,
@@ -608,6 +659,8 @@ def check_beam_products(
         MAX_TABLE_SIZE,
         processing_function_threads,
     )
+    if is_interpolated:
+        products.require_two_tables()
 
 
 def _own_responses(ps_xdt, antenna_responses):
@@ -895,12 +948,19 @@ def groups_of_tables(
     mueller_selection,
     tolerance,
     processing_function_threads=1,
+    is_interpolated=False,
 ):
     """The frequencies of the tables that predictions need for one channel of the image.
 
     A table is right for a channel of the data if the products of the beams there differ
     from those of the table by less than a third of the tolerance (rms over the beam). The
     tables are at the fewest channels of the data that are enough for all others.
+
+    With ``is_interpolated`` a channel takes the linear interpolation between the two tables
+    beside it. Then there is one at the first channel, one at the last, and between them so
+    many that the products differ by at most the tolerance. The beams of a model that was
+    made for some frequencies change in another way beyond each of them: there the tables are
+    close to each other.
 
     Parameters
     ----------
@@ -909,6 +969,8 @@ def groups_of_tables(
         channel of the image. The antenna responses have the same channels.
     img_xds, antenna_responses, ms_data_group_in_name, mueller_selection, tolerance
         As for :func:`make_aw_term`. Of the image only the pixels are used.
+    is_interpolated : bool, optional
+        As for :func:`make_aw_term`.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels. A distributed application resolves ``0`` (auto) once, before
@@ -929,31 +991,36 @@ def groups_of_tables(
     -------
     list of numpy.ndarray, [n_frequency], Hz
         ``table_frequency`` for one call of :func:`make_aw_term` each. The tables of a call
-        have at most 2 GiB, unless one alone has more.
+        have at most 2 GiB, unless one alone has more. With ``is_interpolated`` two groups
+        that follow each other have one frequency in common, so that one of them has both
+        tables of a channel.
 
     Raises
     ------
     KeyError, ValueError
-        As :func:`make_aw_term`, if there can be no table.
+        As :func:`make_aw_term`, if there can be no table. With ``is_interpolated`` also if
+        the tables at two frequencies cannot be in memory together, as for
+        :func:`check_beam_products`, and a channel is between them.
     """
     responses = _own_responses(ps_xdt, antenna_responses)
     elements = elements_of_table(mueller_selection, responses)
-    frequency = _frequencies_of_tables(
-        ps_xdt, responses, tolerance, processing_function_threads
+    frequency, n_channel = _frequencies_of_tables(
+        ps_xdt, responses, tolerance, processing_function_threads, is_interpolated
     )
-    middle = frequency[[frequency.size // 2]]
+    # Far from each other, the one at the lowest frequency is the largest.
+    measured = frequency[[0 if is_interpolated else frequency.size // 2]]
     image_channel = np.zeros(1, dtype=np.int64)
     beams, _ = _beam_products(
         ps_xdt,
         responses,
         elements,
-        middle,
+        measured,
         image_channel,
         radius_for_predictions(
             ps_xdt,
             img_xds,
             responses,
-            middle,
+            measured,
             tolerance,
             processing_function_threads,
         ),
@@ -961,7 +1028,7 @@ def groups_of_tables(
         processing_function_threads,
     )
     *w_range, stretch = _w_range(
-        ps_xdt, img_xds, ms_data_group_in_name, middle, image_channel
+        ps_xdt, img_xds, ms_data_group_in_name, measured, image_channel
     )
     uv_cell = _uv_cell(ps_xdt, img_xds, beams[0].radius)
     # The support is proportional to the frequency: this is that of the highest one.
@@ -972,11 +1039,22 @@ def groups_of_tables(
     support, size = _support_and_size(beams, w_values)
     n_value = support.size * np.prod(size) * elements.size
     n_together = max(1, MAX_TABLE_SIZE // (_VALUE_SIZE * n_value))
-    return [np.array(group) for group in batched(frequency, n_together)]
+    if not is_interpolated or n_channel == frequency.size:
+        return [np.array(group) for group in batched(frequency, n_together)]
+    if n_together == 1:
+        beams[0].require_two_tables()
+        n_together = 2
+    return [
+        frequency[first : first + n_together]
+        for first in range(0, frequency.size - 1, n_together - 1)
+    ]
 
 
-def _frequencies_of_tables(ps_xdt, responses, tolerance, processing_function_threads):
-    """The fewest channels of the data (Hz) whose tables are right for all others."""
+def _frequencies_of_tables(
+    ps_xdt, responses, tolerance, processing_function_threads, is_interpolated
+):
+    """The channels of the data (Hz) whose tables are right for all others, and the number of
+    all channels."""
     frequency = np.unique(
         np.concatenate([ms_xdt.frequency.values for ms_xdt in ps_xdt.values()])
     )
@@ -1016,13 +1094,17 @@ def _frequencies_of_tables(ps_xdt, responses, tolerance, processing_function_thr
         )
         return of_pairs * np.sqrt(np.hypot(*scaled_lm.T))[:, None]
 
+    if is_interpolated:
+        tables = _tables_for_interpolation(frequency, products, tolerance)
+        return frequency[tables], frequency.size
+
     def is_right(table, channel):
         own = products(channel)
         difference = np.linalg.norm(products(table) - own)
         return difference <= tolerance / 3.0 * np.linalg.norm(own)
 
     if all(is_right(middle, channel) for channel in range(frequency.size)):
-        return frequency[[middle]]
+        return frequency[[middle]], frequency.size
     tables, first = [], 0
     while first < frequency.size:
         table = first
@@ -1032,10 +1114,42 @@ def _frequencies_of_tables(ps_xdt, responses, tolerance, processing_function_thr
         first = table + 1
         while first < frequency.size and is_right(table, first):
             first += 1
-    return frequency[tables]
+    return frequency[tables], frequency.size
 
 
-def beam_models_of_table(ps_xdt, img_xds, antenna_responses):
+def _tables_for_interpolation(frequency, products, tolerance):
+    """Numbers of the channels with a table if the others take a linear interpolation.
+    ``products`` gives the products of the beams for the number of a channel."""
+
+    def is_right(first, last):
+        # What a bend of the beams at one frequency adds to the error falls to both sides of it
+        # down to 0 at the tables: these channels miss at most a few per cent of it.
+        between = np.linspace(first + 1, last - 1, _N_BETWEEN_TABLES).round()
+        for channel in np.unique(between.astype(int)).tolist():
+            part = (frequency[channel] - frequency[first]) / (
+                frequency[last] - frequency[first]
+            )
+            own = products(channel)
+            found = (1.0 - part) * products(first) + part * products(last)
+            if np.linalg.norm(found - own) > tolerance * np.linalg.norm(own):
+                return False
+        return True
+
+    tables = [0]
+    while tables[-1] < frequency.size - 1:
+        # The farthest channel, by bisection. Nothing is between a channel and the next one.
+        right, wrong = tables[-1] + 1, frequency.size
+        while wrong - right > 1:
+            middle = (right + wrong) // 2
+            if is_right(tables[-1], middle):
+                right = middle
+            else:
+                wrong = middle
+        tables.append(right)
+    return tables
+
+
+def beam_models_of_table(ps_xdt, img_xds, antenna_responses, channels=None):
     """The beams that a gridder with a table of Jones matrices gives to the data.
 
     The table has the beam models at one frequency for each channel of the image. For data
@@ -1046,28 +1160,37 @@ def beam_models_of_table(ps_xdt, img_xds, antenna_responses):
     ----------
     ps_xdt, img_xds, antenna_responses
         As for :func:`make_aw_term`.
+    channels : dict, optional
+        ``{name: (image_channel, frequency)}``, both ``[n_channel]``: the channels that the
+        beam models are packed for, each with the number of its image channel and its
+        frequency (Hz). ``None`` (default): those of each Measurement Set.
 
     Returns
     -------
     dict
-        ``{name: list of dict}``: the beam models of each antenna response, packed for the
-        channels of its Measurement Set, with the values that the table has.
+        ``{name: list of dict}``: the beam models of each antenna response, packed for these
+        channels, with the values that the table has.
     """
     nearest = [
         _nearest_channel(ps_xdt, frequency) for frequency in img_xds.frequency.values
     ]
+    if channels is None:
+        channels = {
+            name: (get_frequency_map(img_xds, ms_xdt), ms_xdt.frequency.values)
+            for name, ms_xdt in ps_xdt.items()
+        }
     beam_models = {}
-    for name, ms_xdt in ps_xdt.items():
-        channels = [nearest[channel] for channel in get_frequency_map(img_xds, ms_xdt)]
+    for name, (image_channel, frequency) in channels.items():
+        of_table = [nearest[channel] for channel in image_channel]
         beam_models[name] = [
             join_packed_models(
                 [
                     packed_model_at_channels(
                         antenna_responses[of_name]["beam_models"][i_model], [channel]
                     )
-                    for of_name, channel in channels
+                    for of_name, channel in of_table
                 ],
-                ms_xdt.frequency.values,
+                frequency,
             )
             for i_model in range(len(antenna_responses[name]["beam_models"]))
         ]
@@ -1102,7 +1225,14 @@ def _nearest_channel(ps_xdt, frequency):
     return name, int(np.argmin(distance[name]))
 
 
-def _w_range(ps_xdt, img_xds, ms_data_group_in_name, table_frequency, image_channel):
+def _w_range(
+    ps_xdt,
+    img_xds,
+    ms_data_group_in_name,
+    table_frequency,
+    image_channel,
+    is_interpolated=False,
+):
     """The largest ``|w|`` of the data, and for each frequency of the tables the largest
     ``w'`` if all data are in one layer, both in wavelengths, and the largest factor from
     the support of the table to that on the uv grid."""
@@ -1121,14 +1251,20 @@ def _w_range(ps_xdt, img_xds, ms_data_group_in_name, table_frequency, image_chan
         n_pointing = np.sqrt(1.0 - np.sum(geometry.POINTING_LM.values**2, axis=-1))
         # An antenna without data can have no direction.
         n_pointing = np.min(n_pointing, initial=1.0, where=np.isfinite(n_pointing))
-        # An image with one channel takes all channels of the data.
-        channel_map = np.zeros(frequency.size, dtype=np.int64)
-        if img_xds.sizes["frequency"] > 1:
-            channel_map = get_frequency_map(img_xds, ms_xdt)
-        table = nearest_table(table_frequency, image_channel, frequency, channel_map)
-        ratio = table_frequency[table] / frequency
-        np.maximum.at(scale, table, ratio**2 / n_pointing)
-        np.maximum.at(stretch, table, 1.0 / ratio / n_pointing)
+        if is_interpolated:
+            tables = tables_beside(table_frequency, frequency)[0].T
+        else:
+            # An image with one channel takes all channels of the data.
+            channel_map = np.zeros(frequency.size, dtype=np.int64)
+            if img_xds.sizes["frequency"] > 1:
+                channel_map = get_frequency_map(img_xds, ms_xdt)
+            tables = [
+                nearest_table(table_frequency, image_channel, frequency, channel_map)
+            ]
+        for table in tables:
+            ratio = table_frequency[table] / frequency
+            np.maximum.at(scale, table, ratio**2 / n_pointing)
+            np.maximum.at(stretch, table, 1.0 / ratio / n_pointing)
     return largest_w, 0.5 * largest_w * scale, stretch
 
 
@@ -1486,6 +1622,18 @@ class _BeamProducts:
         """The bytes of the tables of all pairs with this support."""
         n_value = min(self.max_w_values, self.w_values_in_memory)
         return int(n_value * self._size_of_one_w(self.largest_support(uv_cell)))
+
+    def require_two_tables(self):
+        """Refuse tables at two frequencies that do not fit into the memory together. Each has
+        half of it. With half of the values of ``w'`` there are twice as many w layers."""
+        if self.w_values_in_memory // 2 <= self.max_w_values // 2:
+            raise ValueError(
+                f"The tables for the products of the beams at two frequencies near "
+                f"{self._frequency / 1e9:.6g} GHz would have more than "
+                f"{MAX_TABLE_SIZE >> 20} MB with tolerance={self._tolerance:g} and "
+                f"{len(self._pairs)} pair(s) of beam models. A larger tolerance helps. "
+                f"{_WAYS_WITHOUT_TABLE}"
+            )
 
     def size(self, support):
         """Numbers of samples along ``x`` and ``y``, odd."""

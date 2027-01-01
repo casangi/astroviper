@@ -69,6 +69,10 @@ def model_update_continuum_wide_field(
         the antennas for the data of the call. It is in the second return value of the
         setup of the same data, or, for a part of their channels, from
         :func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_antenna_responses`.
+        ``"gcf_xds"``, also for the residual update, has the tables of a gridder with a beam. It is
+        in the second return value of the setup of all data of the image channel. A part of these
+        data needs the same tables, and its Measurement Sets need
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_tangent_plane_geometry`.
         ``"taylor_normalization_xds"`` is for the whole band. It is from
         :func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`,
         which makes it of the sums of all setups.
@@ -656,6 +660,20 @@ def model_update_continuum_wide_field(
         n_m]``, before the model update changes this array in place, and keeps the values, in
         memory or in a file. A file must not take the place of the one that
         ``read_previous_residual`` reads: a task that failed runs again.
+    n_planes_at_once : int or None, optional
+        The most image planes (one for each time, frequency and polarization)
+        that a model update cleans at the same time, at least 1. ``None``
+        (default) cleans as many as ``processing_function_threads``. The images
+        do not depend on it. With ``asp`` every plane that is being cleaned has
+        work arrays of its own, so fewer planes at once need less memory; the
+        threads that are left go to the FFTs of these planes. With ``asp=gpu`` in
+        ``kernels`` it is also the largest number of planes on the device.
+        ``hogbom`` has no such arrays, and fewer planes at once only take longer.
+        ``hogbom_many_threads`` cleans all planes together, and a mosaic with the
+        PSFs of its regions (``psf_region_size``) one after the other; they do not
+        use it. In a continuum image with regions these are the Stokes planes that
+        are cleaned at the same time in one region; without regions ``mtmfs`` cleans
+        them one after the other.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -753,6 +771,7 @@ def model_update_continuum_wide_field(
         make_cycle_control_state_from_params,
         merge_imaging_dicts,
         record_cycle_time,
+        record_gridded_prediction,
         record_model_step,
         record_model_update,
         record_peaks_without_mask,
@@ -880,6 +899,7 @@ def model_update_continuum_wide_field(
         residual_statistics = imager.residual_imaging_dict(
             img_xds, image_data_group_in_name, cycle_control_params
         )
+        record_gridded_prediction(residual_statistics, setup_products)
         record_model_step(cycle_control_state, residual_statistics, model_step, excess)
         record_best_model(cycle_control_state, residual_statistics, best_models)
         record_peaks_without_mask(

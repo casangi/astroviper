@@ -94,6 +94,7 @@ def continuum_wide_field_setup_node(
     beam_params=None,
     pointing="pointing_table",
     parallactic_angle_site=None,
+    restoring_beam=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -368,6 +369,12 @@ def continuum_wide_field_setup_node(
         parallactic angle.  ``None`` (default) is ``"array"`` for the VLA and the
         ATCA, which are built so, and ``"antenna"`` for all other telescopes.  The
         axis of an equatorial mount is that of the Earth.
+    restoring_beam : list of float or None, optional
+        For an imager with beam models: the ``restoring_beam`` of the images, of which
+        the setup reads only whether there is one. Then it also makes all
+        ``2 n_taylor_terms - 1`` orders of the point spread function for an image with
+        regions (``psf_region_size``), as the restoration needs them. ``None``
+        (default): the clean beam is the fit to the PSF.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -460,6 +467,7 @@ def continuum_wide_field_setup_node(
             kernels=kernels,
             input_checked=input_checked or position > 0,
             gridder=gridder,
+            restoring_beam=restoring_beam,
             # The application gives one warning for all channels of the run.
             log_warnings=False,
         )
@@ -469,6 +477,10 @@ def continuum_wide_field_setup_node(
         if caches_imaging_weights and not is_global:
             _write_continuum_weights_in_place(ps_xdt, image_store, io_engine)
         number = image_channel["image_channel"]
+        if "gcf_xds" in setup_products:
+            write_cache_dataset(
+                image_store, "gridder_tables", str(number), setup_products["gcf_xds"]
+            )
         for ms_name, weights_xds in (setup_products["region_weights"] or {}).items():
             write_cache_dataset(
                 image_store, "region_weights", f"{number}_{ms_name}", weights_xds
@@ -510,6 +522,7 @@ def residual_update_continuum_wide_field_node(
     data_effects=None,
     sky_components=None,
     sky_components_frequency=None,
+    visibility_prediction_params=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -929,6 +942,63 @@ def residual_update_continuum_wide_field_node(
     sky_components_frequency : array_like, optional
         The frequencies (Hz) of the axis of the frequency of ``sky_components``: the
         ``frequency_coords`` that the application was given.
+    visibility_prediction_params : dict, optional
+        How the visibilities of the sky model are predicted with ``beam_models``;
+        ``None`` without them. ``None`` or a dict with some of these keys:
+
+        - ``predict``: ``"dft"``, the exact sum over all pixels of the sky model that
+          are not zero, or ``"gridded"``, this sum over the ``n_dft_pixels`` pixels
+          with the largest absolute value in any Stokes parameter or channel, and a
+          degridder for the others. The degridder is that of
+          ``gridder="aw_projection"`` with the Jones matrices of the beam models, for
+          every ``gridder``. ``None`` (default): ``"gridded"`` where there can be a
+          table of the beams, else ``"dft"``. There is none for a beam model that
+          depends on the elevation, for a ``mueller_selection`` without all 16
+          elements for linear receptors, or with an element ``(ab, cd)`` but not
+          ``(ba, dc)``, and if the tables at one frequency need more than 2 GiB: for
+          many beam models, or for a beam that ends with an edge, as beam polynomials
+          do, with a small tolerance.
+        - ``n_dft_pixels``: with fewer pixels the degridder is not used. ``None``
+          (default): 1000000, or fewer if these pixels times the visibilities of a
+          channel of the data are more than 3.1e11. For one channel of the VLASS
+          (303000 visibilities, an image of 7200 x 7200 pixels, 4 threads) the sum with
+          its fast kernel takes about as long for 1000000 pixels as the degridder. With
+          the reference kernel this is so for 60000 pixels, and in a smaller image for
+          fewer, too. 0: no sum. The attribute ``measurement_equation`` of the image
+          has the number.
+        - ``convolution_function_tolerance`` (default 1e-4, 3e-5 to 1e-2): the error
+          of the degridder, rms, in units of the visibilities of its pixels. It sets
+          the steps, the support and the radius of the tables of the beams, and their
+          number: with the default nearly each channel of the data has its own.
+
+        One table for one beam model takes 0.44 GiB at a tolerance of 1e-4 and 0.02
+        GiB at 1e-3 for the VLASS. Each prediction makes them again, for one channel
+        of the image after the other, and has at most 2 GiB of them in the memory at a
+        time, unless one alone has more.
+
+        Of the ``data_effects`` the degridder has the aberration only. The pixels that go
+        through it do not get the mean over a channel or its smoothing, nor the mean over an
+        integration. A larger ``n_dft_pixels`` keeps these effects.
+
+        The degridder takes the mean of the pointings and of the parallactic angles of
+        two antennas. If they differ, its error is larger than the tolerance: for the
+        VLASS 7e-4 (2e-3 in RL and LR) with 20 arcsec between the pointings (rms), and
+        more for antennas with different beams. Each prediction measures the error
+        with a part of the data. There is a warning if it is more than 10 times the
+        tolerance in units of the visibilities of all pixels. The record of the
+        deconvolution has the error in units of the visibilities of the faint pixels
+        as ``gridded_prediction_error`` (NaN: not measured), and as
+        ``gridded_model_flux`` the flux that went through the degridder.
+
+        In a continuum image each channel of the data has the flux densities that the
+        Taylor terms give there. The pixels with the exact sum are those with the largest
+        value of the sky model times ``PRIMARY_BEAM`` in the band, and the same ones for all
+        channels. There are tables at some frequencies only, and a channel between two of
+        them takes both, with the weights of a linear interpolation. The tables are as near
+        to each other as the ``convolution_function_tolerance`` needs, for the VLA in the
+        band S about 50 MHz. The two of a channel have at most 2 GiB together. If this is
+        not possible at the frequency of one image channel, all pixels have the exact sum in
+        the whole run, and there is one warning before it.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -975,8 +1045,14 @@ def residual_update_continuum_wide_field_node(
         :data:`~astroviper.processing_functions.imaging.residual_update.taylor_sky_sums.TAYLOR_SUMS`,
         and ``timing_node_tasks``, one row.
     """
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
+    )
     from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
         calculate_imaging_weights,
+    )
+    from astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry import (
+        add_tangent_plane_geometry,
     )
     from astroviper.processing_functions.imaging.imaging_setup.wide_field_products import (
         make_antenna_responses,
@@ -995,14 +1071,22 @@ def residual_update_continuum_wide_field_node(
     config = {**locals(), "kernels": kernels}
     sky_xds = _from_graph(image_store, sky_xds, OF_MODEL_UPDATE)
     taylor_normalization_xds = setup_products["taylor_normalization_xds"]
+    has_tables = GRIDDERS[gridder].applies_beam
     sums_xds, timing, n_blocks = None, {}, 0
     for image_channel in image_channels:
+        of_channel = {"taylor_normalization_xds": taylor_normalization_xds}
+        if has_tables:
+            start = time.time()
+            of_channel["gcf_xds"] = read_cache_dataset(
+                image_store, "gridder_tables", str(image_channel["image_channel"])
+            )
+            _add_seconds(timing, "T_load", start)
         for data_selection in data_blocks(
             image_channel["data_selection"], image_channel.get("n_data_blocks", 1)
         ):
             img_xds = _make_channel_image(config, image_channel, timing)
             ps_xdt = _load_data(config, img_xds, image_channel, data_selection, timing)
-            products = {"taylor_normalization_xds": taylor_normalization_xds}
+            products = dict(of_channel)
             start = time.time()
             if caches_imaging_weights:
                 _load_weights(config, ps_xdt, timing)
@@ -1019,12 +1103,19 @@ def residual_update_continuum_wide_field_node(
                     kernels=kernels,
                     input_checked=True,
                 )
-            if sky_xds is not None:
+            if sky_xds is not None or has_tables:
                 products["antenna_responses"] = make_antenna_responses(
                     ps_xdt,
                     img_xds,
                     beam_models,
                     beam_params,
+                    processing_set_data_group_name,
+                )
+            if has_tables:
+                add_tangent_plane_geometry(
+                    ps_xdt,
+                    img_xds,
+                    products["antenna_responses"],
                     processing_set_data_group_name,
                 )
             if sums_xds is None:
@@ -1049,6 +1140,7 @@ def residual_update_continuum_wide_field_node(
                 kernels=kernels,
                 input_checked=input_checked or n_blocks > 0,
                 gridder=gridder,
+                visibility_prediction_params=visibility_prediction_params,
             )
             accumulate_timing(timing, timing_df.filter(regex="^T_"))
             n_blocks += 1
@@ -1274,6 +1366,9 @@ def add_taylor_sums(input_data, input_params):
         If the sums of two inputs have different shapes or Taylor terms.
     """
     from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+    from astroviper.processing_functions.imaging.residual_update.predict_taylor_sky import (
+        largest_gridded_prediction,
+    )
 
     start = time.time()
     names = IMAGERS[input_params["imager"]].additive_variables(
@@ -1307,6 +1402,11 @@ def add_taylor_sums(input_data, input_params):
         ends |= xds.attrs.get("beam_ends", {})
     if "beam_ends" in total_xds.attrs:
         total_xds.attrs["beam_ends"] = ends
+    prediction = largest_gridded_prediction(
+        xds.attrs.get("gridded_prediction") for xds in (total_xds, *others)
+    )
+    if prediction is not None:
+        total_xds.attrs["gridded_prediction"] = prediction
     timing, records = gather_timing(input_data)
     return {
         "taylor_sums_xds": total_xds,
@@ -1727,6 +1827,10 @@ def continuum_wide_field_append_node(input_data, input_params):
         names.append("POINT_SPREAD_FUNCTION")
     img_xds = _with_static_images(input_params["static_xds"], image_store, names)
     sums_xds = input_data["taylor_sums_xds"]
+    prediction = sums_xds.attrs.get("gridded_prediction")
+    if prediction is not None:
+        setup_products["gridded_model_flux"] = prediction["model_flux"][None]
+        setup_products["gridded_prediction_error"] = np.array([prediction["error"]])
     for name in sums_xds.data_vars:
         img_xds[name] = sums_xds[name]
     set_data_group_roles_xds(
@@ -1833,6 +1937,7 @@ def continuum_wide_field_append_node(input_data, input_params):
     }
     result |= fit | {
         "number": input_params["number"],
+        "warning_of_prediction": None if prediction is None else prediction["warning"],
         "timing_model_update": _timing_row(timing, "T_model_update_node_task", start),
         "timing_node_tasks": timing_node_tasks,
         "timing_reduce_nodes": records,

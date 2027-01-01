@@ -46,9 +46,11 @@ CONTINUUM_CACHES = {
         "mapping_key": "pb_cache_mapping",
         "task_key": "primary_beam_xds",
     },
-    # Those of a continuum image with beam models, beside its imaging weights: the weights
-    # for the PSFs of the regions, the functions of each region, the residual before a model
-    # update, the clean masks, and large datasets that the tasks of the next graph read.
+    # Those of a continuum image with beam models, beside its imaging weights: the tables of a
+    # gridder with a beam, the weights for the PSFs of the regions, the functions of each
+    # region, the residual before a model update, the clean masks, and large datasets that the
+    # tasks of the next graph read.
+    "gridder_tables": {"group": "_GRIDDER_TABLE_CACHE"},
     "region_weights": {"group": "_REGION_WEIGHT_CACHE"},
     "region_functions": {"group": "_REGION_FUNCTION_CACHE"},
     "residual": {"group": "_RESIDUAL_CACHE"},
@@ -56,6 +58,7 @@ CONTINUUM_CACHES = {
     "sky_model": {"group": "_SKY_MODEL_CACHE"},
 }
 BEAM_MODEL_CACHES = (
+    "gridder_tables",
     "region_weights",
     "region_functions",
     "residual",

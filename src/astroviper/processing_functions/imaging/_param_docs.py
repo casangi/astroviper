@@ -194,21 +194,49 @@ _RESTORE_ARRAYS_TARGET_BEAM_DOC = (
 
 _COMMON_BEAM_TARGET_BEAM_DOC = "The target ``[major, minor, pa]`` in radians."
 
+_RESTORING_BEAM_DOC = (
+    "``None`` restores each plane with its own PSF fit [CASA ``tclean``\n"
+    "``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle\n"
+    "in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,\n"
+    "``|pa| <= pi``) restores every plane to that beam as ``tclean`` does\n"
+    "since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak\n"
+    "target beam, and the residual with the Gaussian that takes the plane's\n"
+    "PSF beam to the target, times the ratio of the beam areas, so it is in\n"
+    "Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF\n"
+    "beam the target does not contain, or that has no PSF fit, keeps its\n"
+    "residual unconvolved and unscaled, as ``tclean`` does, and is named in a\n"
+    "warning. The continuum imager refuses a target that does not contain its\n"
+    "PSF beam, and any target when its PSF fit failed, right after that fit\n"
+    "in its first imaging cycle: the residual update has run, but no model\n"
+    "update. With primary-beam correction a restore cutoff below 1e-3 is\n"
+    "refused (``primary_beam_limit``; in cube imaging that of\n"
+    "``cycle_control_params``, where 0 restores at 0.2): in the transform to\n"
+    "the target, the float32 rounding of the residual divided by the primary\n"
+    "beam, large near its nulls, would spread over the corrected image. The\n"
+    "beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For\n"
+    "``tclean``'s ``restoringbeam='common'``, see\n"
+    ":func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`."
+)
+# What a larger clean beam does to the flux that is still in the residual.
+_TAYLOR_SKY_LARGER_BEAM_DOC = (
+    "The convolution of the residual lowers a source in the high image channels,\n"
+    "whose PSFs are small, more than in the low ones. The Taylor terms of the\n"
+    "residual allow for it, so a point source has its spectral index there too.\n"
+    "Extended emission does not: in the residual it has the resolution of each\n"
+    "channel, also without a ``restoring_beam``, and its index is too steep. The\n"
+    "beam should be small against the primary beam: at half power the index of a\n"
+    "point source in the residual was wrong by 0.01 for a fifteenth of the\n"
+    "primary beam, and by 0.1 for a fifth."
+)
 _TAYLOR_SKY_TARGET_BEAM_DOC = (
     "``None`` (default): the clean beam is the fit to the PSF. ``[major, minor,\n"
     "pa]`` (FWHM and position angle in radians, as ``BEAM_FIT_PARAMS``;\n"
     "``major >= minor > 0``, ``|pa| <= pi``): the model is convolved with this\n"
     "beam, and the residual with the Gaussian that takes the PSF beam to it,\n"
-    "times the ratio of the beam areas. That lowers a source in the high image\n"
-    "channels, whose PSFs are small, more than in the low ones. The Taylor\n"
-    "terms of the residual allow for it, so a point source has its spectral\n"
-    "index there too. Extended emission does not: in the residual it has the\n"
-    "resolution of each channel, also without a ``restoring_beam``, and its\n"
-    "index is too steep. The beam should be small against the primary beam: at\n"
-    "half power the index of a point source in the residual was wrong by 0.01\n"
-    "for a fifteenth of the primary beam, and by 0.1 for a fifth. A beam that\n"
-    "does not contain the PSF beam, or a PSF without a fit, leaves the\n"
-    "residual as it is, with a warning. With\n"
+    "times the ratio of the beam areas.\n"
+    + _TAYLOR_SKY_LARGER_BEAM_DOC
+    + "\nA beam that does not contain the PSF beam, or a PSF without a fit, leaves\n"
+    "the residual as it is, with a warning. With\n"
     "primary-beam correction a ``primary_beam_limit`` below 1e-3 is refused:\n"
     "the rounding errors of the residual, large where they are divided by a\n"
     "small primary beam, would spread over the image. The beam is recorded as\n"
@@ -541,7 +569,8 @@ _CONTINUUM_BEAM_MODELS_DOC = (
     "dicts, and beam polynomials and aperture (Zernike) models as open datasets. As in\n"
     "a cube, each antenna has its own beam with its own pointing and parallactic angle,\n"
     "every pixel of the sky model is a point source, and its visibilities are the exact\n"
-    "sum, here with the beams and the flux of each channel of the data.\n"
+    "sum, here with the beams and the flux of each channel of the data. If there are many\n"
+    "pixels, a degridder predicts the faint ones (``visibility_prediction_params``).\n"
     "``PRIMARY_BEAM`` is the effective primary beam of the whole band, one for all\n"
     "Stokes planes and Taylor terms\n"
     "(:mod:`~astroviper.processing_functions.imaging.normalization.taylor_normalization`)."
@@ -558,10 +587,12 @@ _CONTINUUM_APPLICATION_BEAM_MODELS_DOC = (
     "With beam models every pixel of the sky model is a point source. Its visibilities\n"
     "are the exact sum, in each channel of the data with its own beams and with the flux\n"
     "that the Taylor terms have there: through the Jones matrices of the two antennas,\n"
-    "each with its own pointing and parallactic angle, with the ``w`` term. The gridder\n"
-    "makes only the images. So the residual is zero where the sky model is right, also\n"
-    "with beams that change with the frequency, are different, turn on the sky or mix\n"
-    "the polarizations, and the Taylor terms are those of the sky, without the beams.\n"
+    "each with its own pointing and parallactic angle, with the ``w`` term. If there are\n"
+    "many pixels, a degridder predicts the faint ones (``visibility_prediction_params``).\n"
+    "The gridder makes only the images. So the residual is zero where the sky model is\n"
+    "right, also with beams that change with the frequency, are different, turn on the\n"
+    "sky or mix the polarizations, and the Taylor terms are those of the sky, without the\n"
+    "beams.\n"
     "The channels of the data are put together to image channels: at least four for each\n"
     "Taylor term, and none wider than 6.5 per cent of its frequency\n"
     "(:func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.make_frequency_groups`).\n"
@@ -583,7 +614,9 @@ _CONTINUUM_APPLICATION_BEAM_MODELS_DOC = (
     "measure at each pixel; a term above it is NaN in the restored images. Q and U refer\n"
     "to north at each pixel. During the imaging cycles they refer to the axis ``m`` of\n"
     "the image, which is north at its centre: so do the thresholds, the automatic masks\n"
-    "and the record of the cycles in these two planes. The attributes\n"
+    "and the record of the cycles in these two planes. An image of I and V alone, or of I\n"
+    "and Q, takes the other two as zero: what the beams leak from them stays in it, for\n"
+    "sources with 12 % linear polarization 1.6e-3 of the brightest one. The attributes\n"
     "``measurement_equation`` and ``taylor_terms`` of the image tell what the images are,\n"
     "how far the beams were used, and what was assumed.\n"
     "The visibilities must be corrected for the parallactic angle of each antenna at the\n"
@@ -592,16 +625,18 @@ _CONTINUUM_APPLICATION_BEAM_MODELS_DOC = (
     "finite, if its ``uvw`` is not finite, or if it is beyond the uv grid because the\n"
     "cells of the image are too large. A gridder without the ``w`` term is refused if\n"
     "``|w| (1 - n)`` is above 0.16 turns at the farthest pixel that the sky model can use.\n"
-    "The time of the sum is proportional to the visibilities times the pixels of the sky\n"
-    "model that are not zero, about 2e7 of these products in a second for one thread of\n"
-    "the reference (``vis`` of ``kernels``): give a ``threshold`` of some times the\n"
-    "noise, or a mask.\n"
+    "The time of the sum is proportional to the visibilities times the pixels that it\n"
+    "takes, about 2e7 of these products in a second for one thread of the reference\n"
+    "kernel and 6e8 for one of the fast one (``vis`` of ``kernels``): give a\n"
+    "``threshold`` of some times the noise, or a mask.\n"
     "``mvc_model_update_approximation``, ``weight_memory_mode``,\n"
     "``visibility_memory_mode``, ``wideband_primary_beam_memory_mode``,\n"
     "``cache_directory``, ``clear_cache`` and ``cycle_acceleration`` must have their\n"
     "default values, and ``image_params`` no key of a round primary beam: these belong to\n"
     "the imagers without beam models. What the nodes keep between two graphs lies in\n"
-    "``image_store`` and is removed at the end, also after an error."
+    "``image_store`` and is removed at the end, also after an error. With the Jones\n"
+    "matrices in the gridder (``mueller_selection``) this has their tables, too, for each\n"
+    "image channel."
 )
 _CONTINUUM_NODE_BEAM_MODELS_DOC = (
     "Beams of the antennas, as the application takes them: analytic dicts, beam\n"
@@ -629,11 +664,14 @@ _VISIBILITY_PREDICTION_PARAMS_DOC = (
     "  ``(ba, dc)``, and if the tables at one frequency need more than 2 GiB: for\n"
     "  many beam models, or for a beam that ends with an edge, as beam polynomials\n"
     "  do, with a small tolerance.\n"
-    "- ``n_dft_pixels`` (default 1000000): with fewer pixels the degridder is not\n"
-    "  used. For one channel of the VLASS (303000 visibilities, an image of 7200 x\n"
-    "  7200 pixels, 4 threads) the sum with its fast kernel takes about as long for\n"
-    "  this number as the degridder. With the reference kernel this is so for 60000\n"
-    "  pixels, and in a smaller image for fewer, too. 0: no sum.\n"
+    "- ``n_dft_pixels``: with fewer pixels the degridder is not used. ``None``\n"
+    "  (default): 1000000, or fewer if these pixels times the visibilities of a\n"
+    "  channel of the data are more than 3.1e11. For one channel of the VLASS\n"
+    "  (303000 visibilities, an image of 7200 x 7200 pixels, 4 threads) the sum with\n"
+    "  its fast kernel takes about as long for 1000000 pixels as the degridder. With\n"
+    "  the reference kernel this is so for 60000 pixels, and in a smaller image for\n"
+    "  fewer, too. 0: no sum. The attribute ``measurement_equation`` of the image\n"
+    "  has the number.\n"
     "- ``convolution_function_tolerance`` (default 1e-4, 3e-5 to 1e-2): the error\n"
     "  of the degridder, rms, in units of the visibilities of its pixels. It sets\n"
     "  the steps, the support and the radius of the tables of the beams, and their\n"
@@ -657,6 +695,17 @@ _VISIBILITY_PREDICTION_PARAMS_DOC = (
     "deconvolution has the error in units of the visibilities of the faint pixels\n"
     "as ``gridded_prediction_error`` (NaN: not measured), and as\n"
     "``gridded_model_flux`` the flux that went through the degridder."
+)
+_TAYLOR_PREDICTION_DOC = (
+    "In a continuum image each channel of the data has the flux densities that the\n"
+    "Taylor terms give there. The pixels with the exact sum are those with the largest\n"
+    "value of the sky model times ``PRIMARY_BEAM`` in the band, and the same ones for all\n"
+    "channels. There are tables at some frequencies only, and a channel between two of\n"
+    "them takes both, with the weights of a linear interpolation. The tables are as near\n"
+    "to each other as the ``convolution_function_tolerance`` needs, for the VLA in the\n"
+    "band S about 50 MHz. The two of a channel have at most 2 GiB together. If this is\n"
+    "not possible at the frequency of one image channel, all pixels have the exact sum in\n"
+    "the whole run, and there is one warning before it."
 )
 # For the functions that image one field or a mosaic.
 _IMAGER_OF_BOTH_BEAM_MODELS_DOC = (
@@ -748,6 +797,10 @@ _TAYLOR_SETUP_PRODUCTS_DOC = (
     "the antennas for the data of the call. It is in the second return value of the\n"
     "setup of the same data, or, for a part of their channels, from\n"
     ":func:`~astroviper.processing_functions.imaging.imaging_setup.wide_field_products.make_antenna_responses`.\n"
+    '``"gcf_xds"``, also for the residual update, has the tables of a gridder with a beam. It is\n'
+    "in the second return value of the setup of all data of the image channel. A part of these\n"
+    "data needs the same tables, and its Measurement Sets need\n"
+    ":func:`~astroviper.processing_functions.imaging.imaging_setup.tangent_plane_geometry.add_tangent_plane_geometry`.\n"
     '``"taylor_normalization_xds"`` is for the whole band. It is from\n'
     ":func:`~astroviper.processing_functions.imaging.normalization.taylor_normalization.make_taylor_normalization`,\n"
     "which makes it of the sums of all setups.\n"
@@ -1488,11 +1541,18 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         for function in ("image_cube_mosaic", "imaging_cycle")
     },
     "visibility_prediction_params": _VISIBILITY_PREDICTION_PARAMS_DOC,
-    "image_continuum_single_field.visibility_prediction_params": (
-        "How the visibilities of the sky model are predicted with ``beam_models``:\n"
-        '``{"predict": "dft"}`` or ``None`` (default), the exact sum over all pixels of the\n'
-        "sky model that are not zero. A continuum image has no other way."
-    ),
+    **{
+        f"{function}.visibility_prediction_params": (
+            _VISIBILITY_PREDICTION_PARAMS_DOC + "\n\n" + _TAYLOR_PREDICTION_DOC
+        )
+        for function in (
+            "image_continuum_single_field",
+            "ImagerContinuum.residual_update",
+            "predict_taylor_sky",
+            "residual_update_continuum_wide_field",
+            "residual_update_continuum_wide_field_node",
+        )
+    },
     "gridder": (
         "Registry name of the gridder (a key of\n"
         ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):\n"
@@ -2359,29 +2419,27 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "``primary_beam_limit`` are blanked with NaN. Imaging workflows use this\n"
         "selector only when ``restore=True``."
     ),
-    "restoring_beam": (
-        "``None`` restores each plane with its own PSF fit [CASA ``tclean``\n"
-        "``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle\n"
-        "in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,\n"
-        "``|pa| <= pi``) restores every plane to that beam as ``tclean`` does\n"
-        "since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak\n"
-        "target beam, and the residual with the Gaussian that takes the plane's\n"
-        "PSF beam to the target, times the ratio of the beam areas, so it is in\n"
-        "Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF\n"
-        "beam the target does not contain, or that has no PSF fit, keeps its\n"
-        "residual unconvolved and unscaled, as ``tclean`` does, and is named in a\n"
-        "warning. The continuum imager refuses a target that does not contain its\n"
-        "PSF beam, and any target when its PSF fit failed, right after that fit\n"
-        "in its first imaging cycle: the residual update has run, but no model\n"
-        "update. With primary-beam correction a restore cutoff below 1e-3 is\n"
-        "refused (``primary_beam_limit``; in cube imaging that of\n"
-        "``cycle_control_params``, where 0 restores at 0.2): in the transform to\n"
-        "the target, the float32 rounding of the residual divided by the primary\n"
-        "beam, large near its nulls, would spread over the corrected image. The\n"
-        "beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For\n"
-        "``tclean``'s ``restoringbeam='common'``, see\n"
-        ":func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`."
+    "restoring_beam": _RESTORING_BEAM_DOC,
+    "image_continuum_single_field.restoring_beam": (
+        _RESTORING_BEAM_DOC + "\n"
+        "With ``beam_models`` a target that does not contain the PSF beam is refused\n"
+        "after the setup, before the first residual update.\n"
+        + _TAYLOR_SKY_LARGER_BEAM_DOC
     ),
+    **{
+        f"{function}.restoring_beam": (
+            "For an imager with beam models: the ``restoring_beam`` of the images, of which\n"
+            "the setup reads only whether there is one. Then it also makes all\n"
+            "``2 n_taylor_terms - 1`` orders of the point spread function for an image with\n"
+            "regions (``psf_region_size``), as the restoration needs them. ``None``\n"
+            "(default): the clean beam is the fit to the PSF."
+        )
+        for function in (
+            "ImagerContinuum.imaging_setup",
+            "continuum_wide_field_setup",
+            "continuum_wide_field_setup_node",
+        )
+    },
     "psf_fitting_method": (
         'Beam-fit algorithm for the PSF: ``"astroviper"`` (default) or\n'
         '``"casa"``, the C++ port of CASA\'s ``StokesImageUtil::FitGaussianPSF``\n'

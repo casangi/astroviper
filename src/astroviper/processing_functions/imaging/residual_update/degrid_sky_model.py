@@ -150,45 +150,17 @@ def make_degridder(
         return None
 
     def degrid(parts, image, gcf_xds, planes):
-        """``{ms_name: visibilities}``, complex128, of the four correlation ``planes`` of an
-        image, for parts of the Measurement Sets."""
-        parts = {ms_name: part.copy() for ms_name, part in parts.items()}
-        time_map, frequency_map, polarization_map = {}, {}, {}
-        for ms_name, part in parts.items():
-            shape = [part.sizes[dim] for dim in VISIBILITY_DIMS]
-            # What the degridder leaves out stays NaN.
-            part["VISIBILITY_MODEL"] = xr.DataArray(
-                np.full(shape, np.nan, dtype=np.complex128), dims=VISIBILITY_DIMS
-            )
-            time_map[ms_name] = np.zeros(part.sizes["time"], dtype=np.int64)
-            frequency_map[ms_name] = np.zeros(part.sizes["frequency"], dtype=np.int64)
-            polarization_map[ms_name] = polarization_index(part.polarization.values)
-        degrid_measurement_sets(
-            "aw_projection",
+        """The visibilities of the four correlation ``planes`` for parts of the data."""
+        return degrid_correlations(
             parts,
             image,
             gcf_xds,
             planes,
-            time_map,
-            frequency_map,
-            polarization_map,
             ms_data_group_in_name,
-            "model",
-            {"correlated_data": "VISIBILITY_MODEL"},
-            True,
-            # The table sets the size of the uv grid.
-            None,
             processing_function_threads,
-            "Predicted faint pixels of the sky model with a degridder.",
             fft_backend=fft_backend,
             kernels=kernels,
         )
-        visibilities = {
-            ms_name: part.VISIBILITY_MODEL.values for ms_name, part in parts.items()
-        }
-        for part in parts.values():
-            release_data_tree(part)
-        return visibilities
 
     def direct_sum(visibility, data, sky_model):
         """Add the exact visibilities of all pixels of a sky model to ``visibility``."""
@@ -225,6 +197,96 @@ def make_degridder(
         setup_products["degridder_tables"] = {**plans, tolerance: table_frequency}
     degridder.table_frequency = table_frequency
     return None if table_frequency is None else degridder
+
+
+def degrid_correlations(
+    parts,
+    image,
+    gcf_xds,
+    planes,
+    ms_data_group_in_name,
+    processing_function_threads=1,
+    tables=None,
+    *,
+    fft_backend="scipy",
+    kernels: str | dict | None = None,
+):
+    """The visibilities of the images of the four correlations, for parts of the data.
+
+    Parameters
+    ----------
+    parts : dict
+        ``{ms_name: Measurement Set}`` with ``antenna_xds`` and
+        ``tangent_plane_geometry_xds``. Not changed.
+    image : xarray.Dataset
+        With the pixels ``l`` and ``m``, and one frequency, or those of ``gcf_xds`` if
+        there are ``tables``. Their values are not used.
+    gcf_xds : xarray.Dataset
+        Tables of the beams, from
+        :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.aw_term.make_aw_term`.
+    planes : numpy.ndarray, [1, 1, 4, n_l, n_m], Jy
+        The same for all channels of the data.
+    ms_data_group_in_name : str
+        Data group of the Measurement Sets with the baselines about the tangent point.
+    processing_function_threads : int, optional
+    tables : tuple of dict, optional
+        ``({ms_name: [n_frequency] int}, {ms_name: [n_frequency]})``: the frequency of
+        ``gcf_xds``, by its number, from which each channel of the data takes its table, and
+        the factor of its visibilities. ``gcf_xds.IMAGE_CHANNEL`` is then the number of each
+        frequency. ``None`` (default): the nearest one, and 1.
+    fft_backend : str, optional
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+    Returns
+    -------
+    dict
+        ``{ms_name: [n_time, n_baseline, n_frequency, n_correlation]}`` complex128, NaN for
+        what the degridder cannot predict.
+    """
+    parts = {ms_name: part.copy() for ms_name, part in parts.items()}
+    time_map, frequency_map, polarization_map = {}, {}, {}
+    for ms_name, part in parts.items():
+        shape = [part.sizes[dim] for dim in VISIBILITY_DIMS]
+        # What the degridder leaves out stays NaN.
+        part["VISIBILITY_CYCLE_MODEL"] = xr.DataArray(
+            np.full(shape, np.nan, dtype=np.complex128), dims=VISIBILITY_DIMS
+        )
+        time_map[ms_name] = np.zeros(part.sizes["time"], dtype=np.int64)
+        frequency_map[ms_name] = np.zeros(part.sizes["frequency"], dtype=np.int64)
+        polarization_map[ms_name] = polarization_index(part.polarization.values)
+    channel_factor = None
+    if tables is not None:
+        frequency_map, channel_factor = tables
+        channel_factor = {name: of_ms[None] for name, of_ms in channel_factor.items()}
+    degrid_measurement_sets(
+        "aw_projection",
+        parts,
+        image,
+        gcf_xds,
+        planes,
+        time_map,
+        frequency_map,
+        polarization_map,
+        ms_data_group_in_name,
+        "cycle_model",
+        {"correlated_data": "VISIBILITY_CYCLE_MODEL"},
+        True,
+        # The table sets the size of the uv grid.
+        None,
+        processing_function_threads,
+        "Predicted faint pixels of the sky model with a degridder.",
+        channel_factor=channel_factor,
+        fft_backend=fft_backend,
+        kernels=kernels,
+    )
+    visibilities = {
+        ms_name: part.VISIBILITY_CYCLE_MODEL.values for ms_name, part in parts.items()
+    }
+    for part in parts.values():
+        release_data_tree(part)
+    return visibilities
 
 
 def degridder_bytes(
@@ -482,6 +544,24 @@ class Degridder:
         }
         return parts, _image(self.sky_model), responses, self.ms_data_group
 
+    def _make_tables(self, arguments, table_frequency, is_interpolated=False):
+        """The tables of the beams at some frequencies, for the data of :meth:`_select`."""
+        start = time.time()
+        parts, image, responses, _ = arguments
+        gcf_xds = make_aw_term(
+            *arguments,
+            mueller_selection=self.mueller_selection,
+            tolerance=self.tolerance,
+            beam_radius=radius_for_predictions(
+                parts, image, responses, table_frequency, self.tolerance, self.threads
+            ),
+            table_frequency=table_frequency,
+            is_interpolated=is_interpolated,
+            processing_function_threads=self.threads,
+        )
+        self.timing["T_degridder_table"] += time.time() - start
+        return gcf_xds
+
     def _add_with_tables(
         self, visibilities, channel, pixels, planes, table_frequency, channels
     ):
@@ -491,19 +571,8 @@ class Degridder:
         Returns the ``[4]`` sums of squares of the error, the size of the tables, and the
         largest distance of a channel from its table.
         """
-        start = time.time()
-        parts, image, responses, _ = arguments = self._select(channels)
-        gcf_xds = make_aw_term(
-            *arguments,
-            mueller_selection=self.mueller_selection,
-            tolerance=self.tolerance,
-            beam_radius=radius_for_predictions(
-                parts, image, responses, table_frequency, self.tolerance, self.threads
-            ),
-            table_frequency=table_frequency,
-            processing_function_threads=self.threads,
-        )
-        self.timing["T_degridder_table"] += time.time() - start
+        parts, image, *_ = arguments = self._select(channels)
+        gcf_xds = self._make_tables(arguments, table_frequency)
 
         start = time.time()
         predicted = self._degrid(parts, image, gcf_xds, planes)
@@ -546,16 +615,13 @@ class Degridder:
             found = self._degrid(
                 {ms_name: part}, _image(lattice), gcf_xds, planes_of_lattice
             )[ms_name][0, :, 0]
-            is_known = is_used & np.isfinite(found)
-            squares += [
-                np.sum(np.abs(values) ** 2, where=is_known, dtype=np.float64)
-                for values in (
-                    found - exact,
-                    exact,
-                    predicted[ms_name][i_time, baselines, i_channel],
-                    visibilities[ms_name][i_time, baselines, number],
-                )
-            ]
+            squares += _sums_of_squares(
+                is_used,
+                found,
+                exact,
+                predicted[ms_name][i_time, baselines, i_channel],
+                visibilities[ms_name][i_time, baselines, number],
+            )
         self.timing["T_degridder_error"] += time.time() - start
         return squares, gcf_xds.A_TERM.nbytes, max(map(np.max, distance.values()))
 
@@ -601,8 +667,8 @@ class Degridder:
             )
             yield ms_name, i_time, i_channel, baselines, is_used[baselines]
 
-    def warn_of_error(self, measured, image_frequency, flux_of_pixels):
-        """Tell the user if the degridder has more error in the visibilities than its
+    def warning_of_error(self, measured, image_frequency, flux_of_pixels):
+        """What to tell the user if the degridder has more error in the visibilities than its
         tolerance.
 
         Parameters
@@ -615,14 +681,14 @@ class Degridder:
 
         Returns
         -------
-        bool
-            Whether there was a warning.
+        str or None
+            ``None`` if the error is small enough.
         """
         # NaN where nothing was measured.
         of_all = np.nan_to_num(measured["error"] * measured["share"])
         channel = int(np.argmax(of_all))
         if of_all[channel] <= _ERROR_WARNING * self.tolerance:
-            return False
+            return None
         error = measured["error"][channel]
         pointing, angle, diameter = _differences_of_antennas(self.data, self.ps_xdt)
         # What the pointings do, from exact visibilities: the first term is there for beams
@@ -647,18 +713,17 @@ class Degridder:
                 "of the pointings and of the parallactic angles of two antennas"
             )
         faint, total = (of_model[channel, 0] for of_model in flux_of_pixels)
-        logger.warning(
+        return (
             "The degridder predicts the faint pixels of the sky model with an error of "
-            f"{error:.1e} of their visibilities (rms), {of_all[channel]:.1e} of all, in "
-            f"channel {channel} of the image. These pixels have {faint:.3g} Jy of the "
-            f"{total:.3g} Jy in the pixels of the model in Stokes {self.sky_model.stokes[0]}. "
-            f"{reason}. They differ by {np.degrees(pointing) * 3600.0:.2g} arcsec and "
+            f"{error:.1e} of their visibilities (rms), {of_all[channel]:.1e} of all, at "
+            f"{image_frequency[channel] / 1e9:.6g} GHz. These pixels have {faint:.3g} Jy of the "
+            f"{total:.3g} Jy in the pixels of the model in Stokes {self.sky_model.stokes[0]}. {reason}. "
+            f"They differ by {np.degrees(pointing) * 3600.0:.2g} arcsec and "
             f"{np.degrees(angle):.2g} degrees (rms), and the data are up to "
             f"{measured['table_distance'] / 1e6:.3g} MHz from the frequency of their "
             "table. A larger n_dft_pixels in visibility_prediction_params takes more "
             "pixels to the exact direct sum, and predict='dft' takes all."
         )
-        return True
 
 
 def _differences_of_antennas(data, ps_xdt):
@@ -805,13 +870,20 @@ def _sky_on_a_lattice(sky_model, channel, pixels, steps, processing_function_thr
         of_rows[:, rows] = np.add.reduceat(flux, first[1], axis=2)
 
     for_row_blocks(add, pixels.shape, processing_function_threads)
+    return _model_on_a_lattice(
+        np.add.reduceat(of_rows, first[0], axis=1), sky_model, steps
+    )
+
+
+def _model_on_a_lattice(planes, sky_model, steps):
+    """The sums ``planes``, ``[4, n_l, n_m]`` in Jy, over ``steps[0] x steps[1]`` pixels of a
+    sky model as one with one channel. The place of a sum is the middle of its pixels."""
     l, m = (  # noqa: E741
-        axis[0] + (axis[1] - axis[0]) * (numbers + step // 2)
-        for axis, numbers, step in zip(
-            (sky_model.l, sky_model.m), first, steps, strict=True
+        axis[0] + (axis[1] - axis[0]) * (step * np.arange(n) + step // 2)
+        for axis, n, step in zip(
+            (sky_model.l, sky_model.m), planes.shape[1:], steps, strict=True
         )
     )
-    planes = np.add.reduceat(of_rows, first[0], axis=1)
     # The middle can be outside of the celestial sphere.
     planes[:, l[:, None] ** 2 + m**2 >= 1.0] = 0.0
     return SkyModel(
@@ -836,6 +908,18 @@ def _baselines_of_all_antennas(antenna1, antenna2, is_used):
         for antenna in np.unique(pairs)
     ]
     return np.unique(np.concatenate(chosen))
+
+
+def _sums_of_squares(is_used, found, exact, of_pixels, of_all):
+    """``[4]``, for a part of the data: the sums of the squares of the error, of the direct
+    sum, of the pixels of the degridder and of all pixels."""
+    is_known = is_used & np.isfinite(found)
+    return np.array(
+        [
+            np.sum(np.abs(values) ** 2, where=is_known, dtype=np.float64)
+            for values in (found - exact, exact, of_pixels, of_all)
+        ]
+    )
 
 
 def _root_of_ratio(numerator, denominator):

@@ -10,6 +10,11 @@ from astroviper.distributed_applications.imaging.continuum_task_memory import (
     continuum_stage_bytes,
     divide_continuum_work,
 )
+from tests.unit.processing_functions.imaging.exact_small_continuum import (
+    FIXED_BEAM_MODELS,
+    SCALING_BEAM_MODELS,
+)
+from tests.unit.processing_functions.imaging.exact_small_field import beam_dataset
 
 GIB = 1024**3
 MB = 10**6
@@ -35,14 +40,29 @@ def of_process(n_threads=1):
 def image(n_pixels, stokes="IQUV", width=38):
     """``width`` arcmin in each direction."""
     axis = (np.arange(n_pixels) - n_pixels // 2) * np.pi / 180 * width / 60 / n_pixels
-    return xr.Dataset(coords={"l": -axis, "m": axis, "polarization": list(stokes)})
+    return xr.Dataset(
+        coords={
+            "frequency": np.linspace(2.05e9, 3.95e9, 8),
+            "l": -axis,
+            "m": axis,
+            "polarization": list(stokes),
+        }
+    )
+
+
+def beam_models(models):
+    return [beam_dataset(model, "circular", np.inf) for model in models]
 
 
 def config(n_terms=2, has_regions=True, **options):
     """The parameters of a run with the default automatic mask, in a Dask cluster."""
     return {
+        "imager": "continuum_mvc_wide_field",
         "image_params": {"n_taylor_terms": n_terms, "fft_padding": 1.2},
         "gridder": "anti_alias",
+        "gridding_kernel_params": None,
+        "beam_models": beam_models(SCALING_BEAM_MODELS),
+        "beam_params": None,
         "deconvolver": "mtmfs",
         "cycle_control_params": {"psf_region_size": 1.532e-3 if has_regions else None},
         "imaging_weights_params": {"weighting": "natural"},
@@ -50,6 +70,8 @@ def config(n_terms=2, has_regions=True, **options):
         "auto_mask_params": {},
         "restore": True,
         "restoration_output": "both",
+        "restoring_beam": None,
+        "visibility_prediction_params": {"predict": "dft"},
         "single_precision_image": True,
         "processing_function_threads": 2,
         "fft_backend": "scipy",
@@ -62,9 +84,11 @@ def config(n_terms=2, has_regions=True, **options):
     }
 
 
+LARGER_BEAM = {"restoring_beam": [2.4e-4, 2.4e-4, 0.0]}
 # The largest resident memory in MB of one task in each of STAGES, above its process, of runs of
 # image_continuum_single_field with few visibilities and the setting of Dask's workers
-# (MALLOC_TRIM_THRESHOLD_).
+# (MALLOC_TRIM_THRESHOLD_). In the residual update the task has the sum of an earlier image
+# channel.
 PEAKS = [
     (1024, "IQUV", {}, (43.9, 54.5, 36.2, 123.2, 116.9, 83.4)),
     (2048, "IQUV", {}, (106.5, 182.9, 97.8, 475.0, 360.4, 326.7)),
@@ -86,6 +110,14 @@ PEAKS = [
         (176.0, 250.3, None, 543.8, 645.4, 462.3),
     ),
     (2048, "IV", {}, (103.5, 149.1, 96.2, 205.2, 207.1, 242.3)),
+    (1024, "IQUV", LARGER_BEAM, (45.3, 61.6, 51.5, 121.8, 116.8, 91.6)),
+    (
+        1024,
+        "IQUV",
+        {**LARGER_BEAM, "n_terms": 3},
+        (61.2, 100.1, 66.1, 145.1, 146.9, 131.7),
+    ),
+    (2048, "IQUV", LARGER_BEAM, (170.2, 217.3, 112.3, 473.9, 350.4, 358.7)),
     (
         1024,
         "IQUV",
@@ -116,6 +148,18 @@ PEAKS = [
         {"gridder": "w_projection"},
         (229.9, 179.5, 108.3, 480.1, 354.4, 323.6),
     ),
+    (
+        1024,
+        "IQUV",
+        {"gridder": "aw_projection"},
+        (58.2, 53.9, 49.7, 83.9, 115.7, 83.4),
+    ),
+    (
+        2048,
+        "IQUV",
+        {"gridder": "aw_projection"},
+        (229.4, 182.5, 111.5, 315.9, 349.8, 327.1),
+    ),
 ]
 
 
@@ -131,6 +175,61 @@ def test_the_estimates_are_upper_limits_near_the_peaks(
             continue
         assert peak * MB <= estimates[stage], stage
         assert of_process() + estimates[stage] <= 1.3 * (PROCESS + peak * MB), stage
+
+
+@pytest.mark.parametrize(
+    "n_pixels, of_setup, of_residual_update",
+    [(1024, 69.4, 225.0), (2048, 228.6, 822.2)],
+)
+def test_the_estimate_with_tables_of_jones_matrices_is_an_upper_limit(
+    n_pixels, of_setup, of_residual_update
+):
+    """The tables are read for each image channel. Those of these runs are smaller than the
+    largest that the estimate counts."""
+    img_xds = image(n_pixels)
+    options = {
+        "gridder": "aw_projection",
+        "beam_models": beam_models(FIXED_BEAM_MODELS),
+        "gridding_kernel_params": {"mueller_selection": list(range(16))},
+    }
+    of_round_beam, of_tables = (
+        continuum_stage_bytes(img_xds, config(**of_run), 4)
+        for of_run in ({"gridder": "aw_projection"}, options)
+    )
+    assert max(of_round_beam["setup"], of_setup * MB) < of_tables["setup"]
+    assert of_residual_update * MB < of_tables["residual update"]
+    assert of_round_beam["residual update"] < of_tables["residual update"]
+
+
+# One data channel in an image channel, which is a frequency of the tables, or three channels
+# with two tables.
+@pytest.mark.parametrize(
+    "n_pixels, peak", [(1024, 290.3), (1024, 473.4), (2048, 508.2)]
+)
+def test_the_estimate_of_the_degridder_is_an_upper_limit(n_pixels, peak):
+    """The degridder predicts the whole sky model of these runs, with two beam models. Their
+    tables are smaller than the largest that the estimate counts: it takes ``w`` of any size."""
+    img_xds = image(n_pixels)
+    options = {
+        "beam_models": beam_models(FIXED_BEAM_MODELS),
+        "visibility_prediction_params": {
+            "n_dft_pixels": 0,
+            "convolution_function_tolerance": 1e-3,
+        },
+        "cycle_control_params": {
+            "psf_region_size": 1.532e-3,
+            "max_cycles": 2,
+            "max_iter": -1,
+            "max_iter_per_cycle": 20,
+        },
+    }
+    estimates = [
+        continuum_stage_bytes(img_xds, config(**of_run), 4, n_row=144)[
+            "residual update"
+        ]
+        for of_run in ({}, options)
+    ]
+    assert max(estimates[0], peak * MB) < estimates[1]
 
 
 def measurement_set(n_time, n_baseline, n_channel):
@@ -209,7 +308,7 @@ def test_three_epochs_of_vlass_fit_into_12_gb():
 def simple_sizes(monkeypatch):
     """The images of a residual update take 4 GB, and all data of an image channel 8 GB."""
 
-    def of_stages(img_xds, config, n_correlations, n_planes_at_once=None):
+    def of_stages(img_xds, config, n_correlations, n_planes_at_once=None, **_):
         n_planes = n_planes_at_once or config["processing_function_threads"]
         return {
             "setup": GB,

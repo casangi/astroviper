@@ -128,7 +128,9 @@ parameters. `transform_polarization_basis` converts between the two.
   `normalization_at_restoring_beam` has the matrices for them and for their noise, from the
   values that the PSFs of the image have at their centre after the same convolution
   (`peaks_at_restoring_beam`). Without this the index of a source that is only in the
-  residual is wrong by -0.4 for 1.1 times the beam and by -1.7 for 2.2 times.
+  residual is wrong by -0.4 for 1.1 times the beam and by -1.7 for 2.2 times. It needs all
+  Taylor orders of these PSFs, of which the setup of an image with regions makes only the
+  first if it gets no `restoring_beam`.
 
 ## The exact PSF subtraction
 
@@ -182,7 +184,16 @@ parallactic angle. A cube and a continuum image (`ImagerContinuumMvcWideField`, 
   image after the other, and at most 2 GiB of them are in the memory, unless one
   alone has more (`groups_of_tables`).
 - `predict_taylor_sky.py` predicts a sky with Taylor terms, a list of pixels in the
-  place of an image cube, always with the exact sum.
+  place of an image cube, with the flux densities of each channel of the data. Its
+  degridder (`degrid_taylor_sky.py`) makes the image of the sky at one channel after the
+  other. It has tables at some frequencies only, and a channel takes the two beside it
+  with the weights of a linear interpolation. The beams themselves give these
+  frequencies (`groups_of_tables(..., is_interpolated=True)`): with a fixed distance the
+  error is larger than the tolerance where a beam model has a bend, which is at each of
+  its own frequencies. The two tables of a channel have at most 2 GiB together.
+- The default of `n_dft_pixels` depends on the visibilities of a whole channel
+  (`resolve_visibility_prediction_params`). So the check of the application finds it, and
+  all tasks get the same number.
 - Strong sources outside of the image are subtracted from the data before the
   cycles (`simulation/subtract_sky_components.py`): the model has only the pixels
   of the image, and their sidelobes would stop the cycles.
@@ -302,6 +313,14 @@ and adds them to sums:
   the setup has the arguments of `make_taylor_normalization`, which refuses others.
 - `TAYLOR_SKY_SUM` has the moments of the residual times the weights, without a division
   by the beam. The images of Taylor terms are made from it once, after the sum.
+- A gridder that applies the beams (`aw_projection`, `a_projection`) gets its tables once
+  for each image channel, from all data of it (`make_gridder_tables`), with the size of the
+  uv grid (`keep_uv_grid`). Each residual update of these data, or of a part of them, takes
+  these (`setup_products["gcf_xds"]`). Then the sums of the parts are those of all data to
+  1e-7. With tables from its own data a half of them differs by 2.5e-6: another mean of the
+  antennas gives another round beam, and another grid other errors of the interpolation. The
+  images have this beam already, so the sums over the channels are without it
+  (`applies_beam` of `make_taylor_setup_sums`).
 - `CHI_SQUARED`, `CHI_SQUARED_IMAGING` and `N_VALID` count the samples that the gridder
   uses, of all correlations, for each image channel. For the right sky model and right
   weights the first one is twice the number.

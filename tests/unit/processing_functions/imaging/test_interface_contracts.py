@@ -466,6 +466,7 @@ BEAMS_OF_THE_SETUP = {
     "beam_params": "refused",
     "taylor_setup_sums_xds": "refused",
     "psf_region_size": "refused",
+    "restoring_beam": "refused",
 }
 # The arguments of each imager method that do not reach a stage function
 # under their own names: "unused"; "refused", every value but ``None`` is an
@@ -521,6 +522,7 @@ NOT_FORWARDED = {
             "observed_visibility_grid_xds": "unused",
             "sky_xds": "refused",
             "setup_products": "refused",
+            "visibility_prediction_params": "refused",
         },
         "prepare_combine": {
             "img_xds": "read",
@@ -578,6 +580,7 @@ NOT_FORWARDED = {
             "observed_visibility_grid_xds": "as observed_grid_xds",
             "sky_xds": "refused",
             "setup_products": "refused",
+            "visibility_prediction_params": "refused",
         },
         "prepare_combine": {
             "gridder": "read",
@@ -621,6 +624,7 @@ NOT_FORWARDED = {
             "image_data_variables_keep": "unused",
             "make_primary_beam_taylor": "unused",
             "input_checked": "read",
+            "restoring_beam": "read",
         },
         "residual_update": {
             "model_uv_xds": "unused",
@@ -1483,7 +1487,7 @@ def _wide_field_residual_update(stages):
     _continuum_residual_update(stages)
     grid_df = pd.DataFrame()
     stages.replace(UV_GRID, "uv_grid_of_image", _Token("uv grid"))
-    stages.replace(TAYLOR_PREDICTION, "predict_taylor_sky", 0.4)
+    stages.replace(TAYLOR_PREDICTION, "predict_taylor_sky", {"T_degrid": 0.4})
     stages.replace(RESIDUAL_VISIBILITIES, "residual_visibilities_to_grid", ("ps", 0.5))
     stages.replace(CHI_SQUARED, "add_chi_squared", None)
     stages.replace(TAYLOR_SUMS, "add_sum_of_weights", None)

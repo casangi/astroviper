@@ -3239,7 +3239,8 @@ def record_gridded_prediction(imaging_dict, setup_products):
     ``gridded_model_flux`` is the sum of the pixels of the plane that went through the
     degridder in the residual update, 0 if there was none, and
     ``gridded_prediction_error`` the error of the degridder in the channel, NaN where
-    nothing was measured. Without beam models nothing is recorded.
+    nothing was measured. A continuum image has the largest of all parts of the data.
+    Without beam models nothing is recorded.
 
     Parameters
     ----------
@@ -3248,7 +3249,7 @@ def record_gridded_prediction(imaging_dict, setup_products):
     setup_products : dict
         The products of the setup, with what the residual update has added.
     """
-    if "antenna_responses" not in setup_products:
+    if not {"antenna_responses", "taylor_normalization_xds"} & setup_products.keys():
         return
     flux = setup_products.get("gridded_model_flux")
     error = setup_products.get("gridded_prediction_error")

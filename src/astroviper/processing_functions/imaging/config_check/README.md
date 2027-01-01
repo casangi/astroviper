@@ -76,8 +76,8 @@ A mosaic images all fields of its input and refuses a name.
 backend. `primary_beam_limit` accepts the inclusive interval `[0.0, 1.0]`.
 
 A gridder that applies a beam to the data (`applies_beam`: `aw_projection`,
-`a_projection`) needs `beam_models`. Functions without this parameter (the
-continuum, the PSF alone) refuse it. `check_wide_field_params` compares the
+`a_projection`) needs `beam_models`. A function without this parameter, such as that
+of the PSF alone, refuses it. `check_wide_field_params` compares the
 `mueller_selection` of its `gridding_kernel_params` with the receptors: linear
 ones need all 16 elements. `check_wide_field_data` refuses Jones matrices that
 depend on the elevation, a selection without the elements that take each
@@ -192,9 +192,7 @@ the data:
   and whether there are `beam_models`. `image_params['taylor_variable']` can be other
   than `'frequency'` only with beam models. What has no use with them must have its
   default: the model update approximation and the memory modes of MVC, the cache, the
-  acceleration, the keys of the round primary beam in `image_params`. A gridder that
-  applies a beam is refused, and so is every `visibility_prediction_params` other than
-  `{"predict": "dft"}`: the sky model is predicted with the direct sum.
+  acceleration, the keys of the round primary beam in `image_params`.
 - `check_wide_field_data` compares the data with the image, before anything
   changes. It needs one phase centre, at the centre of the image to 0.01 cell. A
   gridder with `applies_w_term = False` is refused if it leaves out more than 0.16
@@ -223,7 +221,12 @@ gridder with `mueller_selection`: `predict="gridded"` is refused where there can
 none, and `None` takes the exact sum there. The check of the data also computes how large
 the table would be, with the beams at the lowest frequency of the image. If the model
 can have more than `n_dft_pixels` (`most_model_pixels`) and there can be no table, a
-warning says why. The record says which prediction it is (`prediction`).
+warning says why. The record says which prediction it is (`prediction`), and with how many
+pixels in the exact sum (`n_dft_pixels`). The default of this number depends on the
+visibilities of a whole channel, which only this check knows: `prediction_params_of_tasks`
+takes it from the record for all tasks. A continuum image needs two tables at a time, at the
+frequency of each of its channels. If one channel can have none, the whole run takes the
+exact sum.
 
 A mosaic (`mosaic.py`, called from these two checks) has other rules:
 

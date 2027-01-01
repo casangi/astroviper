@@ -1386,11 +1386,14 @@ def image_cube_single_field(
           ``(ba, dc)``, and if the tables at one frequency need more than 2 GiB: for
           many beam models, or for a beam that ends with an edge, as beam polynomials
           do, with a small tolerance.
-        - ``n_dft_pixels`` (default 1000000): with fewer pixels the degridder is not
-          used. For one channel of the VLASS (303000 visibilities, an image of 7200 x
-          7200 pixels, 4 threads) the sum with its fast kernel takes about as long for
-          this number as the degridder. With the reference kernel this is so for 60000
-          pixels, and in a smaller image for fewer, too. 0: no sum.
+        - ``n_dft_pixels``: with fewer pixels the degridder is not used. ``None``
+          (default): 1000000, or fewer if these pixels times the visibilities of a
+          channel of the data are more than 3.1e11. For one channel of the VLASS
+          (303000 visibilities, an image of 7200 x 7200 pixels, 4 threads) the sum with
+          its fast kernel takes about as long for 1000000 pixels as the degridder. With
+          the reference kernel this is so for 60000 pixels, and in a smaller image for
+          fewer, too. 0: no sum. The attribute ``measurement_equation`` of the image
+          has the number.
         - ``convolution_function_tolerance`` (default 1e-4, 3e-5 to 1e-2): the error
           of the degridder, rms, in units of the visibilities of its pixels. It sets
           the steps, the support and the radius of the tables of the beams, and their
@@ -2166,12 +2169,18 @@ def run_cube_imaging(
         from astroviper.node_tasks.imaging.config_check import (
             preflight_wide_field_inputs,
         )
+        from astroviper.processing_functions.imaging.config_check.wide_field import (
+            prediction_params_of_tasks,
+        )
 
         start = time.time()
         measurement_equation, phase_centers, integrations = preflight_wide_field_inputs(
             ps_xdt, img_xds, {**locals(), "clean_mask": clean_mask_array}, mode=mode
         )
         img_xds.attrs["measurement_equation"] = measurement_equation
+        input_params["visibility_prediction_params"] = prediction_params_of_tasks(
+            visibility_prediction_params, measurement_equation
+        )
         if "psf_region_size" in measurement_equation:
             input_params["cycle_control_params"] = {
                 **cycle_control_params,

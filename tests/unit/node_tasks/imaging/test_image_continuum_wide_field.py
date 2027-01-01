@@ -8,8 +8,10 @@ import astroviper.node_tasks.imaging as nodes
 from astroviper.node_tasks.imaging.image_continuum_wide_field import data_blocks
 from astroviper.node_tasks.imaging.task_input import make_task_image
 from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+from astroviper.utils.io.continuum_cache import replace_cache_group
 from astroviper.utils.io.image_store import write_zarr_image_store
 from tests.unit.processing_functions.imaging import exact_small_continuum as continuum
+from tests.unit.processing_functions.imaging.exact_small_field import beam_dataset
 
 IMAGER = "continuum_mvc_wide_field"
 GRIDDER = "direct_fourier_transform"
@@ -131,6 +133,7 @@ def set_up(arguments, **options):
         arguments["image_params"], image_channel["task_coords"], "circular"
     ).assign_coords(polarization=list("IQUV"))
     write_zarr_image_store(empty_xds, arguments["image_store"], overwrite=True)
+    replace_cache_group(arguments["image_store"], "gridder_tables")
     return nodes.continuum_wide_field_setup_append_node(
         setup(arguments, tasks_of(1), **options), append_params(arguments)
     )
@@ -195,6 +198,37 @@ def test_the_blocks_of_a_gridder_with_a_kernel(arguments, of_setup):
     assert_same_sums(found, expected, 0.0)
     found = update(arguments, DIVISIONS["blocks"], of_setup[True])
     assert_same_sums(found, expected, 1.2e-4)
+
+
+@pytest.mark.parametrize("has_jones_matrices", [False, True])
+@pytest.mark.parametrize("single, tolerance", [(True, 1e-6), (False, 1e-12)])
+def test_the_blocks_of_a_gridder_with_a_beam(
+    arguments, tmp_path, has_jones_matrices, single, tolerance
+):
+    """The setup keeps one set of tables for each image channel. Made for each block, their
+    round beam would have the weights of the block, and those of Jones matrices the number of
+    its values of w: this changed the sums by 2.5e-6."""
+    arguments = {
+        **arguments,
+        "gridder": "aw_projection",
+        "gridding_kernel_params": {"mueller_selection": list(range(16))}
+        if has_jones_matrices
+        else None,
+        "beam_models": [
+            beam_dataset(model, "circular", np.inf)
+            for model in continuum.FIXED_BEAM_MODELS
+        ],
+        "image_store": str(tmp_path / "field.img.zarr"),
+        "single_precision_image": single,
+    }
+    of_setup = set_up(arguments)
+    expected = setup(arguments, tasks_of(1))
+    assert_same_sums(setup(arguments, tasks_of(2)), expected, tolerance, True)
+    sky_xds = continuum.sky(of_setup["static_xds"], SOURCES)
+    expected = update(arguments, tasks_of(1), of_setup, sky_xds)
+    for tasks in DIVISIONS.values():
+        found = update(arguments, tasks, of_setup, sky_xds)
+        assert_same_sums(found, expected, tolerance)
 
 
 def test_the_effects_of_a_measurement(arguments, tmp_path):

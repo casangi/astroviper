@@ -43,7 +43,7 @@ def five_sources(tmp_path_factory):
 @pytest.fixture(scope="module")
 def run(five_sources, tmp_path_factory):
     """The first cycles of this field, with two tasks in a graph. One beam model is a
-    dataset, the other a path."""
+    dataset, the other a path. The scans can have any intent."""
     image_store = str(tmp_path_factory.mktemp("run") / "field.img.zarr")
     _, path = five_sources["beam_models"]
     model = continuum.SCALING_BEAM_MODELS[0]
@@ -54,6 +54,7 @@ def run(five_sources, tmp_path_factory):
             "max_cycles": N_CYCLES,
         },
         "thread_info": {"n_threads": N_TASKS, "memory_per_thread": 2.0},
+        "scan_intents": None,
     }
     result = image_continuum_single_field(
         **{**five_sources, **changes},
@@ -173,3 +174,123 @@ def test_the_record_of_a_run(run, five_sources):
     assert len(measured) == len(stages) - 1  # The sums are added in all of the graphs.
     assert (measured > 0).all()
     assert result["timing_distributed_application"]["T_total"] > 0.0
+
+
+def test_the_faint_pixels_through_the_degridder(tmp_path):
+    """The images differ from those with the direct sum by its error. This has no part from
+    the pointing errors here, because the degridder takes the mean of two antennas."""
+    arguments = continuum.write_wide_field(
+        tmp_path, SOURCES, n_taylor_terms=N_TERMS, models=continuum.FIXED_BEAM_MODELS
+    )
+    controls = {**continuum.CYCLE_CONTROLS, "max_cycles": N_CYCLES}
+
+    def image(name, prediction):
+        result = image_continuum_single_field(
+            **{**arguments, "cycle_control_params": controls},
+            image_store=str(tmp_path / f"{name}.img.zarr"),
+            image_data_variables_keep=["sky_model", "sky_residual", "primary_beam"],
+            thread_info={"n_threads": N_TASKS, "memory_per_thread": 4.0},
+            pointing="phase_center",
+            visibility_prediction_params=prediction,
+        )
+        return result, result["image"].load()
+
+    summed, exact = image("exact", None)
+    tolerance, n_dft_pixels = 1e-3, 2
+    gridded, found = image(
+        "gridded",
+        {"n_dft_pixels": n_dft_pixels, "convolution_function_tolerance": tolerance},
+    )
+    equation = gridded["measurement_equation"]
+    assert equation["n_dft_pixels"] == n_dft_pixels
+    assert equation["prediction"].endswith("a tolerance of 0.001 for the others")
+    assert summed["measurement_equation"]["n_dft_pixels"] == 1_000_000
+    # The brightest pixels of any Stokes parameter in the band, here those of Stokes I.
+    model = found.SKY_MODEL.values[0].copy()
+    brightest = np.argsort(np.abs(model[0, 0]), axis=None)[-n_dft_pixels:]
+    model[..., brightest // model.shape[-1], brightest % model.shape[-1]] = 0.0
+    assert np.count_nonzero(model[0, 0]) == 2
+    for polarization in range(4):
+        fields = gridded["residual_statistics"][Key(0, polarization, 0)]
+        flux = fields["gridded_model_flux"][-1]
+        assert flux == pytest.approx(model[0, polarization].sum(), abs=1e-6)
+        # A part of these visibilities. The tolerance is one of the peak of the beam, and at the
+        # two pixels the beam has 0.1 and less at the highest frequency.
+        assert 0.0 < fields["gridded_prediction_error"] < 10.0 * tolerance
+    for name in ("SKY_MODEL", "SKY_RESIDUAL"):
+        difference = np.abs(found[name] - exact[name]).max().item()
+        assert 0.0 < difference < tolerance * model[0, 0].sum(), name
+
+
+def test_a_gridder_that_applies_the_beams(five_sources, tmp_path):
+    """All blocks of the data use the tables that the setup has made. After ten model updates
+    the residual is below 1e-6 of the brightest source, and the restored terms are those of the
+    true sky."""
+    n_cycles = 10
+    result = image_continuum_single_field(
+        **{
+            **five_sources,
+            "cycle_control_params": {
+                **five_sources["cycle_control_params"],
+                "max_cycles": n_cycles,
+            },
+        },
+        image_store=str(tmp_path / "field.img.zarr"),
+        gridder="aw_projection",
+        thread_info={"n_threads": N_TASKS, "memory_per_thread": 2.0},
+    )
+    assert result["n_cycles"] == n_cycles
+    assert result["measurement_equation"]["gridder"] == "aw_projection"
+    img_xds = result["image"].load()
+    primary_beam = img_xds.PRIMARY_BEAM.values[0, 0, 0]
+    brightest = continuum.brightest_source(primary_beam, SOURCES)
+    seen = primary_beam > 0.1
+    assert np.abs(img_xds.SKY_RESIDUAL.values[0][..., seen]).max() < 1e-6 * brightest
+    found = img_xds.SKY_RESTORED_FLAT_NOISE.values[0]
+    error = np.abs(found - continuum.true_restored_terms(img_xds, SOURCES))
+    limits = np.array([1e-6, 1e-5]) * brightest
+    assert (error[..., seen].max(axis=(1, 2)) < limits).all()
+
+
+def test_a_larger_restoring_beam_with_regions(tmp_path):
+    """A source that is only in the residual keeps its flux density and its spectral index. For
+    this the setup makes all orders of the point spread function of the image, also where the
+    regions have their own. The antennas are three times as far apart as in the other tests, so
+    that the primary beam is nearly the same in the restoring beam."""
+    pixel, index = (58, 44), -0.7
+    ratio = np.array(continuum.WIDE_BAND) / continuum.REFERENCE_FREQUENCY
+    # The polynomial through the power law in all channels.
+    vandermonde = np.vander(ratio - 1.0, len(ratio), increasing=True)
+    terms = np.linalg.solve(vandermonde, ratio**index)
+    stokes = np.array([1.0, 0.1, -0.05, 0.02])
+    arguments = continuum.write_wide_field(
+        tmp_path,
+        ((pixel, np.multiply.outer(terms, stokes)),),
+        n_taylor_terms=3,
+        stretch=3.0,
+    )
+    controls = {**continuum.CYCLE_CONTROLS, "threshold": 10.0}
+    arguments["cycle_control_params"] = {**controls, "psf_region_size": 1.5e-3}
+
+    def image(**options):
+        image_store = str(tmp_path / f"field_{len(options)}.img.zarr")
+        result = image_continuum_single_field(
+            **arguments, image_store=image_store, **options
+        )
+        assert result["n_cycles"] == 0
+        assert result["taylor_terms"]["regions"]["n_psf_region"] > 1
+        return result["image"].load()
+
+    without = image()
+    fitted = without.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values.reshape(-1, 3)[0]
+    beam = fitted * [1.3, 1.3, 1.0]
+    larger = image(restoring_beam=beam.tolist())
+    found = larger.BEAM_FIT_PARAMS_SKY_RESTORED.values.reshape(-1, 3)[0]
+    np.testing.assert_allclose(found, beam)
+    assert [one.sizes["psf_taylor_order"] for one in (without, larger)] == [1, 5]
+    assert larger.ALPHA.values[(0, 0, *pixel)] == pytest.approx(index, abs=0.01)
+    found, expected = (
+        one.SKY_RESTORED_FLAT_SKY.values[(0, 0, slice(None), *pixel)]
+        for one in (larger, without)
+    )
+    np.testing.assert_allclose(found, expected, atol=2e-3)

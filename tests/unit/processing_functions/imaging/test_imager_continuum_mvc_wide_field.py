@@ -47,8 +47,8 @@ def stage(name, cycle):
             of_channel,
         )
     if name == "residual_update":
-        ps_xdt, antenna_responses = prepared["channels"][0]
-        products = {**products, "antenna_responses": antenna_responses}
+        ps_xdt, products_of_channel = prepared["channels"][0]
+        products = {**products, **products_of_channel}
         return (
             (ps_xdt, of_channel, None, PARAMS, False),
             {**options, "setup_products": products},

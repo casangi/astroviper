@@ -56,6 +56,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         beam_params=None,
         taylor_setup_sums_xds=None,
         psf_region_size=None,
+        restoring_beam=None,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_setup`: the Taylor PSFs and the primary beam at the reference frequency."""
         refuse_beam_model_products(
@@ -64,6 +65,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
             beam_params=beam_params,
             taylor_setup_sums_xds=taylor_setup_sums_xds,
             psf_region_size=psf_region_size,
+            restoring_beam=restoring_beam,
         )
         if not input_checked:
             from astroviper.processing_functions.imaging.config_check import (
@@ -192,12 +194,14 @@ class ImagerContinuumSingleField(ImagerContinuum):
         gridder="anti_alias",
         sky_xds=None,
         setup_products=None,
+        visibility_prediction_params=None,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.residual_update`: in a later cycle the model visibilities and the residual, then the Taylor grids."""
         refuse_beam_model_products(
             ImagerContinuumSingleField,
             sky_xds=sky_xds,
             setup_products=setup_products,
+            visibility_prediction_params=visibility_prediction_params,
         )
         if not input_checked:
             from astroviper.processing_functions.imaging.config_check import (

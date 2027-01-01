@@ -20,7 +20,13 @@
         "cycle_control_params": { "required": true, "type": ["dict"] },
         "gridder": {
             "type": ["str"],
-            "allowed": ["anti_alias", "w_projection", "direct_fourier_transform"]
+            "allowed": [
+                "anti_alias",
+                "w_projection",
+                "direct_fourier_transform",
+                "aw_projection",
+                "a_projection"
+            ]
         },
         "deconvolver": {
             "type": ["str"],
@@ -39,7 +45,7 @@
             "type": ["str"],
             "allowed": ["linear", "circular"]
         },
-        "scan_intents": { "type": ["list", "str"] },
+        "scan_intents": { "type": ["list", "str"], "nullable": true },
         "field_name": { "type": ["str"], "nullable": true },
         "clean_mask": { "type": ["str"], "nullable": true },
         "auto_mask_params": { "type": ["dict"], "nullable": true },

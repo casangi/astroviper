@@ -11,13 +11,17 @@ from astroviper.processing_functions.imaging.config_check import (
     check_driver_workflow,
     check_model_update,
     check_residual_update,
-    wide_field,
 )
 from astroviper.processing_functions.imaging.config_check.wide_field import (
     check_image_channel_width,
+    check_wide_field_data,
+    prediction_params_of_tasks,
 )
 from astroviper.processing_functions.imaging.residual_update_continuum_wide_field import (
     continuum_wide_field_setup,
+)
+from astroviper.processing_functions.imaging.utils.cycle_control import (
+    complete_cycle_control_params,
 )
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     calculate_frequency_boundaries,
@@ -83,7 +87,8 @@ def test_the_accepted_parameters():
         ({"cache_directory": "cache"}, "cache_directory must be None with beam_models, got 'cache'"),
         ({"clear_cache": False}, "clear_cache must be True with beam_models, got False"),
         ({"cycle_acceleration": "cg_polish"}, "cycle_acceleration must be 'none' .* 'cg_polish'"),
-        ({"gridder": "aw_projection"}, "gridder='aw_projection' applies a beam .* cannot use it"),
+        ({"gridder": "aw_projection", "primary_beam_limit": 5e-3}, "must be at least 0.006 with gridder='aw_projection'"),
+        ({**WITHOUT, "gridder": "aw_projection"}, "gridder='aw_projection' applies a beam .* needs beam_models"),
     ],
 )  # fmt: skip
 def test_parameters_that_are_refused(changed, message):
@@ -234,11 +239,52 @@ def test_data_that_are_refused(observed, image_frequency, factor, options, messa
         _setup(ms_xdt, image_frequency, **options)
 
 
-def test_the_image_channels_and_the_terms(observed, caplog, monkeypatch):
+def test_the_record_tells_how_the_sky_model_is_predicted(observed, diagnostic_warnings):
+    """A data channel takes the tables at two frequencies. If there can be none for a channel
+    of the image, all tasks take the direct sum."""
+    fixed, turning = (
+        [field.beam_dataset(model, "circular", valid_radius=1.0) for model in models]
+        for models in (field.FIXED_BEAM_MODELS, field.BEAM_MODELS)
+    )
+
+    def check(beam_models, **params):
+        return check_wide_field_data(
+            {"ms_0": observed},
+            field.empty_image(
+                observed.polarization.values, frequency=observed.frequency.values
+            ),
+            {
+                "beam_models": beam_models,
+                "image_params": continuum.image_params(2, observed.frequency.values),
+                "cycle_control_params": complete_cycle_control_params(
+                    {"max_iter": 1000}, wide_field=True, deconvolver="mtmfs"
+                ),
+                "processing_set_data_group_name": "base",
+                "deconvolver": "mtmfs",
+                "visibility_prediction_params": params or None,
+            },
+            mode=CONTINUUM_SINGLE_FIELD,
+        )
+
+    assert check(fixed)["n_dft_pixels"] == 1_000_000
+    few = {"n_dft_pixels": 3, "convolution_function_tolerance": 1e-3}
+    record = check(fixed, **few)
+    assert record["prediction"].startswith("direct sum over the 3 brightest pixels")
+    without_tables = []
+    with diagnostic_warnings(match="predicts all pixels .* up to 3072, .*elevation"):
+        without_tables.append(check(turning, **few))
+    # The products of two beam models at one frequency fit into the memory with this
+    # tolerance. Those at two do not.
+    with diagnostic_warnings(match="up to 3072, .* at two frequencies .* 4 pair"):
+        without_tables.append(check(fixed, n_dft_pixels=3))
+    for record in without_tables:
+        assert record["prediction"] == "direct sum over the pixels of the sky model"
+        assert prediction_params_of_tasks(few, record) == {"predict": "dft"}
+
+
+def test_the_image_channels_and_the_terms(observed, caplog):
     """There must be as many image channels with data as terms, and the reference frequency
-    should be in the band. The image has a record of what its terms are, and that its model
-    visibilities are the direct sum for any number of pixels."""
-    monkeypatch.setitem(wide_field._VISIBILITY_PREDICTION_DEFAULTS, "n_dft_pixels", 0)
+    should be in the band. The image has a record of what its terms are."""
     params = continuum.image_params(3, [2.95e9, 3.1e9])
     with pytest.raises(ValueError, match="n_taylor_terms': 3"):
         continuum.prepare([observed.copy(deep=True)], params)
@@ -247,8 +293,8 @@ def test_the_image_channels_and_the_terms(observed, caplog, monkeypatch):
     params = {**params, "n_taylor_terms": 2, "reference_frequency": 2.5e9}
     img_xds, prepared = continuum.prepare([observed.copy(deep=True)], params)
     assert "Reference frequency is outside" in caplog.text
-    prediction = img_xds.attrs["measurement_equation"]["prediction"]
-    assert prediction == "direct sum over the pixels of the sky model"
+    # A residual update chooses how it predicts.
+    assert "prediction" not in img_xds.attrs["measurement_equation"]
     assert "degridder" not in caplog.text
     assert img_xds.attrs["imager"] == "continuum_mvc_wide_field"
     # Two terms go through the values of two image channels.
