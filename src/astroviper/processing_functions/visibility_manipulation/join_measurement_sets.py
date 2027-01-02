@@ -11,6 +11,8 @@ from astroviper.utils.index_slices import as_slice
 # What the imaging reads from the attributes of the channels: the observer of their
 # frequencies, their width, and the image channel that each one belongs to.
 _CHANNEL_ATTRIBUTES = ("observer", "channel_width", "image_frequency_boundaries")
+# The coordinate that tells which Measurement Set each time of a joined one comes from.
+_SOURCE_OF_TIME = "measurement_set_name"
 
 
 def join_measurement_sets(ps_xdt: xr.DataTree | dict[str, xr.DataTree]) -> xr.DataTree:
@@ -36,6 +38,8 @@ def join_measurement_sets(ps_xdt: xr.DataTree | dict[str, xr.DataTree]) -> xr.Da
         apart from what changes with the time. The channels must also have the same width
         and the same observer; the name of their spectral window can differ. The result is
         sorted by time and has the name and the attributes of the first of them. Its
+        coordinate ``measurement_set_name`` has the name of the one that each time comes
+        from (:func:`times_of_measurement_sets`). Its
         sub-datasets are ``antenna_xds`` and ``observation_geometry_xds``, which has the
         phase centre of each time. So it has no dataset of the fields. Every other
         Measurement Set is the one of ``ps_xdt``, without a copy of its variables. No data
@@ -53,18 +57,19 @@ def join_measurement_sets(ps_xdt: xr.DataTree | dict[str, xr.DataTree]) -> xr.Da
             raise KeyError(
                 f"The Measurement Set {ms_name!r} has no observation_geometry_xds."
             )
-        for _, parts in groups:
+        for names, parts in groups:
             if _differ_only_in_time(parts[0], ms_xdt):
                 parts.append(ms_xdt)
+                names.append(ms_name)
                 break
         else:
-            groups.append((ms_name, [ms_xdt]))
+            groups.append(([ms_name], [ms_xdt]))
     joined = xr.DataTree()
-    for ms_name, parts in groups:
+    for names, parts in groups:
         if len(parts) > 1:
-            move_into_tree(joined, ms_name, _join(parts))
+            move_into_tree(joined, names[0], _join(names, parts))
         else:
-            joined[ms_name] = parts[0]
+            joined[names[0]] = parts[0]
     if isinstance(ps_xdt, xr.DataTree):
         joined.attrs = copy.deepcopy(ps_xdt.attrs)
     for ms_xdt in joined.values():
@@ -73,6 +78,30 @@ def join_measurement_sets(ps_xdt: xr.DataTree | dict[str, xr.DataTree]) -> xr.Da
         for data_group in ms_xdt.attrs["data_groups"].values():
             data_group.pop("field_and_source", None)
     return joined
+
+
+def times_of_measurement_sets(ms_name, ms_xdt):
+    """Where the times of each original Measurement Set are in one of a joined processing set.
+
+    Parameters
+    ----------
+    ms_name : str
+    ms_xdt : xr.DataTree
+        A Measurement Set of the result of :func:`join_measurement_sets`, or any other one.
+
+    Returns
+    -------
+    dict of slice or numpy.ndarray
+        For the name of each original Measurement Set the places of its times, in their order.
+        Only ``{ms_name: slice(None)}`` for one that is not joined.
+    """
+    if _SOURCE_OF_TIME not in ms_xdt.coords:
+        return {ms_name: slice(None)}
+    source = ms_xdt.coords[_SOURCE_OF_TIME].values
+    return {
+        str(name): as_slice(np.flatnonzero(source == name))
+        for name in np.unique(source)
+    }
 
 
 def _differ_only_in_time(first, second):
@@ -128,8 +157,8 @@ def _data_groups(ms_xdt):
     }
 
 
-def _join(parts):
-    """One Measurement Set of parts that differ only in their times."""
+def _join(names, parts):
+    """One Measurement Set of parts that differ only in their times, and their ``names``."""
     time = np.concatenate([ms_xdt.time.values for ms_xdt in parts])
     # The place of each time of the parts, one after the other, in the result.
     place = np.empty(time.size, int)
@@ -152,6 +181,10 @@ def _join(parts):
         return xr.DataTree(first.drop_dims("time").assign(joined).assign_coords(coords))
 
     ms_xdt = join(parts)
+    source = np.empty(time.size, np.asarray(names).dtype)
+    for name, of_part in zip(names, places, strict=True):
+        source[of_part] = name
+    ms_xdt.coords[_SOURCE_OF_TIME] = ("time", source)
     ms_xdt["antenna_xds"] = xr.DataTree(
         parts[0]["antenna_xds"].to_dataset(inherit=False)
     )

@@ -88,6 +88,9 @@ def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):
 
     import numpy as np
 
+    from astroviper.processing_functions.visibility_manipulation.join_measurement_sets import (
+        times_of_measurement_sets,
+    )
     from astroviper.utils.io.continuum_cache import (
         stored_coordinate_indexer,
         write_cache_region,
@@ -115,50 +118,53 @@ def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):
             )
 
         weight = ms_xdt.dataset[weight_name]
-        if ms_name not in cache_root:
-            raise KeyError(f"No in-place weight cache exists for {ms_name!r}.")
-        ms_cache = cache_root[ms_name]
-        if CONTINUUM_WEIGHT_CACHE_VARIABLE not in ms_cache:
-            raise KeyError(
-                f"In-place weight array {CONTINUUM_WEIGHT_CACHE_VARIABLE!r} "
-                f"has not been initialized for {ms_name!r}."
-            )
-
-        target = ms_cache[CONTINUUM_WEIGHT_CACHE_VARIABLE]
-        dimensions = cache_array_dims(target)
-        if weight.dims != dimensions:
-            raise ValueError(
-                f"Calculated imaging-weight dimensions for {ms_name!r} are "
-                f"{weight.dims}; expected {dimensions}."
-            )
-
-        indexers = []
-        for dimension in dimensions:
-            if dimension not in weight.coords or dimension not in ms_cache:
+        # Those of a mosaic are joined, and each one has its own weights in the store.
+        for stored_name, times in times_of_measurement_sets(ms_name, ms_xdt).items():
+            weight_part = weight.isel(time=times, missing_dims="ignore")
+            if stored_name not in cache_root:
+                raise KeyError(f"No in-place weight cache exists for {stored_name!r}.")
+            ms_cache = cache_root[stored_name]
+            if CONTINUUM_WEIGHT_CACHE_VARIABLE not in ms_cache:
                 raise KeyError(
-                    f"Coordinate {dimension!r} required to write in-place "
-                    f"weights for {ms_name!r} is missing."
+                    f"In-place weight array {CONTINUUM_WEIGHT_CACHE_VARIABLE!r} "
+                    f"has not been initialized for {stored_name!r}."
                 )
-            indexers.append(
-                stored_coordinate_indexer(
-                    ms_cache[dimension][:],
-                    weight.coords[dimension].values,
-                    dimension,
-                )
-            )
 
-        write_cache_region(
-            io_engine,
-            target,
-            os.path.join(
-                image_store,
-                CONTINUUM_WEIGHT_CACHE_GROUP,
-                ms_name,
-                CONTINUUM_WEIGHT_CACHE_VARIABLE,
-            ),
-            indexers,
-            np.asarray(weight.values),
-        )
+            target = ms_cache[CONTINUUM_WEIGHT_CACHE_VARIABLE]
+            dimensions = cache_array_dims(target)
+            if weight_part.dims != dimensions:
+                raise ValueError(
+                    f"Calculated imaging-weight dimensions for {stored_name!r} are "
+                    f"{weight_part.dims}; expected {dimensions}."
+                )
+
+            indexers = []
+            for dimension in dimensions:
+                if dimension not in weight_part.coords or dimension not in ms_cache:
+                    raise KeyError(
+                        f"Coordinate {dimension!r} required to write in-place "
+                        f"weights for {stored_name!r} is missing."
+                    )
+                indexers.append(
+                    stored_coordinate_indexer(
+                        ms_cache[dimension][:],
+                        weight_part.coords[dimension].values,
+                        dimension,
+                    )
+                )
+
+            write_cache_region(
+                io_engine,
+                target,
+                os.path.join(
+                    image_store,
+                    CONTINUUM_WEIGHT_CACHE_GROUP,
+                    stored_name,
+                    CONTINUUM_WEIGHT_CACHE_VARIABLE,
+                ),
+                indexers,
+                np.asarray(weight_part.values),
+            )
 
 
 def _load_continuum_weights_in_place(
@@ -171,6 +177,9 @@ def _load_continuum_weights_in_place(
     import numpy as np
     import xarray as xr
 
+    from astroviper.processing_functions.visibility_manipulation.join_measurement_sets import (
+        times_of_measurement_sets,
+    )
     from astroviper.utils.io.continuum_cache import stored_coordinate_indexer
 
     cache_root = open_cache_group(
@@ -182,30 +191,43 @@ def _load_continuum_weights_in_place(
     weight_datasets = {}
 
     for ms_name, ms_xdt in ps_xdt.items():
-        if ms_name not in cache_root:
-            raise KeyError(f"No cached imaging weights exist for {ms_name!r}.")
-        ms_cache = cache_root[ms_name]
-        target = ms_cache[CONTINUUM_WEIGHT_CACHE_VARIABLE]
-        dimensions = cache_array_dims(target)
-        indexers = []
-        coordinates = {}
-        for dimension in dimensions:
-            if dimension not in ms_xdt.dataset.coords or dimension not in ms_cache:
-                raise KeyError(
-                    f"Coordinate {dimension!r} required to load cached weights "
-                    f"for {ms_name!r} is missing."
+        # Those of a mosaic are joined, and each one has its own weights in the store.
+        parts = times_of_measurement_sets(ms_name, ms_xdt)
+        values = None
+        for stored_name, times in parts.items():
+            if stored_name not in cache_root:
+                raise KeyError(f"No cached imaging weights exist for {stored_name!r}.")
+            ms_cache = cache_root[stored_name]
+            target = ms_cache[CONTINUUM_WEIGHT_CACHE_VARIABLE]
+            dimensions = cache_array_dims(target)
+            indexers = []
+            coordinates = {}
+            for dimension in dimensions:
+                if dimension not in ms_xdt.dataset.coords or dimension not in ms_cache:
+                    raise KeyError(
+                        f"Coordinate {dimension!r} required to load cached weights "
+                        f"for {stored_name!r} is missing."
+                    )
+                coordinates[dimension] = ms_xdt.dataset.coords[dimension]
+                selected = np.asarray(coordinates[dimension].values)
+                indexers.append(
+                    stored_coordinate_indexer(
+                        ms_cache[dimension][:],
+                        selected[times] if dimension == "time" else selected,
+                        dimension,
+                    )
                 )
-            selected = np.asarray(ms_xdt.dataset.coords[dimension].values)
-            indexers.append(
-                stored_coordinate_indexer(
-                    ms_cache[dimension][:],
-                    selected,
-                    dimension,
+            of_part = target.oindex[tuple(indexers)]
+            if len(parts) == 1:
+                values = of_part
+                break
+            if values is None:
+                values = np.empty(
+                    [coordinates[dimension].size for dimension in dimensions],
+                    of_part.dtype,
                 )
-            )
-            coordinates[dimension] = ms_xdt.dataset.coords[dimension]
+            values[(slice(None),) * dimensions.index("time") + (times,)] = of_part
 
-        values = target.oindex[tuple(indexers)]
         weight_datasets[ms_name] = xr.Dataset(
             {
                 "WEIGHT_IMAGING": xr.DataArray(

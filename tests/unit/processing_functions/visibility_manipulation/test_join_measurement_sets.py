@@ -19,6 +19,7 @@ from astroviper.processing_functions.simulation.telescope_layout import (
 )
 from astroviper.processing_functions.visibility_manipulation import (
     join_measurement_sets,
+    times_of_measurement_sets,
 )
 from astroviper.utils.data_group_tools import create_ps_xdt_data_groups_in_and_out
 from astroviper.utils.data_tree import release_data_tree
@@ -97,7 +98,11 @@ def test_the_parts_give_the_whole_in_any_order(whole, order):
     ((name, ms_xdt),) = joined.items()
     assert name == f"ms_{order[0]}"
     assert set(ms_xdt.children) == {"antenna_xds", "observation_geometry_xds"}
-    xr.testing.assert_equal(ms_xdt.to_dataset(), whole.to_dataset())
+    source = ms_xdt.coords["measurement_set_name"]
+    assert source.values.tolist() == [f"ms_{number}" for number in FIELD_OF_TIME]
+    xr.testing.assert_equal(
+        ms_xdt.to_dataset().drop_vars(source.name), whole.to_dataset()
+    )
     for child in ms_xdt.children:
         xr.testing.assert_identical(
             ms_xdt[child].to_dataset(), whole[child].to_dataset()
@@ -113,7 +118,7 @@ def test_the_parts_give_the_whole_in_any_order(whole, order):
 
 
 def test_two_parts_with_one_time_in_common(whole):
-    """Both rows of this time stay, each with its own geometry."""
+    """Both rows of this time stay, each with its own geometry and the name of its part."""
     first, second = (
         whole.isel(time=times).copy(deep=True) for times in ([0, 2, 3], [1, 2])
     )
@@ -126,6 +131,14 @@ def test_two_parts_with_one_time_in_common(whole):
         for node in ("", "observation_geometry_xds/"):
             name = f"{node}{'POINTING_RA_DEC' if node else 'VISIBILITY'}"
             np.testing.assert_array_equal(joined[name][i_time], source[name][i_source])
+    times = times_of_measurement_sets("first", joined)
+    assert {
+        name: np.arange(5)[of_part].tolist() for name, of_part in times.items()
+    } == {
+        "first": [0, 2, 4],
+        "second": [1, 3],
+    }
+    assert times_of_measurement_sets("alone", second) == {"alone": slice(None)}
 
 
 def rename_antenna(ms_xdt):

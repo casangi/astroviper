@@ -400,3 +400,48 @@ def test_briggs_weights_come_from_all_data_of_a_channel(
         found.append(img_xds.SKY_RESIDUAL.values)
     assert np.abs(found[0]).max() > 0.1
     np.testing.assert_allclose(found[1], found[0], rtol=0.0, atol=1e-6)
+
+
+@pytest.mark.parametrize("per_field_weighting", [False, True])
+def test_briggs_weights_of_tracks_that_are_joined(tmp_path, per_field_weighting):
+    """Measurement Sets that differ only in their times are one in the tasks. Each has its own
+    weights in the store, also if the times of the two lie between each other."""
+    arguments = continuum.write_wide_field(
+        tmp_path,
+        SOURCES,
+        [("whole", BAND, 9)],
+        n_taylor_terms=N_TERMS,
+        phase_center={"whole": continuum.phase_centers(9, field.VLA_CENTER)},
+    )
+    tracks = str(tmp_path / "tracks.ps.zarr")
+    whole = xr.open_datatree(
+        f"{arguments['ps_store']}/whole", engine="zarr", consolidated=False
+    ).load()
+    for name, times in (("early", [0, 1, 4, 6]), ("late", [2, 3, 5, 7, 8])):
+        for node in whole.subtree:
+            part = node.to_dataset(inherit=False).isel(
+                time=times, missing_dims="ignore"
+            )
+            part.drop_encoding().to_zarr(
+                tracks, group=f"{name}{node.path}", mode="a", consolidated=False
+            )
+    attributes = dict(zarr.open_group(arguments["ps_store"], mode="r").attrs)
+    zarr.open_group(tracks, mode="r+").attrs.update(attributes)
+    zarr.consolidate_metadata(tracks)
+    of_store = []
+    for number, ps_store in enumerate((arguments["ps_store"], tracks)):
+        img_xds, _ = image(
+            {**arguments, "ps_store": ps_store},
+            tmp_path / f"{number}.img.zarr",
+            1,
+            imaging_weights_params={
+                **BRIGGS,
+                "per_field_weighting": per_field_weighting,
+            },
+        )
+        of_store.append(img_xds)
+    assert np.abs(of_store[0].SKY_RESIDUAL.values).max() > 0.1
+    for name in ("POINT_SPREAD_FUNCTION", "SKY_RESIDUAL"):
+        np.testing.assert_allclose(
+            of_store[1][name].values, of_store[0][name].values, rtol=0.0, atol=1e-6
+        )
